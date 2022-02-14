@@ -55,7 +55,9 @@ async fn moveto(ctx: &Context, msg: &Message, args: Args) -> CommandResult {
         };
 
         if uv_id.as_u64() == ac_id.as_u64() {
-            let _ = guild.move_member(&ctx.http, uv.0.to_user(&ctx).await?, &channels[0]).await;
+            let _ = guild
+                .move_member(&ctx.http, uv.0.to_user(&ctx).await?, &channels[0])
+                .await;
         }
     }
 

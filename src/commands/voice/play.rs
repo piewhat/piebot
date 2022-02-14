@@ -66,28 +66,21 @@ async fn play(ctx: &Context, msg: &Message, args: Args) -> CommandResult {
         .expect("Songbird Voice client placed in at initialisation.")
         .clone();
 
-    let handler_lock = match manager.get(guild_id) {
-        Some(handler_lock) => handler_lock,
+    let channel_id = guild
+        .voice_states
+        .get(&msg.author.id)
+        .and_then(|voice_state| voice_state.channel_id);
+
+    let connect_to = match channel_id {
+        Some(channel) => channel,
         None => {
-            let channel_id = guild
-                .voice_states
-                .get(&msg.author.id)
-                .and_then(|voice_state| voice_state.channel_id);
+            check_msg(msg.reply(ctx, "Not in a voice channel").await);
 
-            let connect_to = match channel_id {
-                Some(channel) => channel,
-                None => {
-                    check_msg(msg.reply(ctx, "Not in a voice channel").await);
-
-                    return Ok(());
-                }
-            };
-
-            let handler = manager.join(guild_id, connect_to).await;
-            handler.0
+            return Ok(());
         }
     };
 
+    let handler = manager.join(guild_id, connect_to).await;
     let source = match songbird::ytdl(&url).await {
         Ok(source) => source,
         Err(why) => {
@@ -99,10 +92,8 @@ async fn play(ctx: &Context, msg: &Message, args: Args) -> CommandResult {
         }
     };
 
-    let mut handler = handler_lock.lock().await;
-    let t = handler.play_source(source);
-
-    let _ = t.seek_time(Duration::from_secs(time))?;
+    let t = handler.0.lock().await.play_source(source);
+    t.seek_time(Duration::from_secs(time))?;
 
     let tracks_lock = {
         let data_read = ctx.data.read().await;
@@ -116,8 +107,6 @@ async fn play(ctx: &Context, msg: &Message, args: Args) -> CommandResult {
         let mut tracks = tracks_lock.lock().await;
         tracks.insert(guild.id.0, t);
     }
-
-    //check_msg(msg.channel_id.say(&ctx.http, "Playing song").await);
 
     Ok(())
 }

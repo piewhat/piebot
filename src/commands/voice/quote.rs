@@ -57,8 +57,6 @@ async fn quote(ctx: &Context, msg: &Message, args: Args) -> CommandResult {
 
     let guild = msg.guild(&ctx.cache).await.unwrap();
 
-    //let _ = msg.channel_id.say(&ctx.http, q).await;
-
     let manager = songbird::get(ctx)
         .await
         .expect("Songbird Voice client placed in at initialisation.")

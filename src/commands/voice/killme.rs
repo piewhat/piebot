@@ -22,14 +22,13 @@ async fn killme(ctx: &Context, msg: &Message) -> CommandResult {
         let tracks = tracks_lock.lock().await;
         for (g, t) in tracks.iter() {
             if guild_id.0 == *g {
-                let info  = t.get_info().await?;
+                let info = t.get_info().await?;
 
                 if info.volume == 5.0 {
                     let _ = t.set_volume(1.0).unwrap();
                 } else {
                     let _ = t.set_volume(5.0).unwrap();
                 }
-
             }
         }
     }
