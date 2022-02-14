@@ -1,4 +1,4 @@
-use serenity::framework::standard::{CommandResult, macros::command};
+use serenity::framework::standard::{macros::command, CommandResult};
 use serenity::model::prelude::*;
 use serenity::prelude::*;
 
@@ -37,25 +37,28 @@ async fn guildinfo(ctx: &Context, msg: &Message) -> CommandResult {
         None => return Err("Faild to match role colour.".into()),
     };
 
-    let _ = msg.channel_id.send_message(&ctx.http, |m| {
-        m.embed(|e| {
-            e.author(|a| a.name(&pguild.name).icon_url(&icon))
-                .color(colour)
-                .field(
-                    "Guild owner",
-                    format!("<@{}>", pguild.owner_id.as_u64()),
-                    false,
-                )
-                .field(
-                    "Guild status",
-                    format!(
-                        "**Member count:** `{}`\n**Guild region:** `{}`\n**Created at:** `{}`",
-                        member_count, pguild.region, created_at
-                    ),
-                    false,
-                )
+    let _ = msg
+        .channel_id
+        .send_message(&ctx.http, |m| {
+            m.embed(|e| {
+                e.author(|a| a.name(&pguild.name).icon_url(&icon))
+                    .color(colour)
+                    .field(
+                        "Guild owner",
+                        format!("<@{}>", pguild.owner_id.as_u64()),
+                        false,
+                    )
+                    .field(
+                        "Guild status",
+                        format!(
+                            "**Member count:** `{}`\n**Created at:** `{}`",
+                            member_count, created_at
+                        ),
+                        false,
+                    )
+            })
         })
-    }).await;
+        .await;
 
     Ok(())
 }
