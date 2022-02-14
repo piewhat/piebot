@@ -94,7 +94,7 @@ struct Stupid;
 struct Admin;
 
 #[group]
-#[commands(join, leave, play, stop, killme)]
+#[commands(join, leave, play, stop, killme, quote, addquote)]
 #[checks(auth, enabled)]
 #[only_in(guilds)]
 struct Voice;
