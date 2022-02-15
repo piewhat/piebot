@@ -1,3 +1,4 @@
+use futures::TryStreamExt;
 use serenity::{
     client::Context,
     framework::standard::{macros::check, Args, CommandOptions, Reason},
@@ -22,33 +23,31 @@ async fn enabled_check(
             .clone()
     };
 
-    let conn = pool.get().await.unwrap();
-
     let guild_id = match msg.guild_id {
         Some(guild_id) => guild_id.0 as i64,
         None => return Err(Reason::Unknown),
     };
 
-    let mut q = 0;
+    let names: Vec<String> = co
+        .names
+        .to_owned()
+        .into_iter()
+        .map(|v| v.to_owned())
+        .collect();
 
-    for name in co.names {
-        let query = match conn
-            .query(
-                "SELECT * FROM disabled_commands WHERE guild_id = $1 AND command = $2",
-                &[&guild_id, &name],
-            )
-            .await
-        {
-            Ok(query) => query,
-            Err(_) => return Err(Reason::Unknown),
-        };
+    let mut rows = sqlx::query!(
+        "SELECT * FROM disabled_commands WHERE guild_id = $1 AND command = ANY($2)",
+        &guild_id,
+        &names
+    )
+    .fetch(&pool);
 
-        q = q + query.len();
+    if let Ok(row) = rows.try_next().await {
+        while let Some(_row) = row {
+            println!("3.5");
+            return Err(Reason::User(String::from("Missing an allowed role.")));
+        }
     }
 
-    if q == 0 {
-        return Ok(());
-    }
-
-    Err(Reason::User(String::from("Missing an allowed role.")))
+    Ok(())
 }

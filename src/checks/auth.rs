@@ -1,3 +1,4 @@
+use futures::TryStreamExt;
 use serenity::{
     client::Context,
     framework::standard::{macros::check, Args, CommandOptions, Reason},
@@ -22,8 +23,6 @@ async fn auth_check(
             .clone()
     };
 
-    let conn = pool.get().await.unwrap();
-
     let guild = match msg.guild(&ctx).await {
         Some(guild) => guild.clone(),
         None => return Err(Reason::Log(String::from("guild not found."))),
@@ -36,24 +35,29 @@ async fn auth_check(
         Err(_) => return Err(Reason::Log(String::from("member not found."))),
     };
 
+    println!("adasdasd");
+
     if guild.owner_id == member.user.id {
         return Ok(());
     }
 
-    for role_id in &member.roles {
-        let role_id = *role_id.as_u64() as i64;
-        for name in co.names {
-            let query = match conn.query(
-                "SELECT * FROM role_commands WHERE guild_id = $1 AND role_id = $2 AND command = $3",
-                &[&guild_id, &role_id, &name],
-            ).await {
-                Ok(query) => query,
-                Err(_) => return Err(Reason::Log(String::from("Role not found."))),
-            };
+    let names: Vec<String> = co
+        .names
+        .to_owned()
+        .into_iter()
+        .map(|v| v.to_owned())
+        .collect();
 
-            if query.len() > 0 {
-                return Ok(());
-            }
+    let roles: Vec<i64> = member.roles.into_iter().map(|v| v.0 as i64).collect();
+
+    let mut rows = sqlx::query!(
+        "SELECT * FROM role_commands WHERE guild_id = $1 AND role_id = ANY($2) AND command = ANY($3)",
+        &guild_id, &roles, &names
+    ).fetch(&pool);
+
+    if let Ok(row) = rows.try_next().await {
+        while let Some(_row) = row {
+            return Ok(());
         }
     }
 

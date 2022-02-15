@@ -18,8 +18,6 @@ async fn addquote(ctx: &Context, msg: &Message, mut args: Args) -> CommandResult
             .clone()
     };
 
-    let conn = pool.get().await?;
-
     let guild_id = match msg.guild_id {
         Some(guild_id) => guild_id,
         None => return Err("Guild match failed.".into()),
@@ -37,19 +35,24 @@ async fn addquote(ctx: &Context, msg: &Message, mut args: Args) -> CommandResult
         None => return Err("Arg match error".into()),
     };
 
-    let result = conn.execute("INSERT INTO quote (guild_id, user_id, url, name, time) values ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING",
-        &[&i64::from(guild_id), &user_id, &url, &name, &timestamp]).await?;
-
-    if result == 0 {
-        let _ = msg
+    if let Ok(result) = sqlx::query!(
+        "INSERT INTO quote (guild_id, user_id, url, name, time) values ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING",
+        &i64::from(guild_id), &user_id, &url, &name, &timestamp
+    )
+    .execute(&pool)
+    .await
+    {
+        if result.rows_affected() == 0 {
+            let _ = msg
             .channel_id
             .say(&ctx.http, format!("`{}` is already a quote.", url))
             .await;
-    } else {
-        let _ = msg
+        } else {
+            let _ = msg
             .channel_id
             .say(&ctx.http, format!("Added `{}`", args.message()))
             .await;
+        }
     }
 
     Ok(())

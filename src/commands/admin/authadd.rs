@@ -1,3 +1,5 @@
+use std::vec;
+
 use serenity::framework::standard::{macros::command, Args, CommandResult};
 use serenity::model::prelude::*;
 use serenity::prelude::*;
@@ -23,9 +25,6 @@ async fn authadd(ctx: &Context, msg: &Message, args: Args) -> CommandResult {
             .clone()
     };
 
-    let conn = pool.get().await?;
-    let stmt = conn.prepare("INSERT INTO role_commands (guild_id, role_id, command) values ($1, $2, $3) ON CONFLICT DO NOTHING").await?;
-
     let mut commands = vec![];
     for arg in args.clone().iter::<String>() {
         let command = arg?;
@@ -39,18 +38,17 @@ async fn authadd(ctx: &Context, msg: &Message, args: Args) -> CommandResult {
     for r in &msg.mention_roles {
         let role_id = r.as_u64().clone() as i64;
         for command in commands.clone() {
-            conn.query(
-                &stmt,
-                &[
-                    &i64::from(guild_id),
-                    &role_id,
-                    &str::replace(&command, "\n", "")
-                        .trim()
-                        .trim_matches('"')
-                        .trim_matches('\''),
-                ],
-            )
-            .await?;
+            let c = str::replace(command.as_ref(), "\n", "");
+
+            if let Err(_) = sqlx::query!(
+                "INSERT INTO role_commands (guild_id, role_id, command) values ($1, $2, $3) ON CONFLICT DO NOTHING",
+                &i64::from(guild_id),
+                &role_id,
+                &c.trim()
+                .trim_matches('"')
+                .trim_matches('\''),
+                
+            ).execute(&pool).await {};
         }
 
         let role_name = match ctx.cache.role(guild_id, role_id as u64).await {

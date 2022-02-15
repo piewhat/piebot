@@ -11,8 +11,6 @@ dotenv = "0.15.0"
 tracing = "0.1.30"
 tracing-subscriber = { version = "0.3.8", features = ["env-filter"] }
 tracing-futures = "0.2.5"
-bb8 = "0.7.1"
-bb8-postgres = "0.7.0"
 ron = "0.7.0"
 rand = "0.8.5"
 chrono = "0.4.19"
@@ -22,10 +20,8 @@ serde = { version = "1.0.136", features = ["derive"] }
 image = "0.24.0"
 tokio = { version = "1.16.1", features = ["macros", "signal", "rt-multi-thread"] }
 songbird = "0.2.2"
-
-[dependencies.tokio-postgres]
-version = "0.7.5"
-features = ["with-chrono-0_4"]
+sqlx = { version = "0.5.10", features = [ "runtime-tokio-rustls", "postgres", "chrono", "macros" ] }
+futures = "0.3.21"
 
 [dependencies.serenity]
 version = "0.10.10"

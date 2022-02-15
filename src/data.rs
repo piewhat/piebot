@@ -1,12 +1,11 @@
 use std::{collections::HashMap, sync::Arc};
 
-use bb8_postgres::PostgresConnectionManager;
 use chrono::{DateTime, Utc};
 use serenity::{
     client::bridge::gateway::ShardManager,
     prelude::{Mutex, TypeMapKey},
 };
-use tokio_postgres::NoTls;
+use sqlx::{Pool, Postgres};
 
 pub struct ShardManagerContainer;
 impl TypeMapKey for ShardManagerContainer {
@@ -15,7 +14,7 @@ impl TypeMapKey for ShardManagerContainer {
 
 pub struct Database;
 impl TypeMapKey for Database {
-    type Value = bb8::Pool<PostgresConnectionManager<NoTls>>;
+    type Value = Pool<Postgres>;
 }
 
 pub struct StartTime;

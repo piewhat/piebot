@@ -1,3 +1,4 @@
+use futures::TryStreamExt;
 use rand::prelude::*;
 use serenity::framework::standard::{macros::command, Args, CommandResult};
 use serenity::model::prelude::*;
@@ -17,8 +18,6 @@ async fn wisdom(ctx: &Context, msg: &Message, args: Args) -> CommandResult {
             .clone()
     };
 
-    let conn = pool.get().await?;
-
     let guild_id = match msg.guild_id {
         Some(guild_id) => guild_id,
         None => return Err("Guild match failed.".into()),
@@ -27,29 +26,25 @@ async fn wisdom(ctx: &Context, msg: &Message, args: Args) -> CommandResult {
     let mut wisdoms: Vec<String> = vec![];
 
     if args.message().len() != 0 {
-        for row in &conn
-            .query(
-                "SELECT phrase FROM wisdom WHERE guild_id = $1 AND LOWER(phrase) LIKE $2",
-                &[
-                    &i64::from(guild_id),
-                    &format!("%{}%", &args.message().to_lowercase()),
-                ],
-            )
-            .await?
+        if let Ok(row) = sqlx::query!(
+            "SELECT phrase FROM wisdom WHERE guild_id = $1 AND LOWER(phrase) LIKE $2",
+            &i64::from(guild_id),
+            &format!("%{}%", &args.message().to_lowercase()),
+        )
+        .fetch_one(&pool)
+        .await
         {
-            let wis: String = row.get("phrase");
-            wisdoms.push(wis);
-        }
+            wisdoms.push(row.phrase);
+        };
     } else {
-        for row in &conn
-            .query(
-                "SELECT phrase FROM wisdom WHERE guild_id = $1",
-                &[&i64::from(guild_id)],
-            )
-            .await?
-        {
-            let wis: String = row.get("phrase");
-            wisdoms.push(wis);
+        let mut rows = sqlx::query!(
+            "SELECT phrase FROM wisdom WHERE guild_id = $1",
+            &i64::from(guild_id),
+        )
+        .fetch(&pool);
+
+        while let Some(row) = rows.try_next().await? {
+            wisdoms.push(row.phrase);
         }
     }
 

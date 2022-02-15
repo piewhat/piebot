@@ -35,25 +35,27 @@ async fn disable(ctx: &Context, msg: &Message, args: Args) -> CommandResult {
             .clone()
     };
 
-    let conn = pool.get().await?;
-    let result = conn.execute(
+    if let Ok(result) = sqlx::query!(
         "INSERT INTO disabled_commands (guild_id, command) values ($1, $2) ON CONFLICT DO NOTHING",
-        &[&i64::from(guild_id), &command],
-    ).await?;
-
-    if result == 0 {
-        let _ = msg
-            .channel_id
-            .say(&ctx.http, "Command is already disabled.")
-            .await;
-        return Ok(());
-    } else {
-        let _ = msg
-        .channel_id
-        .say(&ctx.http, format!("Disabled `{}`.", command))
-        .await;
+        &i64::from(guild_id),
+        &command
+    )
+    .execute(&pool)
+    .await
+    {
+        if result.rows_affected() == 0 {
+            let _ = msg
+                .channel_id
+                .say(&ctx.http, "Command is already disabled.")
+                .await;
+            return Ok(());
+        } else {
+            let _ = msg
+                .channel_id
+                .say(&ctx.http, format!("Disabled `{}`.", command))
+                .await;
+        }
     }
-
 
     Ok(())
 }

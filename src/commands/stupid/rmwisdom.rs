@@ -18,30 +18,30 @@ async fn rmwisdom(ctx: &Context, msg: &Message, args: Args) -> CommandResult {
             .clone()
     };
 
-    let conn = pool.get().await?;
-
     let guild_id = match msg.guild_id {
         Some(guild_id) => guild_id,
         None => return Err("Guild match failed.".into()),
     };
 
-    let result = conn
-        .execute(
-            "DELETE FROM wisdom WHERE guild_id = $1 AND phrase = $2;",
-            &[&i64::from(guild_id), &args.message()],
-        )
-        .await?;
-
-    if result == 0 {
-        let _ = msg
-            .channel_id
-            .say(&ctx.http, format!("`{}` is not a wisdom.", args.message()))
-            .await;
-    } else {
-        let _ = msg
-            .channel_id
-            .say(&ctx.http, format!("Removed `{}`", args.message()))
-            .await;
+    if let Ok(result) = sqlx::query!(
+        "DELETE FROM wisdom WHERE guild_id = $1 AND phrase = $2;",
+        &i64::from(guild_id),
+        &args.message()
+    )
+    .execute(&pool)
+    .await
+    {
+        if result.rows_affected() == 0 {
+            let _ = msg
+                .channel_id
+                .say(&ctx.http, format!("`{}` is not a wisdom.", args.message()))
+                .await;
+        } else {
+            let _ = msg
+                .channel_id
+                .say(&ctx.http, format!("Removed `{}`", args.message()))
+                .await;
+        }
     }
 
     Ok(())

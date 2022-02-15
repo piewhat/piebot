@@ -22,19 +22,23 @@ async fn enable(ctx: &Context, msg: &Message, args: Args) -> CommandResult {
             .clone()
     };
 
-    let conn = pool.get().await?;
-    let result = conn.execute(
+    if let Ok(result) = sqlx::query!(
         "DELETE FROM disabled_commands WHERE guild_id = $1 AND command = $2",
-        &[&i64::from(guild_id), &command],
-    ).await?;
-    if result == 0 {
-        let _ = msg.channel_id.say(&ctx.http, "Failed").await;
-    } else {
-        let _ = msg
-        .channel_id
-        .say(&ctx.http, format!("Enabled `{}`.", command)).await;
+        &i64::from(guild_id),
+        &command
+    )
+    .execute(&pool)
+    .await
+    {
+        if result.rows_affected() == 0 {
+            let _ = msg.channel_id.say(&ctx.http, "Failed").await;
+        } else {
+            let _ = msg
+                .channel_id
+                .say(&ctx.http, format!("Enabled `{}`.", command))
+                .await;
+        }
     }
-
 
     Ok(())
 }

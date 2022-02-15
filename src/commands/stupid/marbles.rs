@@ -1,7 +1,9 @@
 use rand::prelude::SliceRandom;
-use serenity::framework::standard::{macros::command, CommandResult};
-use serenity::model::prelude::*;
-use serenity::prelude::*;
+use serenity::{
+    framework::standard::{macros::command, CommandResult},
+    model::prelude::*,
+    prelude::*,
+};
 
 use crate::Database;
 
@@ -17,7 +19,6 @@ async fn marbles(ctx: &Context, msg: &Message) -> CommandResult {
         None => return Err("Guild match failed.".into()),
     };
 
-
     let pool = {
         let data_read = ctx.data.read().await;
         data_read
@@ -26,25 +27,40 @@ async fn marbles(ctx: &Context, msg: &Message) -> CommandResult {
             .clone()
     };
 
-    let conn = pool.get().await?;
-
-    let rows =  &conn.query(
-        "SELECT marbles FROM marbles WHERE guild_id = $1 AND user_id = $2",
-        &[&i64::from(guild_id), &user_id],
-    ).await?;
-
     let mut total_marbles: i32;
-    if rows.len() == 0 {
-        total_marbles = 0;
+
+    if let Ok(row) = sqlx::query!(
+        "SELECT marbles FROM marbles WHERE guild_id = $1 AND user_id = $2",
+        &i64::from(guild_id),
+        &user_id
+    )
+    .fetch_one(&pool)
+    .await
+    {
+        total_marbles = row.marbles;
     } else {
-        total_marbles = rows[0].get("marbles");
+        total_marbles = 0;
     }
 
     total_marbles += lost_marbles;
-    let _ = conn.execute("INSERT INTO marbles (guild_id, user_id, marbles) values ($1, $2, $3) ON CONFLICT (guild_id, user_id) DO UPDATE SET marbles = $3;", &[&i64::from(guild_id), &user_id, &total_marbles]).await?;
-    
-    let _ = msg.channel_id.say(&ctx.http, format!("<@{}> just lost {} marbles, they have lost {} in total.", user_id, lost_marbles, total_marbles)).await;
 
+    if let Err(_) = sqlx::query!(
+        "INSERT INTO marbles (guild_id, user_id, marbles) values ($1, $2, $3) ON CONFLICT (guild_id, user_id) DO UPDATE SET marbles = $3;",
+        &i64::from(guild_id), &user_id, &total_marbles
+    )
+    .execute(&pool)
+    .await {};
+
+    let _ = msg
+        .channel_id
+        .say(
+            &ctx.http,
+            format!(
+                "<@{}> just lost {} marbles, they have lost {} in total.",
+                user_id, lost_marbles, total_marbles
+            ),
+        )
+        .await;
 
     Ok(())
 }

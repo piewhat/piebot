@@ -1,3 +1,4 @@
+use futures::TryStreamExt;
 use serenity::framework::standard::{macros::command, CommandResult};
 use serenity::model::prelude::*;
 use serenity::prelude::*;
@@ -24,32 +25,24 @@ async fn authinfo(ctx: &Context, msg: &Message) -> CommandResult {
             .clone()
     };
 
-    let conn = pool.get().await?;
+    let mut rows = sqlx::query!(
+        "SELECT * FROM role_commands WHERE guild_id = $1",
+        &i64::from(guild_id)
+    )
+    .fetch(&pool);
 
-    for row in &conn
-        .query(
-            "SELECT * FROM role_commands WHERE guild_id = $1",
-            &[&i64::from(guild_id)],
-        )
-        .await?
-    {
-        let role_id: i64 = row.get("role_id");
-        let command: String = row.get("command");
+    while let Some(row) = rows.try_next().await? {
+        if role_commands.contains_key(&row.role_id) {
+            let mut current_commands = match role_commands.get(&row.role_id) {
+                Some(commands) => commands.clone(),
+                None => return Err("Cound not get role_commands.".into()),
+            };
 
-        match role_commands.contains_key(&role_id) {
-            true => {
-                let mut current_commands = match role_commands.get(&role_id) {
-                    Some(commands) => commands.clone(),
-                    None => return Err("Cound not get role_commands.".into()),
-                };
-
-                current_commands.push(format!("`{}`", command));
-                let _ = role_commands.insert(role_id, current_commands);
-            }
-            false => {
-                let _ = role_commands.insert(role_id, vec![format!("`{}`", command)]);
-            }
-        };
+            current_commands.push(format!("`{}`", row.command));
+            let _ = role_commands.insert(row.role_id, current_commands);
+        } else {
+            let _ = role_commands.insert(row.role_id, vec![format!("`{}`", row.command)]);
+        }
     }
 
     let mut fields: Vec<(String, String, bool)> = vec![];

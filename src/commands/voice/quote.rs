@@ -1,3 +1,4 @@
+use futures::TryStreamExt;
 use rand::prelude::*;
 use serenity::framework::standard::Args;
 use serenity::framework::standard::{macros::command, CommandResult};
@@ -19,8 +20,6 @@ async fn quote(ctx: &Context, msg: &Message, args: Args) -> CommandResult {
             .clone()
     };
 
-    let conn = pool.get().await?;
-
     let guild_id = match msg.guild_id {
         Some(guild_id) => guild_id,
         None => return Err("Guild match failed.".into()),
@@ -29,32 +28,25 @@ async fn quote(ctx: &Context, msg: &Message, args: Args) -> CommandResult {
     let mut quotes: Vec<(String, String)> = vec![];
 
     if args.message().len() != 0 {
-        for row in &conn
-            .query(
-                "SELECT * FROM quote WHERE guild_id = $1 AND LOWER(name) LIKE $2",
-                &[
-                    &i64::from(guild_id),
-                    &format!("%{}%", &args.message().to_lowercase()),
-                ],
-            )
-            .await?
+        if let Ok(row) = sqlx::query!(
+            "SELECT * FROM quote WHERE guild_id = $1 AND LOWER(name) LIKE $2",
+            &i64::from(guild_id),
+            &format!("%{}%", &args.message().to_lowercase()),
+        )
+        .fetch_one(&pool)
+        .await
         {
-            let url: String = row.get("url");
-            let name: String = row.get("name");
-
-            quotes.push((url, name));
-        }
+            quotes.push((row.url, row.name));
+        };
     } else {
-        for row in &conn
-            .query(
-                "SELECT * FROM quote WHERE guild_id = $1",
-                &[&i64::from(guild_id)],
-            )
-            .await?
-        {
-            let url: String = row.get("url");
-            let name: String = row.get("name");
-            quotes.push((url, name));
+        let mut rows = sqlx::query!(
+            "SELECT * FROM quote WHERE guild_id = $1",
+            &i64::from(guild_id),
+        )
+        .fetch(&pool);
+
+        while let Some(row) = rows.try_next().await? {
+            quotes.push((row.url, row.name));
         }
     }
 

@@ -3,8 +3,6 @@ mod commands;
 mod data;
 mod groups;
 
-use bb8;
-use bb8_postgres;
 use chrono::Utc;
 use data::*;
 use groups::*;
@@ -22,8 +20,8 @@ use serenity::{
     prelude::*,
 };
 use songbird::SerenityInit;
+use sqlx::postgres::PgPoolOptions;
 use std::{collections::HashMap, collections::HashSet, env, sync::Arc};
-use tokio_postgres::NoTls;
 use tracing::{error, info};
 use tracing_subscriber::{EnvFilter, FmtSubscriber};
 
@@ -46,12 +44,12 @@ async fn main() {
 
     let now = Utc::now();
 
-    let pg_url = env::var("PG_URL").expect("Expected a token in the environment");
-
     let pfx = env::var("PREFIX").expect("Expected a token in the environment");
 
-    let manager = bb8_postgres::PostgresConnectionManager::new(pg_url.parse().unwrap(), NoTls);
-    let pool = bb8::Pool::builder().build(manager).await.unwrap();
+    let pool = PgPoolOptions::new()
+        .connect(&env::var("DATABASE_URL").expect("DATABASE_URL env"))
+        .await
+        .expect("Failed to connect to database");
 
     let subscriber = FmtSubscriber::builder()
         .with_env_filter(EnvFilter::from_default_env())

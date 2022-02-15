@@ -23,11 +23,6 @@ async fn authremove(ctx: &Context, msg: &Message, args: Args) -> CommandResult {
             .clone()
     };
 
-    let conn = pool.get().await?;
-    let stmt = conn
-        .prepare("DELETE FROM role_commands WHERE guild_id = $1 AND role_id = $2 AND command = $3")
-        .await?;
-
     let mut commands = vec![];
     for arg in args.clone().iter::<String>() {
         let command = arg?;
@@ -41,18 +36,17 @@ async fn authremove(ctx: &Context, msg: &Message, args: Args) -> CommandResult {
     for r in &msg.mention_roles {
         let role_id = *r.as_u64() as i64;
         for command in commands.clone() {
-            conn.query(
-                &stmt,
-                &[
-                    &i64::from(guild_id),
-                    &role_id,
-                    &str::replace(&command, "\n", "")
-                        .trim()
-                        .trim_matches('"')
-                        .trim_matches('\''),
-                ],
+            let c = str::replace(command.as_ref(), "\n", "");
+
+            if let Err(_) = sqlx::query!(
+                "DELETE FROM role_commands WHERE guild_id = $1 AND role_id = $2 AND command = $3",
+                &i64::from(guild_id),
+                &role_id,
+                &c.trim().trim_matches('"').trim_matches('\''),
             )
-            .await?;
+            .execute(&pool)
+            .await
+            {};
         }
 
         let role_name = match ctx.cache.role(guild_id, role_id as u64).await {
