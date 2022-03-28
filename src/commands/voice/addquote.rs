@@ -9,7 +9,7 @@ use crate::Database;
 
 #[command]
 #[only_in(guilds)]
-async fn addquote(ctx: &Context, msg: &Message, mut args: Args) -> CommandResult {
+async fn addquote(ctx: &Context, msg: &Message, args: Args) -> CommandResult {
     let pool = {
         let data_read = ctx.data.read().await;
         data_read
@@ -26,14 +26,8 @@ async fn addquote(ctx: &Context, msg: &Message, mut args: Args) -> CommandResult
     let user_id = msg.author.id.0 as i64;
     let timestamp = msg.timestamp.naive_utc();
 
-    let url = match args.single::<String>() {
-        Ok(url) => url,
-        Err(_) => return Err("Arg match error".into()),
-    };
-    let name = match args.remains() {
-        Some(name) => name,
-        None => return Err("Arg match error".into()),
-    };
+    let url = &msg.attachments.first().unwrap().url;
+    let name = args.message();
 
     if let Ok(result) = sqlx::query!(
         "INSERT INTO quote (guild_id, user_id, url, name, time) values ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING",
