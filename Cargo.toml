@@ -8,19 +8,19 @@ log = "debug"
 
 [dependencies]
 dotenv = "0.15.0"
-tracing = "0.1.30"
-tracing-subscriber = { version = "0.3.8", features = ["env-filter"] }
+tracing = "0.1.32"
+tracing-subscriber = { version = "0.3.9", features = ["env-filter"] }
 tracing-futures = "0.2.5"
 ron = "0.7.0"
 rand = "0.8.5"
 chrono = "0.4.19"
-reqwest = "0.11.9"
+reqwest = "0.11.10"
 serde_json = "1.0.79"
 serde = { version = "1.0.136", features = ["derive"] }
-image = "0.24.0"
-tokio = { version = "1.16.1", features = ["macros", "signal", "rt-multi-thread"] }
+image = "0.24.1"
+tokio = { version = "1.17.0", features = ["macros", "signal", "rt-multi-thread"] }
 songbird = "0.2.2"
-sqlx = { version = "0.5.10", features = [ "runtime-tokio-rustls", "postgres", "chrono", "macros" ] }
+sqlx = { version = "0.5.11", features = [ "runtime-tokio-rustls", "postgres", "chrono", "macros" ] }
 futures = "0.3.21"
 
 [dependencies.serenity]
