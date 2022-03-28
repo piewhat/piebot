@@ -26,16 +26,16 @@ async fn wisdom(ctx: &Context, msg: &Message, args: Args) -> CommandResult {
     let mut wisdoms: Vec<String> = vec![];
 
     if args.message().len() != 0 {
-        if let Ok(row) = sqlx::query!(
+        let mut rows = sqlx::query!(
             "SELECT phrase FROM wisdom WHERE guild_id = $1 AND LOWER(phrase) LIKE $2",
             &i64::from(guild_id),
             &format!("%{}%", &args.message().to_lowercase()),
         )
-        .fetch_one(&pool)
-        .await
-        {
+        .fetch(&pool);
+
+        while let Some(row) = rows.try_next().await? {
             wisdoms.push(row.phrase);
-        };
+        }
     } else {
         let mut rows = sqlx::query!(
             "SELECT phrase FROM wisdom WHERE guild_id = $1",
