@@ -35,8 +35,6 @@ async fn auth_check(
         Err(_) => return Err(Reason::Log(String::from("member not found."))),
     };
 
-    println!("adasdasd");
-
     if guild.owner_id == member.user.id {
         return Ok(());
     }
