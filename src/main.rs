@@ -8,6 +8,7 @@ use data::*;
 use groups::*;
 use serenity::{
     async_trait,
+    builder::CreateEmbed,
     framework::{
         standard::{
             help_commands,
@@ -16,7 +17,13 @@ use serenity::{
         },
         StandardFramework,
     },
-    model::{channel::Message, event::ResumedEvent, id::UserId, prelude::Ready},
+    model::{
+        channel::{Channel, Message, Reaction, ReactionType},
+        event::ResumedEvent,
+        id::{ChannelId, UserId},
+        interactions::message_component::ButtonStyle,
+        prelude::Ready,
+    },
     prelude::*,
 };
 use songbird::SerenityInit;
@@ -35,6 +42,14 @@ impl EventHandler for Handler {
 
     async fn resume(&self, _: Context, _: ResumedEvent) {
         info!("Resumed");
+    }
+
+    async fn reaction_add(&self, ctx: Context, reaction: Reaction) {
+        starboard(&ctx, &reaction, true).await.unwrap()
+    }
+
+    async fn reaction_remove(&self, ctx: Context, reaction: Reaction) {
+        starboard(&ctx, &reaction, false).await.unwrap()
     }
 }
 
@@ -58,6 +73,7 @@ async fn main() {
     tracing::subscriber::set_global_default(subscriber).expect("Failed to start the logger");
 
     let token = env::var("DISCORD_TOKEN").expect("Expected a token in the environment");
+    let app_id = env::var("APPLICATION_ID").expect("Expected a app id in the environment");
 
     let http = serenity::http::Http::new_with_token(&token);
 
@@ -81,6 +97,7 @@ async fn main() {
         .group(&STUPID_GROUP);
 
     let mut client = Client::builder(&token)
+        .application_id(app_id.parse().unwrap())
         .event_handler(Handler)
         .framework(framework)
         .register_songbird()
@@ -92,6 +109,7 @@ async fn main() {
         data.insert::<ShardManagerContainer>(client.shard_manager.clone());
         data.insert::<Database>(pool);
         data.insert::<StartTime>(now);
+        data.insert::<StarBoard>(Arc::new(Mutex::new(HashMap::default())));
         data.insert::<Tracks>(Arc::new(Mutex::new(HashMap::default())));
     }
 
@@ -137,4 +155,137 @@ async fn before(_ctx: &Context, msg: &Message, command_name: &str) -> bool {
     );
 
     true
+}
+
+async fn starboard(
+    ctx: &Context,
+    reaction: &Reaction,
+    new: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if reaction.emoji != ReactionType::Unicode("⭐".into()) {
+        return Ok(());
+    }
+
+    let pool = {
+        let data_read = ctx.data.read().await;
+        data_read
+            .get::<Database>()
+            .expect("Expected a database in TypeMap.")
+            .clone()
+    };
+
+    let star_messages = {
+        let data_read = ctx.data.read().await;
+        data_read
+            .get::<StarBoard>()
+            .expect("Expected a starboard in TypeMap.")
+            .clone()
+    };
+
+    let starboad = sqlx::query!(
+        "SELECT channel_id FROM starboard WHERE guild_id = $1",
+        &i64::from(reaction.guild_id.unwrap()),
+    )
+    .fetch_one(&pool)
+    .await?;
+
+    let channel = match ChannelId(starboad.channel_id as u64)
+        .to_channel(ctx)
+        .await?
+    {
+        Channel::Guild(channel) => channel,
+        _ => return Ok(()),
+    };
+
+    let react_message = reaction.clone().message(&ctx.http).await.unwrap();
+    let mut stars = 0;
+    for r in &react_message.reactions {
+        if r.reaction_type == ReactionType::Unicode("⭐".into()) {
+            stars = r.count;
+            break;
+        }
+    }
+
+    let user = ctx.http.get_user(react_message.author.id.0).await.unwrap();
+
+    let mut stars_lock = star_messages.lock().await;
+    let star_channel = stars_lock.entry(react_message.id.0).or_insert(None);
+
+    if stars == 3 && new {
+        let message = channel
+            .send_message(&ctx.http, |m| {
+                m.components(|c| {
+                    c.create_action_row(|a| {
+                        a.create_button(|b| {
+                            b.label("Original");
+                            b.url(react_message.link());
+                            b.style(ButtonStyle::Link)
+                        })
+                    })
+                });
+
+                m.embed(|e| {
+                    e.title(&react_message.content);
+                    e.author(|a| {
+                        if let Some(url) = &react_message.author.avatar_url() {
+                            a.icon_url(url);
+                        }
+                        a.name(&react_message.author.name)
+                    });
+
+                    if let Some(colour) = user.accent_colour {
+                        e.color(colour);
+                    }
+
+                    e.timestamp(react_message.timestamp);
+                    e.footer(|f| f.text(format!("⭐ {}", stars)));
+
+                    if let Some(a) = react_message.attachments.first() {
+                        if react_message.content.is_empty() {
+                            e.title(&a.filename);
+                        }
+                        if let Some(c) = &a.content_type {
+                            if c.contains("video") {
+                                e.description(c);
+                            } else if c.contains("image") {
+                                e.image(&a.url);
+                            }
+                        }
+                    }
+
+                    if let Some(m) = react_message.embeds.first() {
+                        if let Some(t) = &m.thumbnail {
+                            e.image(&t.url);
+                        }
+
+                        if let Some(i) = &m.image {
+                            e.image(&i.url);
+                        }
+                    }
+
+                    e
+                });
+
+                m
+            })
+            .await?;
+
+        *star_channel = Some(message.id.0);
+    } else if stars == 0 {
+        if let Some(message_id) = star_channel {
+            let star_message = channel.message(&ctx.http, *message_id).await?;
+            star_message.delete(&ctx.http).await?;
+        }
+    } else {
+        if let Some(message_id) = star_channel {
+            let mut star_message = channel.message(&ctx.http, *message_id).await?;
+            if let Some(embed) = star_message.embeds.first() {
+                let mut embed = CreateEmbed::from(embed.clone());
+                embed.footer(|f| f.text(format!("⭐ {}", stars)));
+                star_message.edit(&ctx.http, |m| m.set_embed(embed)).await?;
+            }
+        }
+    }
+
+    Ok(())
 }

@@ -26,3 +26,8 @@ pub struct Tracks;
 impl TypeMapKey for Tracks {
     type Value = Arc<Mutex<HashMap<u64, songbird::tracks::TrackHandle>>>;
 }
+
+pub struct StarBoard;
+impl TypeMapKey for StarBoard {
+    type Value = Arc<Mutex<HashMap<u64, Option<u64>>>>;
+}

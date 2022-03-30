@@ -25,4 +25,4 @@ futures = "0.3.21"
 
 [dependencies.serenity]
 version = "0.10.10"
-features = ["client", "standard_framework", "voice", "rustls_backend"]
+features = ["client", "standard_framework", "voice", "rustls_backend", "unstable_discord_api"]

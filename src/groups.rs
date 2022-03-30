@@ -19,7 +19,7 @@ struct Stupid;
 
 #[group]
 #[commands(
-    authadd, authremove, authinfo, disable, enable, purge, lock, unlock, moveto, clear
+    authadd, authremove, authinfo, disable, enable, purge, lock, unlock, moveto, clear, starboard
 )]
 #[checks(auth, enabled)]
 #[only_in(guilds)]

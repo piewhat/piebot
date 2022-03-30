@@ -7,6 +7,7 @@ mod enable;
 mod lock;
 mod moveto;
 mod purge;
+mod starboard;
 mod unlock;
 
 pub use authadd::*;
@@ -18,4 +19,5 @@ pub use enable::*;
 pub use lock::*;
 pub use moveto::*;
 pub use purge::*;
+pub use starboard::*;
 pub use unlock::*;
