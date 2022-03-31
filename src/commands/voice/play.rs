@@ -1,7 +1,6 @@
 use std::{env, time::Duration};
 
 use serenity::client::Context;
-use serenity::Result as SerenityResult;
 use serenity::{
     framework::standard::{macros::command, Args, CommandResult},
     model::channel::Message,
@@ -13,22 +12,21 @@ use crate::Tracks;
 #[only_in(guilds)]
 #[aliases("p")]
 async fn play(ctx: &Context, msg: &Message, args: Args) -> CommandResult {
-    let mut url = match args.clone().single::<String>() {
-        Ok(url) => url,
-        Err(_) => {
-            if msg.attachments.len() == 0 {
-                let _ = msg.channel_id.say(
+    let mut url =
+        match args.clone().single::<String>() {
+            Ok(url) => url,
+            Err(_) => {
+                if msg.attachments.is_empty() {
+                    msg.channel_id.say(
                     &ctx.http,
                     "Must provide a URL to a video or audio or upload a video or audio file.",
-                );
-                return Ok(());
+                ).await?;
+                    return Ok(());
+                }
+
+                msg.attachments[0].url.clone()
             }
-
-            msg.attachments[0].url.clone()
-        }
-    };
-
-    let mut time = 0;
+        };
 
     if !url.starts_with("http") {
         let key = env::var("GOOGLE_API_KEY").expect("Expected a GOOGLE_API_KEY in the environment");
@@ -52,64 +50,54 @@ async fn play(ctx: &Context, msg: &Message, args: Args) -> CommandResult {
         url = format!("https://www.youtube.com/watch?v={}", id);
     }
 
+    let mut time = 0;
     if url.contains("youtu.be/") && url.contains("t=") {
         let split_url: Vec<&str> = url.split("t=").collect();
         let start = split_url[1];
         time = start.parse::<u64>()?;
     }
 
-    let guild = msg.guild(&ctx.cache).await.unwrap();
-    let guild_id = guild.id;
+    if let Some(guild) = msg.guild(&ctx.cache).await {
+        if let Some(manager) = songbird::get(ctx).await {
+            let mut source = songbird::ytdl(&url).await?;
 
-    let manager = songbird::get(ctx)
-        .await
-        .expect("Songbird Voice client placed in at initialisation.")
-        .clone();
+            let channel_id = guild
+                .voice_states
+                .get(&msg.author.id)
+                .and_then(|voice_state| voice_state.channel_id);
 
-    let mut source = match songbird::ytdl(&url).await {
-        Ok(source) => source,
-        Err(err) => {
-            println!("Err starting source: {:?}", err);
-            check_msg(msg.channel_id.say(&ctx.http, "Error sourcing ffmpeg").await);
+            let connect_to = match channel_id {
+                Some(channel) => channel,
+                None => {
+                    msg.reply(ctx, "Not in a voice channel").await?;
+                    return Ok(());
+                }
+            };
 
-            return Ok(());
+            match manager.join(guild.id, connect_to).await {
+                (handler, Ok(_)) => {
+                    let mut handler = handler.lock().await;
+                    source.seek_time(Duration::from_secs(time));
+                    let track = handler.play_source(source);
+
+                    let tracks_lock = {
+                        let data_read = ctx.data.read().await;
+                        data_read
+                            .get::<Tracks>()
+                            .expect("Expected a database in TypeMap.")
+                            .clone()
+                    };
+
+                    let mut tracks = tracks_lock.lock().await;
+                    tracks.insert(guild.id.0, track);
+                }
+                (_, Err(err)) => {
+                    msg.reply(ctx, "Faield to join").await?;
+                    return Err(err.into());
+                }
+            }
         }
-    };
-
-    let channel_id = guild
-        .voice_states
-        .get(&msg.author.id)
-        .and_then(|voice_state| voice_state.channel_id);
-
-    let connect_to = match channel_id {
-        Some(channel) => channel,
-        None => {
-            check_msg(msg.reply(ctx, "Not in a voice channel").await);
-            return Ok(());
-        }
-    };
-
-    let handler = manager.join(guild_id, connect_to).await.0;
-    let mut handler = handler.lock().await;
-    source.seek_time(Duration::from_secs(time));
-    let track = handler.play_source(source);
-
-    let tracks_lock = {
-        let data_read = ctx.data.read().await;
-        data_read
-            .get::<Tracks>()
-            .expect("Expected a database in TypeMap.")
-            .clone()
-    };
-
-    let mut tracks = tracks_lock.lock().await;
-    tracks.insert(guild.id.0, track);
+    }
 
     Ok(())
-}
-
-fn check_msg(result: SerenityResult<Message>) {
-    if let Err(why) = result {
-        println!("Error sending message: {:?}", why);
-    }
 }

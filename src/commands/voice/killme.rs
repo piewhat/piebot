@@ -7,27 +7,24 @@ use serenity::prelude::*;
 #[description("Don't use this ever.")]
 #[only_in(guilds)]
 async fn killme(ctx: &Context, msg: &Message) -> CommandResult {
-    let guild = msg.guild(&ctx.cache).await.unwrap();
-    let guild_id = guild.id;
+    if let Some(guild) = msg.guild(&ctx.cache).await {
+        let tracks_lock = {
+            let data_read = ctx.data.read().await;
+            data_read
+                .get::<Tracks>()
+                .expect("Expected a database in TypeMap.")
+                .clone()
+        };
 
-    let tracks_lock = {
-        let data_read = ctx.data.read().await;
-        data_read
-            .get::<Tracks>()
-            .expect("Expected a database in TypeMap.")
-            .clone()
-    };
-
-    {
         let tracks = tracks_lock.lock().await;
-        for (g, t) in tracks.iter() {
-            if guild_id.0 == *g {
-                let info = t.get_info().await?;
+        for (track_guild_id, track) in tracks.iter() {
+            if guild.id == *track_guild_id {
+                let info = track.get_info().await?;
 
                 if info.volume == 5.0 {
-                    let _ = t.set_volume(1.0).unwrap();
+                    track.set_volume(1.0)?;
                 } else {
-                    let _ = t.set_volume(5.0).unwrap();
+                    track.set_volume(5.0)?;
                 }
             }
         }
