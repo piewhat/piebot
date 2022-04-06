@@ -90,6 +90,7 @@ async fn main() {
     let framework = StandardFramework::new()
         .configure(|c| c.owners(owners).prefix(&pfx).case_insensitivity(true))
         .before(before)
+        .after(after)
         .help(&HELP)
         .group(&OWNER_GROUP)
         .group(&ADMIN_GROUP)
@@ -155,6 +156,14 @@ async fn before(_ctx: &Context, msg: &Message, command_name: &str) -> bool {
     );
 
     true
+}
+
+#[hook]
+async fn after(_ctx: &Context, _msg: &Message, command_name: &str, command_result: CommandResult) {
+    match command_result {
+        Ok(()) => {}
+        Err(why) => println!("Command '{}' returned error {:?}", command_name, why),
+    }
 }
 
 async fn starboard(
