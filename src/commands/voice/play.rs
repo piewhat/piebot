@@ -92,7 +92,7 @@ async fn play(ctx: &Context, msg: &Message, args: Args) -> CommandResult {
                     tracks.insert(guild.id.0, track);
                 }
                 (_, Err(err)) => {
-                    msg.reply(ctx, "Faield to join").await?;
+                    msg.reply(ctx, "Failed to join").await?;
                     return Err(err.into());
                 }
             }
