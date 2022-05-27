@@ -1,5 +1,3 @@
-use futures::TryStreamExt;
-use rand::prelude::*;
 use serenity::framework::standard::{macros::command, Args, CommandResult};
 use serenity::model::prelude::*;
 use serenity::prelude::*;
@@ -18,42 +16,26 @@ async fn wisdom(ctx: &Context, msg: &Message, args: Args) -> CommandResult {
             .clone()
     };
 
-    let guild_id = match msg.guild_id {
-        Some(guild_id) => guild_id,
-        None => return Err("Guild match failed.".into()),
-    };
+    if let Some(guild) = msg.guild(&ctx.cache) {
+        let wisdom = if !args.message().is_empty() {
+            sqlx::query!(
+                "SELECT phrase FROM wisdom WHERE guild_id = $1 AND LOWER(phrase) LIKE $2 ORDER BY RANDOM () LIMIT 1",
+                &i64::from(guild.id),
+                &format!("%{}%", &args.message().to_lowercase()),
+            )
+            .fetch_one(&pool).await?.phrase
+        } else {
+            sqlx::query!(
+                "SELECT phrase FROM wisdom WHERE guild_id = $1 ORDER BY RANDOM () LIMIT 1",
+                &i64::from(guild.id),
+            )
+            .fetch_one(&pool)
+            .await?
+            .phrase
+        };
 
-    let mut wisdoms: Vec<String> = vec![];
-
-    if args.message().len() != 0 {
-        let mut rows = sqlx::query!(
-            "SELECT phrase FROM wisdom WHERE guild_id = $1 AND LOWER(phrase) LIKE $2",
-            &i64::from(guild_id),
-            &format!("%{}%", &args.message().to_lowercase()),
-        )
-        .fetch(&pool);
-
-        while let Some(row) = rows.try_next().await? {
-            wisdoms.push(row.phrase);
-        }
-    } else {
-        let mut rows = sqlx::query!(
-            "SELECT phrase FROM wisdom WHERE guild_id = $1",
-            &i64::from(guild_id),
-        )
-        .fetch(&pool);
-
-        while let Some(row) = rows.try_next().await? {
-            wisdoms.push(row.phrase);
-        }
+        msg.channel_id.say(&ctx.http, wisdom).await?;
     }
-
-    let w = match wisdoms.choose(&mut rand::thread_rng()) {
-        Some(x) => x,
-        None => return Err("Failed to pick wisdom.".into()),
-    };
-
-    msg.channel_id.say(&ctx.http, w).await?;
 
     Ok(())
 }

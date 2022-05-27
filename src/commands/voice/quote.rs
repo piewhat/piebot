@@ -1,5 +1,3 @@
-use futures::TryStreamExt;
-use rand::prelude::*;
 use serenity::framework::standard::Args;
 use serenity::framework::standard::{macros::command, CommandResult};
 use serenity::model::prelude::*;
@@ -19,34 +17,26 @@ async fn quote(ctx: &Context, msg: &Message, args: Args) -> CommandResult {
             .clone()
     };
 
-    let mut quotes: Vec<(String, String)> = vec![];
     if let Some(guild) = msg.guild(&ctx.cache) {
-        if !args.is_empty() {
-            if let Ok(row) = sqlx::query!(
-                "SELECT * FROM quote WHERE guild_id = $1 AND LOWER(name) LIKE $2",
+        let quote = if !args.is_empty() {
+            let q = sqlx::query!(
+                "SELECT * FROM quote WHERE guild_id = $1 AND LOWER(name) LIKE $2  ORDER BY RANDOM () LIMIT 1",
                 &i64::from(guild.id),
                 &format!("%{}%", &args.message().to_lowercase()),
             )
             .fetch_one(&pool)
-            .await
-            {
-                quotes.push((row.url, row.name));
-            };
+            .await?;
+
+            (q.url, q.name)
         } else {
-            let mut rows = sqlx::query!(
-                "SELECT * FROM quote WHERE guild_id = $1",
+            let q = sqlx::query!(
+                "SELECT * FROM quote WHERE guild_id = $1  ORDER BY RANDOM () LIMIT 1",
                 &i64::from(guild.id),
             )
-            .fetch(&pool);
+            .fetch_one(&pool)
+            .await?;
 
-            while let Some(row) = rows.try_next().await? {
-                quotes.push((row.url, row.name));
-            }
-        }
-
-        let quote = match quotes.choose(&mut rand::thread_rng()) {
-            Some(x) => x,
-            None => return Ok(()),
+            (q.url, q.name)
         };
 
         if let Some(manager) = songbird::get(ctx).await {
