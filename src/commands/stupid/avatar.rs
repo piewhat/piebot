@@ -1,4 +1,4 @@
-use serenity::framework::standard::{CommandResult, macros::command};
+use serenity::framework::standard::{macros::command, CommandResult};
 use serenity::model::prelude::*;
 use serenity::prelude::*;
 
@@ -13,10 +13,12 @@ async fn avatar(ctx: &Context, msg: &Message) -> CommandResult {
 
     let avatar_url = user.avatar_url();
 
-    let _ = msg.channel_id.say(
-        &ctx.http,
-        avatar_url.unwrap_or("Unable to retrieve avatar.".to_string()),
-    ).await;
+    msg.channel_id
+        .say(
+            &ctx.http,
+            avatar_url.unwrap_or("Unable to retrieve avatar.".to_string()),
+        )
+        .await?;
 
     Ok(())
 }

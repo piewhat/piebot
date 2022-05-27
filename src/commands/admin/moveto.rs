@@ -6,12 +6,12 @@ use serenity::prelude::*;
 #[description("Moves all users that are in the same voice channel as the user that inputted the command to whichever other voice channel is specified.")]
 #[only_in(guilds)]
 async fn moveto(ctx: &Context, msg: &Message, args: Args) -> CommandResult {
-    let guild = match msg.guild(&ctx).await {
+    let guild = match msg.guild(&ctx) {
         Some(guild) => guild,
         None => {
-            let _ = msg
-                .channel_id
-                .say(&ctx.http, "Groups and DMs not supported");
+            msg.channel_id
+                .say(&ctx.http, "Groups and DMs not supported")
+                .await?;
 
             return Ok(());
         }
@@ -55,9 +55,9 @@ async fn moveto(ctx: &Context, msg: &Message, args: Args) -> CommandResult {
         };
 
         if uv_id.as_u64() == ac_id.as_u64() {
-            let _ = guild
+            guild
                 .move_member(&ctx.http, uv.0.to_user(&ctx).await?, &channels[0])
-                .await;
+                .await?;
         }
     }
 

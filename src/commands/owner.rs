@@ -1,5 +1,5 @@
-use ron::from_str;
 use crate::ShardManagerContainer;
+use ron::from_str;
 use serenity::framework::standard::{macros::command, CommandResult};
 use serenity::model::prelude::*;
 use serenity::prelude::*;
@@ -26,9 +26,9 @@ async fn quit(ctx: &Context, msg: &Message) -> CommandResult {
 #[command]
 #[owners_only]
 async fn test(ctx: &Context, msg: &Message) -> CommandResult {
-    let guild = msg.guild(&ctx.cache).await.unwrap();
+    let guild = msg.guild(&ctx.cache).unwrap();
 
-    let names =  std::fs::read_to_string("name.ron")?;
+    let names = std::fs::read_to_string("name.ron")?;
     let config: HashMap<u64, &str> = match from_str(&names) {
         Ok(x) => x,
         Err(e) => {
@@ -50,13 +50,13 @@ async fn test(ctx: &Context, msg: &Message) -> CommandResult {
         };
 
         if id.0 == 92240576992268288 {
-            continue
+            continue;
         }
 
-        let a = guild.edit_member(&ctx, id, |m| m.nickname(new_name)).await;
+        let a = guild.edit_member(&ctx, id, |m| m.nickname(*new_name)).await;
 
         match a {
-            Ok(_) => {},
+            Ok(_) => {}
             Err(e) => println!("{}", e),
         }
     }

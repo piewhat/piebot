@@ -23,7 +23,7 @@ async fn auth_check(
             .clone()
     };
 
-    let guild = match msg.guild(&ctx).await {
+    let guild = match msg.guild(&ctx) {
         Some(guild) => guild.clone(),
         None => return Err(Reason::Log(String::from("guild not found."))),
     };

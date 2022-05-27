@@ -7,7 +7,7 @@ use serenity::{
 #[command]
 #[only_in(guilds)]
 async fn join(ctx: &Context, msg: &Message) -> CommandResult {
-    if let Some(guild) = msg.guild(&ctx.cache).await {
+    if let Some(guild) = msg.guild(&ctx.cache) {
         let channel_id = guild
             .voice_states
             .get(&msg.author.id)

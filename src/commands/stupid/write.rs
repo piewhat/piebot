@@ -1,4 +1,4 @@
-use serenity::framework::standard::{Args, CommandResult, macros::command};
+use serenity::framework::standard::{macros::command, Args, CommandResult};
 use serenity::model::prelude::*;
 use serenity::prelude::*;
 
@@ -46,7 +46,7 @@ async fn write(ctx: &Context, msg: &Message, args: Args) -> CommandResult {
         .replace("9", "9⃣ ")
         .replace("0", "0⃣ ");
 
-    let _ = msg.channel_id.say(&ctx.http, w).await;
+    msg.channel_id.say(&ctx.http, w).await?;
 
     Ok(())
 }

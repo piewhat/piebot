@@ -9,16 +9,19 @@ use serenity::Error;
 #[only_in(guilds)]
 async fn purge(ctx: &Context, msg: &Message, args: Args) -> CommandResult {
     let limit = args.clone().single::<u64>()?;
-    let _ = msg.delete(&ctx).await;
-    let messages = msg.channel_id.messages(&ctx.http, |g| g.limit(limit)).await?;
+    msg.delete(&ctx).await?;
+    let messages = msg
+        .channel_id
+        .messages(&ctx.http, |g| g.limit(limit))
+        .await?;
 
     match msg.channel_id.delete_messages(&ctx.http, messages).await {
         Ok(()) => {}
         Err(Error::Model(ModelError::BulkDeleteAmount)) => {
-            let _ = msg.channel_id.say(&ctx.http, "Provided too few or too many messages to delete. Must provide at least 2 and at most 100 messages to delete.").await;
+            msg.channel_id.say(&ctx.http, "Provided too few or too many messages to delete. Must provide at least 2 and at most 100 messages to delete.").await?;
         }
         Err(_) => {
-            let _ = msg.channel_id.say(&ctx.http, "Failed").await;
+            msg.channel_id.say(&ctx.http, "Failed").await?;
         }
     };
 

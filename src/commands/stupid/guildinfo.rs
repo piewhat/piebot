@@ -20,37 +20,36 @@ async fn guildinfo(ctx: &Context, msg: &Message) -> CommandResult {
     };
 
     let cache = ctx.cache.clone();
-    let member = match cache.member(pguild.id, pguild.owner_id).await {
+    let member = match cache.member(pguild.id, pguild.owner_id) {
         Some(member) => member,
         None => {
             return Err("Faild to match member.".into());
         }
     };
 
-    let highest_role_info = match member.highest_role_info(&ctx.cache).await {
+    let highest_role_info = match member.highest_role_info(&ctx.cache) {
         Some(info) => info,
         None => return Err("Faild to match role info.".into()),
     };
 
-    let colour = match highest_role_info.0.to_role_cached(&ctx.cache).await {
+    let colour = match highest_role_info.0.to_role_cached(&ctx.cache) {
         Some(role) => role.colour,
         None => return Err("Faild to match role colour.".into()),
     };
 
-    let _ = msg
-        .channel_id
+    msg.channel_id
         .send_message(&ctx.http, |m| {
             m.embed(|e| {
                 e.author(|a| a.name(&pguild.name).icon_url(&icon))
                     .color(colour)
                     .field(
                         "Guild owner",
-                        format!("<@{}>", pguild.owner_id.as_u64()),
+                        &format!("<@{}>", pguild.owner_id.as_u64()),
                         false,
                     )
                     .field(
                         "Guild status",
-                        format!(
+                        &format!(
                             "**Member count:** `{}`\n**Created at:** `{}`",
                             member_count, created_at
                         ),
@@ -58,7 +57,7 @@ async fn guildinfo(ctx: &Context, msg: &Message) -> CommandResult {
                     )
             })
         })
-        .await;
+        .await?;
 
     Ok(())
 }

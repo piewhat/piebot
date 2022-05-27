@@ -1,5 +1,5 @@
 use rand::prelude::SliceRandom;
-use serenity::framework::standard::{CommandResult, macros::command};
+use serenity::framework::standard::{macros::command, CommandResult};
 use serenity::model::prelude::*;
 use serenity::prelude::*;
 
@@ -12,7 +12,7 @@ async fn flip(ctx: &Context, msg: &Message) -> CommandResult {
         None => return Err("Faild to pick side.".into()),
     };
 
-    let _ = msg.channel_id.say(&ctx.http, side).await;
+    msg.channel_id.say(&ctx.http, *side).await?;
 
     Ok(())
 }

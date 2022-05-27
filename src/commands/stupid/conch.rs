@@ -37,7 +37,7 @@ async fn conch(ctx: &Context, msg: &Message) -> CommandResult {
         None => panic!(),
     };
 
-    let _ = msg.channel_id.say(&ctx.http, phrase).await;
+    msg.channel_id.say(&ctx.http, *phrase).await?;
 
     Ok(())
 }

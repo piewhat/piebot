@@ -31,12 +31,11 @@ async fn enable(ctx: &Context, msg: &Message, args: Args) -> CommandResult {
     .await
     {
         if result.rows_affected() == 0 {
-            let _ = msg.channel_id.say(&ctx.http, "Failed").await;
+            msg.channel_id.say(&ctx.http, "Failed").await?;
         } else {
-            let _ = msg
-                .channel_id
+            msg.channel_id
                 .say(&ctx.http, format!("Enabled `{}`.", command))
-                .await;
+                .await?;
         }
     }
 

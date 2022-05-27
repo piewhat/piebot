@@ -7,7 +7,7 @@ use serenity::prelude::*;
 #[description("Removes the mentioned members and roles from the voice channel.")]
 #[only_in(guilds)]
 async fn boop(ctx: &Context, msg: &Message) -> CommandResult {
-    if let Some(guild) = msg.guild(&ctx).await {
+    if let Some(guild) = msg.guild(&ctx) {
         let vc = guild
             .create_channel(&ctx, |c| c.name("boop").kind(ChannelType::Voice))
             .await?;

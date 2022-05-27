@@ -42,7 +42,7 @@ async fn play(ctx: &Context, msg: &Message, args: Args) -> CommandResult {
         let id = match search_results["items"][0]["id"]["videoId"].as_str() {
             Some(id) => id,
             None => {
-                let _ = msg.channel_id.say(&ctx.http, "No results.");
+                msg.channel_id.say(&ctx.http, "No results.").await?;
                 return Ok(());
             }
         };
@@ -57,7 +57,7 @@ async fn play(ctx: &Context, msg: &Message, args: Args) -> CommandResult {
         time = start.parse::<u64>()?;
     }
 
-    if let Some(guild) = msg.guild(&ctx.cache).await {
+    if let Some(guild) = msg.guild(&ctx.cache) {
         if let Some(manager) = songbird::get(ctx).await {
             let mut source = songbird::ytdl(&url).await?;
 

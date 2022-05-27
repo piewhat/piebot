@@ -1,4 +1,4 @@
-use std::{io::Cursor, env};
+use std::{env, io::Cursor};
 
 use serenity::framework::standard::{macros::command, Args, CommandResult};
 use serenity::model::prelude::*;
@@ -27,18 +27,16 @@ async fn image(ctx: &Context, msg: &Message, args: Args) -> CommandResult {
     let items = match search_results["items"].as_array() {
         Some(items) => items,
         None => {
-            let _ = msg.channel_id.say(&ctx.http, "No results.");
+            msg.channel_id.say(&ctx.http, "No results.").await?;
             return Ok(());
         }
     };
 
     for e in items {
         let link = match e["link"].as_str() {
-            Some(link) => { 
-                link
-            },
+            Some(link) => link,
             None => {
-                let _ = msg.channel_id.say(&ctx.http, "No results.");
+                msg.channel_id.say(&ctx.http, "No results.").await?;
                 return Ok(());
             }
         };
@@ -57,23 +55,25 @@ async fn image(ctx: &Context, msg: &Message, args: Args) -> CommandResult {
 
             let bytes = reqwest::get(link).await?.bytes().await?;
 
-            if let Err(err) = ImageReader::new(Cursor::new(bytes.clone())).with_guessed_format()?.decode() {
+            if let Err(err) = ImageReader::new(Cursor::new(bytes.clone()))
+                .with_guessed_format()?
+                .decode()
+            {
                 println!("{}", err);
                 continue;
             }
 
             if bytes.len() > 8000000 {
-                let _ = msg.channel_id.say(&ctx.http, link).await;
+                msg.channel_id.say(&ctx.http, link).await?;
             }
 
-            let _ = msg
-                .channel_id
+            msg.channel_id
                 .send_files(
                     &ctx,
                     vec![(bytes.as_ref(), format!("{}.{}", title, ext).as_str())],
                     |m| m,
                 )
-                .await;
+                .await?;
             break;
         }
     }

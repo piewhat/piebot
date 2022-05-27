@@ -1,5 +1,5 @@
 use chrono::Utc;
-use serenity::framework::standard::{CommandResult, macros::command};
+use serenity::framework::standard::{macros::command, CommandResult};
 use serenity::model::prelude::*;
 use serenity::prelude::*;
 
@@ -16,10 +16,12 @@ async fn accident(ctx: &Context, msg: &Message) -> CommandResult {
         .cloned()
         .expect("Expected StartTime in ShareMap.");
     let duration = Utc::now().signed_duration_since(start_time);
-    let _ = msg.channel_id.say(
-        &ctx.http,
-        format!("{} days since last accident.", duration.num_days()),
-    ).await;
+    msg.channel_id
+        .say(
+            &ctx.http,
+            format!("{} days since last accident.", duration.num_days()),
+        )
+        .await?;
 
     Ok(())
 }

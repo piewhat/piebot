@@ -1,11 +1,16 @@
-use serenity::framework::standard::{CommandResult, macros::command};
+use serenity::framework::standard::{macros::command, CommandResult};
 use serenity::model::prelude::*;
 use serenity::prelude::*;
 
 #[command]
 #[description("Responds with a joke from r/Jokes.")]
 async fn joke(ctx: &Context, msg: &Message) -> CommandResult {
-    let joke_json = reqwest::Client::new().get("https://reddit.com/r/Jokes/random.json").send().await?.json::<serde_json::Value>().await?;
+    let joke_json = reqwest::Client::new()
+        .get("https://reddit.com/r/Jokes/random.json")
+        .send()
+        .await?
+        .json::<serde_json::Value>()
+        .await?;
 
     let url = joke_json[0]["data"]["children"][0]["data"]["url"]
         .as_str()
@@ -18,7 +23,7 @@ async fn joke(ctx: &Context, msg: &Message) -> CommandResult {
     let title = match joke_json[0]["data"]["children"][0]["data"]["title"].as_str() {
         Some(title) => {
             if title.len() > 256 {
-                let _ = msg.channel_id.say(&ctx.http, url);
+                msg.channel_id.say(&ctx.http, url).await?;
                 return Ok(());
             }
 
@@ -30,7 +35,7 @@ async fn joke(ctx: &Context, msg: &Message) -> CommandResult {
     let selftext = match joke_json[0]["data"]["children"][0]["data"]["selftext"].as_str() {
         Some(selftext) => {
             if selftext.len() > 2048 {
-                let _ = msg.channel_id.say(&ctx.http, url);
+                msg.channel_id.say(&ctx.http, url).await?;
                 return Ok(());
             }
 
@@ -39,7 +44,7 @@ async fn joke(ctx: &Context, msg: &Message) -> CommandResult {
         None => "Error",
     };
 
-    let _ = msg.channel_id.send_message(&ctx.http, |m| {
+    msg.channel_id.send_message(&ctx.http, |m| {
         m.embed(|e| {
             e.author(|a| {
                 a.name("/r/Jokes")
@@ -52,7 +57,7 @@ async fn joke(ctx: &Context, msg: &Message) -> CommandResult {
                 .footer(|f| f.text(format!("by {}", author)))
                 .color((255, 173, 188))
             })
-        }).await;
+        }).await?;
 
     Ok(())
 }

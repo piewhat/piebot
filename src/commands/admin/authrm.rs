@@ -49,13 +49,12 @@ async fn authremove(ctx: &Context, msg: &Message, args: Args) -> CommandResult {
             {};
         }
 
-        let role_name = match ctx.cache.role(guild_id, role_id as u64).await {
+        let role_name = match ctx.cache.role(guild_id, role_id as u64) {
             Some(role) => role.name,
             None => {
-                let _ = msg
-                    .channel_id
+                msg.channel_id
                     .say(&ctx.http, "Error finding role info")
-                    .await;
+                    .await?;
 
                 return Err("Error finding role info".into());
             }
@@ -64,12 +63,15 @@ async fn authremove(ctx: &Context, msg: &Message, args: Args) -> CommandResult {
         fields.push((role_name, commands.join("\n"), true));
     }
 
-    let _ = msg
-        .channel_id
+    let fields = fields
+        .iter()
+        .map(|(n, v, i)| (n.as_str(), v.as_str(), i.clone()));
+
+    msg.channel_id
         .send_message(&ctx.http, |m| {
             m.embed(|e| e.title("Removed").color((255, 255, 255)).fields(fields))
         })
-        .await;
+        .await?;
 
     Ok(())
 }

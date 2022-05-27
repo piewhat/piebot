@@ -32,18 +32,18 @@ async fn addwisdom(ctx: &Context, msg: &Message, args: Args) -> CommandResult {
     .await
     {
         if result.rows_affected() == 0 {
-            let _ = msg
+            msg
             .channel_id
             .say(
                 &ctx.http,
                 format!("`{}` is already a wisdom.", args.message()),
             )
-            .await;
+            .await?;
         } else {
-            let _ = msg
+            msg
             .channel_id
             .say(&ctx.http, format!("Added `{}`", args.message()))
-            .await;
+            .await?;
         }
     }
 

@@ -34,8 +34,7 @@ async fn wisdominfo(ctx: &Context, msg: &Message, args: Args) -> CommandResult {
             None => return Ok(()),
         };
 
-        let _ = msg
-            .channel_id
+        msg.channel_id
             .send_message(&ctx.http, |m| {
                 m.embed(|e| {
                     e.title("Info")
@@ -47,7 +46,7 @@ async fn wisdominfo(ctx: &Context, msg: &Message, args: Args) -> CommandResult {
                         .color(0x36393e)
                 })
             })
-            .await;
+            .await?;
     };
 
     Ok(())

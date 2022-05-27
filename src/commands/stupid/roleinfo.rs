@@ -1,4 +1,4 @@
-use serenity::framework::standard::{CommandResult, macros::command};
+use serenity::framework::standard::{macros::command, CommandResult};
 use serenity::model::prelude::*;
 use serenity::prelude::*;
 
@@ -18,21 +18,23 @@ async fn roleinfo(ctx: &Context, msg: &Message) -> CommandResult {
     };
 
     let role_id = msg.mention_roles.clone()[0];
-    let role = match role_id.to_role_cached(&ctx).await {
+    let role = match role_id.to_role_cached(&ctx) {
         Some(role) => role,
         None => return Ok(()),
     };
 
     let created_at = role_id.created_at().format("%a %b %e %r %Y").to_string();
 
-    let _ = msg.channel_id.send_message(&ctx.http, |m| {
-        m.embed(|e| {
-            e.author(|a| a.name(&pguild.name).icon_url(icon))
-                .title(role.name)
-                .description(format!("Created at `{}`", created_at))
-                .color(role.colour)
+    msg.channel_id
+        .send_message(&ctx.http, |m| {
+            m.embed(|e| {
+                e.author(|a| a.name(&pguild.name).icon_url(icon))
+                    .title(role.name)
+                    .description(format!("Created at `{}`", created_at))
+                    .color(role.colour)
+            })
         })
-    }).await;
+        .await?;
 
     Ok(())
 }

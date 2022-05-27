@@ -6,12 +6,12 @@ use serenity::prelude::*;
 #[description("Locks whichever voice channel the user happens to be in at the given time.")]
 #[only_in(guilds)]
 async fn lock(ctx: &Context, msg: &Message) -> CommandResult {
-    let guild = match msg.guild(&ctx.cache).await {
+    let guild = match msg.guild(&ctx.cache) {
         Some(guild) => guild,
         None => {
-            let _ = msg
-                .channel_id
-                .say(&ctx.http, "Groups and DMs not supported").await;
+            msg.channel_id
+                .say(&ctx.http, "Groups and DMs not supported")
+                .await?;
 
             return Ok(());
         }
@@ -25,7 +25,7 @@ async fn lock(ctx: &Context, msg: &Message) -> CommandResult {
     let channel = match channel_id {
         Some(channel) => channel,
         None => {
-            let _ = msg.reply(&ctx, "Not in a voice channel").await;
+            msg.reply(&ctx, "Not in a voice channel").await?;
             return Err("Not in a voice channel.".into());
         }
     };
@@ -42,7 +42,7 @@ async fn lock(ctx: &Context, msg: &Message) -> CommandResult {
         }
     }
 
-    let _ = channel.edit(&ctx.http, |c| c.user_limit(users)).await;
+    channel.edit(&ctx.http, |c| c.user_limit(users)).await?;
 
     Ok(())
 }

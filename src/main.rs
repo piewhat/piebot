@@ -21,12 +21,11 @@ use serenity::{
         channel::{Channel, Message, Reaction, ReactionType},
         event::ResumedEvent,
         id::{ChannelId, UserId},
-        interactions::message_component::ButtonStyle,
-        prelude::Ready,
+        prelude::{component::ButtonStyle, Ready},
     },
     prelude::*,
 };
-use songbird::SerenityInit;
+use songbird::serenity::SerenityInit;
 use sqlx::postgres::PgPoolOptions;
 use std::{collections::HashMap, collections::HashSet, env, sync::Arc};
 use tracing::{error, info};
@@ -75,7 +74,7 @@ async fn main() {
     let token = env::var("DISCORD_TOKEN").expect("Expected a token in the environment");
     let app_id = env::var("APPLICATION_ID").expect("Expected a app id in the environment");
 
-    let http = serenity::http::Http::new_with_token(&token);
+    let http = serenity::http::Http::new(&token);
 
     let (owners, _bot_id) = match http.get_current_application_info().await {
         Ok(info) => {
@@ -97,7 +96,7 @@ async fn main() {
         .group(&VOICE_GROUP)
         .group(&STUPID_GROUP);
 
-    let mut client = Client::builder(&token)
+    let mut client = Client::builder(&token, GatewayIntents::all())
         .application_id(app_id.parse().unwrap())
         .event_handler(Handler)
         .framework(framework)
@@ -143,7 +142,7 @@ async fn help(
     groups: &[&'static CommandGroup],
     owners: HashSet<UserId>,
 ) -> CommandResult {
-    help_commands::with_embeds(context, msg, args, &help_options, groups, owners).await;
+    help_commands::with_embeds(context, msg, args, &help_options, groups, owners).await?;
     Ok(())
 }
 

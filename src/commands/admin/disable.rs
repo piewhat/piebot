@@ -16,13 +16,12 @@ async fn disable(ctx: &Context, msg: &Message, args: Args) -> CommandResult {
     let command = args.clone().single::<String>()?;
 
     if command == "disable" || command == "enable" {
-        let _ = msg
-            .channel_id
+        msg.channel_id
             .say(
                 &ctx.http,
                 format!("I can't let you do that <@{}>.", msg.author.id),
             )
-            .await;
+            .await?;
 
         return Ok(());
     }
@@ -44,16 +43,14 @@ async fn disable(ctx: &Context, msg: &Message, args: Args) -> CommandResult {
     .await
     {
         if result.rows_affected() == 0 {
-            let _ = msg
-                .channel_id
+            msg.channel_id
                 .say(&ctx.http, "Command is already disabled.")
-                .await;
+                .await?;
             return Ok(());
         } else {
-            let _ = msg
-                .channel_id
+            msg.channel_id
                 .say(&ctx.http, format!("Disabled `{}`.", command))
-                .await;
+                .await?;
         }
     }
 

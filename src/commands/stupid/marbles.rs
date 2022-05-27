@@ -51,8 +51,7 @@ async fn marbles(ctx: &Context, msg: &Message) -> CommandResult {
     .execute(&pool)
     .await {};
 
-    let _ = msg
-        .channel_id
+    msg.channel_id
         .say(
             &ctx.http,
             format!(
@@ -60,7 +59,7 @@ async fn marbles(ctx: &Context, msg: &Message) -> CommandResult {
                 user_id, lost_marbles, total_marbles
             ),
         )
-        .await;
+        .await?;
 
     Ok(())
 }

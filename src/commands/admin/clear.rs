@@ -7,6 +7,8 @@ use serenity::prelude::*;
 #[only_in(guilds)]
 async fn clear(ctx: &Context, msg: &Message) -> CommandResult {
     let new_lines = "\n".repeat(1998);
-    let _ = msg.channel_id.say(&ctx.http, &format!(".{}.", &new_lines)).await;
+    msg.channel_id
+        .say(&ctx.http, &format!(".{}.", &new_lines))
+        .await?;
     Ok(())
 }

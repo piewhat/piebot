@@ -53,7 +53,7 @@ async fn wisdom(ctx: &Context, msg: &Message, args: Args) -> CommandResult {
         None => return Err("Failed to pick wisdom.".into()),
     };
 
-    let _ = msg.channel_id.say(&ctx.http, w).await;
+    msg.channel_id.say(&ctx.http, w).await?;
 
     Ok(())
 }

@@ -1,4 +1,4 @@
-use serenity::framework::standard::{CommandResult, macros::command};
+use serenity::framework::standard::{macros::command, CommandResult};
 use serenity::model::prelude::*;
 use serenity::prelude::*;
 use serenity::utils::Colour;
@@ -20,7 +20,7 @@ async fn userinfo(ctx: &Context, msg: &Message) -> CommandResult {
     }
 
     let cache = ctx.cache.clone();
-    let member = match cache.member(pguild.id, member).await {
+    let member = match cache.member(pguild.id, member) {
         Some(member) => member,
         None => return Err("Faild to match member.".into()),
     };
@@ -33,36 +33,38 @@ async fn userinfo(ctx: &Context, msg: &Message) -> CommandResult {
         None => return Err("Faild to match join_at.".into()),
     };
 
-    let highest_role = match member.highest_role_info(&ctx).await {
+    let highest_role = match member.highest_role_info(&ctx) {
         Some(role) => format!("<@&{}>", role.0.as_u64()),
         None => String::from("None"),
     };
 
-    let role = match member.highest_role_info(&ctx).await {
+    let role = match member.highest_role_info(&ctx) {
         Some(role) => role.0.to_role_cached(&ctx),
         None => return Err("Faild to match role info.".into()),
     };
 
-    let colour = match role.await {
+    let colour = match role {
         Some(c) => c.colour,
         None => Colour::new(0),
     };
 
-    let _ = msg.channel_id.send_message(&ctx.http, |m| {
-        m.embed(|e| {
-            e.author(|a| a.name(&name).icon_url(&icon_url.clone()))
-                .title(&pguild.name)
-                .color(colour)
-                .field(
-                    "User status",
-                    format!(
-                        "**Joined {}:** `{}`\n**Highest role:** {}",
-                        &pguild.name, joined_at, highest_role
-                    ),
-                    false,
-                )
+    msg.channel_id
+        .send_message(&ctx.http, |m| {
+            m.embed(|e| {
+                e.author(|a| a.name(&name).icon_url(&icon_url.clone()))
+                    .title(&pguild.name)
+                    .color(colour)
+                    .field(
+                        "User status",
+                        &format!(
+                            "**Joined {}:** `{}`\n**Highest role:** {}",
+                            &pguild.name, joined_at, highest_role
+                        ),
+                        false,
+                    )
+            })
         })
-    }).await;
+        .await?;
 
     Ok(())
 }

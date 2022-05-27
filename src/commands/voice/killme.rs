@@ -7,7 +7,7 @@ use serenity::prelude::*;
 #[description("Don't use this ever.")]
 #[only_in(guilds)]
 async fn killme(ctx: &Context, msg: &Message) -> CommandResult {
-    if let Some(guild) = msg.guild(&ctx.cache).await {
+    if let Some(guild) = msg.guild(&ctx.cache) {
         let tracks_lock = {
             let data_read = ctx.data.read().await;
             data_read

@@ -20,7 +20,7 @@ async fn quote(ctx: &Context, msg: &Message, args: Args) -> CommandResult {
     };
 
     let mut quotes: Vec<(String, String)> = vec![];
-    if let Some(guild) = msg.guild(&ctx.cache).await {
+    if let Some(guild) = msg.guild(&ctx.cache) {
         if !args.is_empty() {
             if let Ok(row) = sqlx::query!(
                 "SELECT * FROM quote WHERE guild_id = $1 AND LOWER(name) LIKE $2",

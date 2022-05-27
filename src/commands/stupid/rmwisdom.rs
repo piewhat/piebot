@@ -32,15 +32,13 @@ async fn rmwisdom(ctx: &Context, msg: &Message, args: Args) -> CommandResult {
     .await
     {
         if result.rows_affected() == 0 {
-            let _ = msg
-                .channel_id
+            msg.channel_id
                 .say(&ctx.http, format!("`{}` is not a wisdom.", args.message()))
-                .await;
+                .await?;
         } else {
-            let _ = msg
-                .channel_id
+            msg.channel_id
                 .say(&ctx.http, format!("Removed `{}`", args.message()))
-                .await;
+                .await?;
         }
     }
 
