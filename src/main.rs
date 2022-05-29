@@ -65,6 +65,11 @@ async fn main() {
         .await
         .expect("Failed to connect to database");
 
+    if let Err(e) = sqlx::migrate!().run(&pool).await {
+        eprintln!("{}", e);
+        return;
+    }
+
     let subscriber = FmtSubscriber::builder()
         .with_env_filter(EnvFilter::from_default_env())
         .finish();
