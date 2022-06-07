@@ -28,12 +28,7 @@ async fn enabled_check(
         None => return Err(Reason::Unknown),
     };
 
-    let names: Vec<String> = co
-        .names
-        .to_owned()
-        .into_iter()
-        .map(|v| v.to_owned())
-        .collect();
+    let names: Vec<String> = co.names.iter().copied().map(|v| v.to_owned()).collect();
 
     let mut rows = sqlx::query!(
         "SELECT * FROM disabled_commands WHERE guild_id = $1 AND command = ANY($2)",
@@ -43,8 +38,7 @@ async fn enabled_check(
     .fetch(&pool);
 
     if let Ok(row) = rows.try_next().await {
-        while let Some(_row) = row {
-            println!("3.5");
+        if row.is_some() {
             return Err(Reason::User(String::from("Missing an allowed role.")));
         }
     }

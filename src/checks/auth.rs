@@ -39,12 +39,7 @@ async fn auth_check(
         return Ok(());
     }
 
-    let names: Vec<String> = co
-        .names
-        .to_owned()
-        .into_iter()
-        .map(|v| v.to_owned())
-        .collect();
+    let names: Vec<String> = co.names.iter().copied().map(|v| v.to_owned()).collect();
 
     let roles: Vec<i64> = member.roles.into_iter().map(|v| v.0 as i64).collect();
 
@@ -54,7 +49,7 @@ async fn auth_check(
     ).fetch(&pool);
 
     if let Ok(row) = rows.try_next().await {
-        while let Some(_row) = row {
+        if row.is_some() {
             return Ok(());
         }
     }

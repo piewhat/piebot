@@ -20,7 +20,7 @@ async fn boop(ctx: &Context, msg: &Message) -> CommandResult {
                 moves.push(guild.move_member(&ctx, user.to_owned(), &vc));
             }
             for role in &msg.mention_roles {
-                for (user, _) in &guild.voice_states {
+                for user in guild.voice_states.keys() {
                     let member = guild.member(&ctx, user).await?;
                     if member.roles.contains(role) {
                         moves.push(guild.move_member(&ctx, member.user, &vc));

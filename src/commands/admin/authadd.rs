@@ -36,11 +36,11 @@ async fn authadd(ctx: &Context, msg: &Message, args: Args) -> CommandResult {
     let mut fields: Vec<(String, String, bool)> = vec![];
 
     for r in &msg.mention_roles {
-        let role_id = r.as_u64().clone() as i64;
+        let role_id = *r.as_u64() as i64;
         for command in commands.clone() {
             let c = str::replace(command.as_ref(), "\n", "");
 
-            if let Err(_) = sqlx::query!(
+            sqlx::query!(
                 "INSERT INTO role_commands (guild_id, role_id, command) values ($1, $2, $3) ON CONFLICT DO NOTHING",
                 &i64::from(guild_id),
                 &role_id,
@@ -48,7 +48,7 @@ async fn authadd(ctx: &Context, msg: &Message, args: Args) -> CommandResult {
                 .trim_matches('"')
                 .trim_matches('\''),
                 
-            ).execute(&pool).await {};
+            ).execute(&pool).await?;
         }
 
         let role_name = match ctx.cache.role(guild_id, role_id as u64) {
@@ -66,7 +66,7 @@ async fn authadd(ctx: &Context, msg: &Message, args: Args) -> CommandResult {
         fields.push((role_name, commands.join("\n"), true));
     }
 
-    let fields = fields.iter().map(|(n, v, i)| (n.as_str(), v.as_str(), i.clone()));
+    let fields = fields.iter().map(|(n, v, i)| (n.as_str(), v.as_str(), *i));
     
     msg
         .channel_id

@@ -83,7 +83,7 @@ async fn urban(ctx: &Context, msg: &Message, args: Args) -> CommandResult {
                 .title(word)
                 .footer(|f| f.text(format!("by {}", author)))
                 .url(permalink)
-                .color(15229474 as i32)
+                .color(15229474_i32)
                 .fields(fields)
             })
         })

@@ -27,9 +27,7 @@ async fn marbles(ctx: &Context, msg: &Message) -> CommandResult {
             .clone()
     };
 
-    let mut total_marbles: i32;
-
-    if let Ok(row) = sqlx::query!(
+    let mut total_marbles = if let Ok(row) = sqlx::query!(
         "SELECT marbles FROM marbles WHERE guild_id = $1 AND user_id = $2",
         &i64::from(guild_id),
         &user_id
@@ -37,19 +35,19 @@ async fn marbles(ctx: &Context, msg: &Message) -> CommandResult {
     .fetch_one(&pool)
     .await
     {
-        total_marbles = row.marbles;
+        row.marbles
     } else {
-        total_marbles = 0;
-    }
+        0
+    };
 
     total_marbles += lost_marbles;
 
-    if let Err(_) = sqlx::query!(
+    sqlx::query!(
         "INSERT INTO marbles (guild_id, user_id, marbles) values ($1, $2, $3) ON CONFLICT (guild_id, user_id) DO UPDATE SET marbles = $3;",
         &i64::from(guild_id), &user_id, &total_marbles
     )
     .execute(&pool)
-    .await {};
+    .await?;
 
     msg.channel_id
         .say(

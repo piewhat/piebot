@@ -38,15 +38,14 @@ async fn authremove(ctx: &Context, msg: &Message, args: Args) -> CommandResult {
         for command in commands.clone() {
             let c = str::replace(command.as_ref(), "\n", "");
 
-            if let Err(_) = sqlx::query!(
+            sqlx::query!(
                 "DELETE FROM role_commands WHERE guild_id = $1 AND role_id = $2 AND command = $3",
                 &i64::from(guild_id),
                 &role_id,
                 &c.trim().trim_matches('"').trim_matches('\''),
             )
             .execute(&pool)
-            .await
-            {};
+            .await?;
         }
 
         let role_name = match ctx.cache.role(guild_id, role_id as u64) {
@@ -63,9 +62,7 @@ async fn authremove(ctx: &Context, msg: &Message, args: Args) -> CommandResult {
         fields.push((role_name, commands.join("\n"), true));
     }
 
-    let fields = fields
-        .iter()
-        .map(|(n, v, i)| (n.as_str(), v.as_str(), i.clone()));
+    let fields = fields.iter().map(|(n, v, i)| (n.as_str(), v.as_str(), *i));
 
     msg.channel_id
         .send_message(&ctx.http, |m| {

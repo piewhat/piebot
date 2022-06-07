@@ -23,13 +23,13 @@ async fn starboard(ctx: &Context, msg: &Message, _args: Args) -> CommandResult {
 
     let channel = msg.channel(&ctx.http).await?;
 
-    if let Ok(_) = sqlx::query!(
+    if (sqlx::query!(
         "INSERT INTO starboard (guild_id, channel_id) values ($1, $2) ON CONFLICT (guild_id) DO UPDATE SET channel_id = $2;",
         &i64::from(guild_id),
         &i64::from(channel.id())
     )
     .execute(&pool)
-    .await
+    .await).is_ok()
     {
         msg
             .channel_id

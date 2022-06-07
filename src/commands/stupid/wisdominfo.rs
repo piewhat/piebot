@@ -41,7 +41,7 @@ async fn wisdominfo(ctx: &Context, msg: &Message, args: Args) -> CommandResult {
                         .description(format!(
                             "Added by <@{}>, {}",
                             row.user_id,
-                            time.format("%a %b %e %Y").to_string()
+                            time.format("%a %b %e %Y")
                         ))
                         .color(0x36393e)
                 })

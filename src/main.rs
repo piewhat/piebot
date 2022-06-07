@@ -147,7 +147,7 @@ async fn help(
     groups: &[&'static CommandGroup],
     owners: HashSet<UserId>,
 ) -> CommandResult {
-    help_commands::with_embeds(context, msg, args, &help_options, groups, owners).await?;
+    help_commands::with_embeds(context, msg, args, help_options, groups, owners).await?;
     Ok(())
 }
 
@@ -289,14 +289,12 @@ async fn starboard(
             let star_message = channel.message(&ctx.http, *message_id).await?;
             star_message.delete(&ctx.http).await?;
         }
-    } else {
-        if let Some(message_id) = star_channel {
-            let mut star_message = channel.message(&ctx.http, *message_id).await?;
-            if let Some(embed) = star_message.embeds.first() {
-                let mut embed = CreateEmbed::from(embed.clone());
-                embed.footer(|f| f.text(format!("⭐ {}", stars)));
-                star_message.edit(&ctx.http, |m| m.set_embed(embed)).await?;
-            }
+    } else if let Some(message_id) = star_channel {
+        let mut star_message = channel.message(&ctx.http, *message_id).await?;
+        if let Some(embed) = star_message.embeds.first() {
+            let mut embed = CreateEmbed::from(embed.clone());
+            embed.footer(|f| f.text(format!("⭐ {}", stars)));
+            star_message.edit(&ctx.http, |m| m.set_embed(embed)).await?;
         }
     }
 

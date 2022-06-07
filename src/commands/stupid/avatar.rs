@@ -16,7 +16,7 @@ async fn avatar(ctx: &Context, msg: &Message) -> CommandResult {
     msg.channel_id
         .say(
             &ctx.http,
-            avatar_url.unwrap_or("Unable to retrieve avatar.".to_string()),
+            avatar_url.unwrap_or_else(|| "Unable to retrieve avatar.".to_string()),
         )
         .await?;
 

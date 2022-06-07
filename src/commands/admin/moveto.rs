@@ -34,7 +34,7 @@ async fn moveto(ctx: &Context, msg: &Message, args: Args) -> CommandResult {
         }
     }
 
-    if channels.len() == 0 {
+    if channels.is_empty() {
         return Err("Channels length is 0.".into());
     }
 

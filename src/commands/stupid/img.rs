@@ -49,7 +49,7 @@ async fn image(ctx: &Context, msg: &Message, args: Args) -> CommandResult {
             let title = e["title"].as_str().unwrap_or("image");
 
             let ext = match e["mime"].as_str() {
-                Some(s) => s.split("/").last().unwrap_or("error"),
+                Some(s) => s.split('/').last().unwrap_or("error"),
                 None => return Err("JSON did not contain a mime.".into()),
             };
 

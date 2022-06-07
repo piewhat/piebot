@@ -63,7 +63,7 @@ async fn authinfo(ctx: &Context, msg: &Message) -> CommandResult {
 
     let fields = fields
         .iter()
-        .map(|(n, v, i)| (n.as_str(), v.as_str(), i.clone()));
+        .map(|(n, v, i)| (n.as_str(), v.as_str(), *i));
 
     msg.channel_id
         .send_message(&ctx.http, |m| {

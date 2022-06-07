@@ -15,7 +15,7 @@ async fn userinfo(ctx: &Context, msg: &Message) -> CommandResult {
     let pguild = guild.to_partial_guild(&ctx).await?;
 
     let mut member = msg.author.id;
-    if msg.mentions.clone().len() != 0 {
+    if !msg.mentions.clone().is_empty() {
         member = msg.mentions.clone()[0].id;
     }
 
@@ -26,7 +26,7 @@ async fn userinfo(ctx: &Context, msg: &Message) -> CommandResult {
     };
 
     let name = member.clone().user.name;
-    let icon_url = member.user.avatar_url().unwrap_or("".into());
+    let icon_url = member.user.avatar_url().unwrap_or_else(|| "".into());
 
     let joined_at = match member.joined_at {
         Some(at) => at.format("%a %b %e %r %Y").to_string(),
