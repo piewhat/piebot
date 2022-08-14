@@ -238,7 +238,7 @@ async fn starboard(
                 });
 
                 m.embed(|e| {
-                    e.title(&react_message.content);
+                    e.title(&react_message.content_safe(&ctx.cache));
                     e.author(|a| {
                         if let Some(url) = &react_message.author.avatar_url() {
                             a.icon_url(url);
