@@ -1,67 +1,59 @@
-mod checks;
 mod commands;
-mod data;
-mod groups;
+use commands::*;
 
-use chrono::Utc;
-use data::*;
-use groups::*;
-use serenity::{
-    async_trait,
-    builder::CreateEmbed,
-    framework::{
-        standard::{
-            help_commands,
-            macros::{help, hook},
-            Args, CommandGroup, CommandResult, HelpOptions,
+use futures::TryStreamExt;
+use poise::serenity_prelude as serenity;
+use std::{collections::HashMap, env::var, sync::Arc, time::Duration};
+use tokio::sync::RwLock;
+// Types used by all command functions
+type Error = Box<dyn std::error::Error + Send + Sync>;
+type Context<'a> = poise::Context<'a, Data, Error>;
+
+// Custom user data passed to all command functions
+pub struct Data {
+    songbird: Arc<songbird::Songbird>,
+    wisdoms: Arc<RwLock<HashMap<u64, Vec<String>>>>,
+    quotes: Arc<RwLock<HashMap<u64, Vec<String>>>>,
+    stars: Arc<RwLock<HashMap<u64, (Option<u64>, u32)>>>,
+    pool: sqlx::Pool<sqlx::Postgres>,
+}
+
+/// Show this help menu
+#[poise::command(prefix_command, owners_only, track_edits, slash_command)]
+async fn help(
+    ctx: Context<'_>,
+    #[description = "Specific command to show help about"]
+    #[autocomplete = "poise::builtins::autocomplete_command"]
+    command: Option<String>,
+) -> Result<(), Error> {
+    poise::builtins::help(
+        ctx,
+        command.as_deref(),
+        poise::builtins::HelpConfiguration {
+            show_context_menu_commands: true,
+            ..Default::default()
         },
-        StandardFramework,
-    },
-    model::{
-        channel::{Channel, Message, Reaction, ReactionType},
-        event::ResumedEvent,
-        id::{ChannelId, UserId},
-        prelude::{component::ButtonStyle, Ready},
-    },
-    prelude::*,
-};
-use songbird::serenity::SerenityInit;
-use sqlx::postgres::PgPoolOptions;
-use std::{collections::HashMap, collections::HashSet, env, sync::Arc};
-use tracing::{error, info};
-use tracing_subscriber::{EnvFilter, FmtSubscriber};
+    )
+    .await?;
+    Ok(())
+}
 
-struct Handler;
+/// Registers or unregisters application commands in this guild or globally
+#[poise::command(prefix_command, hide_in_help)]
+async fn register(ctx: Context<'_>) -> Result<(), Error> {
+    poise::builtins::register_application_commands_buttons(ctx).await?;
 
-#[async_trait]
-impl EventHandler for Handler {
-    async fn ready(&self, _: Context, ready: Ready) {
-        info!("Connected as {}", ready.user.name);
-    }
-
-    async fn resume(&self, _: Context, _: ResumedEvent) {
-        info!("Resumed");
-    }
-
-    async fn reaction_add(&self, ctx: Context, reaction: Reaction) {
-        starboard(&ctx, &reaction, true).await.unwrap()
-    }
-
-    async fn reaction_remove(&self, ctx: Context, reaction: Reaction) {
-        starboard(&ctx, &reaction, false).await.unwrap()
-    }
+    Ok(())
 }
 
 #[tokio::main]
 async fn main() {
+    env_logger::init();
     dotenv::dotenv().expect("Failed to load .env file");
+    let songbird = songbird::Songbird::serenity();
 
-    let now = Utc::now();
-
-    let pfx = env::var("PREFIX").expect("Expected a token in the environment");
-
-    let pool = PgPoolOptions::new()
-        .connect(&env::var("DATABASE_URL").expect("DATABASE_URL env"))
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .connect(&std::env::var("DATABASE_URL").expect("DATABASE_URL env"))
         .await
         .expect("Failed to connect to database");
 
@@ -70,233 +62,249 @@ async fn main() {
         return;
     }
 
-    let subscriber = FmtSubscriber::builder()
-        .with_env_filter(EnvFilter::from_default_env())
-        .finish();
-
-    tracing::subscriber::set_global_default(subscriber).expect("Failed to start the logger");
-
-    let token = env::var("DISCORD_TOKEN").expect("Expected a token in the environment");
-    let app_id = env::var("APPLICATION_ID").expect("Expected a app id in the environment");
-
-    let http = serenity::http::Http::new(&token);
-
-    let (owners, _bot_id) = match http.get_current_application_info().await {
-        Ok(info) => {
-            let mut owners = HashSet::new();
-            owners.insert(info.owner.id);
-
-            (owners, info.id)
-        }
-        Err(why) => panic!("Could not access application info: {:?}", why),
+    let mut data = Data {
+        songbird: songbird.clone(),
+        wisdoms: Arc::new(RwLock::new(HashMap::new())),
+        quotes: Arc::new(RwLock::new(HashMap::new())),
+        stars: Arc::new(RwLock::new(HashMap::new())),
+        pool: pool.clone(),
     };
 
-    let framework = StandardFramework::new()
-        .configure(|c| c.owners(owners).prefix(&pfx).case_insensitivity(true))
-        .before(before)
-        .after(after)
-        .help(&HELP)
-        .group(&OWNER_GROUP)
-        .group(&ADMIN_GROUP)
-        .group(&VOICE_GROUP)
-        .group(&STUPID_GROUP);
-
-    let mut client = Client::builder(&token, GatewayIntents::all())
-        .application_id(app_id.parse().unwrap())
-        .event_handler(Handler)
-        .framework(framework)
-        .register_songbird()
-        .await
-        .expect("Err creating client");
-
     {
-        let mut data = client.data.write().await;
-        data.insert::<ShardManagerContainer>(client.shard_manager.clone());
-        data.insert::<Database>(pool);
-        data.insert::<StartTime>(now);
-        data.insert::<StarBoard>(Arc::new(Mutex::new(HashMap::default())));
-        data.insert::<Tracks>(Arc::new(Mutex::new(HashMap::default())));
-    }
-
-    let shard_manager = client.shard_manager.clone();
-
-    tokio::spawn(async move {
-        tokio::signal::ctrl_c()
+        let rows = sqlx::query!("SELECT guild_id, name FROM quote",)
+            .fetch_all(&pool)
             .await
-            .expect("Could not register ctrl+c handler");
-        shard_manager.lock().await.shutdown_all().await;
-    });
+            .unwrap();
 
-    if let Err(why) = client.start().await {
-        error!("Client error: {:?}", why);
-    }
-}
+        let mut quotes = HashMap::default();
 
-#[help]
-#[individual_command_tip = "To get help with an individual command, pass its name as an argument to this command."]
-#[command_not_found_text = "Could not find: `{}`."]
-#[max_levenshtein_distance(3)]
-#[lacking_permissions = "Hide"]
-#[lacking_role = "Nothing"]
-#[wrong_channel = "Hide"]
-async fn help(
-    context: &Context,
-    msg: &Message,
-    args: Args,
-    help_options: &'static HelpOptions,
-    groups: &[&'static CommandGroup],
-    owners: HashSet<UserId>,
-) -> CommandResult {
-    help_commands::with_embeds(context, msg, args, help_options, groups, owners).await?;
-    Ok(())
-}
-
-#[hook]
-async fn before(_ctx: &Context, msg: &Message, command_name: &str) -> bool {
-    info!(
-        "Running command '{}' invoked by '{}'",
-        command_name,
-        msg.author.tag()
-    );
-
-    true
-}
-
-#[hook]
-async fn after(_ctx: &Context, _msg: &Message, command_name: &str, command_result: CommandResult) {
-    match command_result {
-        Ok(()) => {}
-        Err(why) => println!("Command '{}' returned error {:?}", command_name, why),
-    }
-}
-
-async fn starboard(
-    ctx: &Context,
-    reaction: &Reaction,
-    new: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
-    if reaction.emoji != ReactionType::Unicode("⭐".into()) {
-        return Ok(());
-    }
-
-    let pool = {
-        let data_read = ctx.data.read().await;
-        data_read
-            .get::<Database>()
-            .expect("Expected a database in TypeMap.")
-            .clone()
-    };
-
-    let star_messages = {
-        let data_read = ctx.data.read().await;
-        data_read
-            .get::<StarBoard>()
-            .expect("Expected a starboard in TypeMap.")
-            .clone()
-    };
-
-    let starboad = sqlx::query!(
-        "SELECT channel_id FROM starboard WHERE guild_id = $1",
-        &i64::from(reaction.guild_id.unwrap()),
-    )
-    .fetch_one(&pool)
-    .await?;
-
-    let channel = match ChannelId(starboad.channel_id as u64)
-        .to_channel(ctx)
-        .await?
-    {
-        Channel::Guild(channel) => channel,
-        _ => return Ok(()),
-    };
-
-    let react_message = reaction.clone().message(&ctx.http).await.unwrap();
-    let mut stars = 0;
-    for r in &react_message.reactions {
-        if r.reaction_type == ReactionType::Unicode("⭐".into()) {
-            stars = r.count;
-            break;
+        for row in rows {
+            let gquotes = quotes.entry(row.guild_id as u64).or_insert(vec![]);
+            if row.name.len() <= 100 {
+                gquotes.push(row.name);
+            }
         }
+
+        data.quotes = Arc::new(RwLock::new(quotes));
+
+        let rows = sqlx::query!("SELECT guild_id, phrase FROM wisdom",)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+
+        let mut wisdoms = HashMap::default();
+
+        for row in rows {
+            let wisdoms = wisdoms.entry(row.guild_id as u64).or_insert(vec![]);
+            if row.phrase.len() <= 100 {
+                wisdoms.push(row.phrase);
+            }
+        }
+
+        data.wisdoms = Arc::new(RwLock::new(wisdoms));
     }
 
-    let user = ctx.http.get_user(react_message.author.id.0).await.unwrap();
-
-    let mut stars_lock = star_messages.lock().await;
-    let star_channel = stars_lock.entry(react_message.id.0).or_insert(None);
-
-    if stars == 3 && new {
-        let message = channel
-            .send_message(&ctx.http, |m| {
-                m.components(|c| {
-                    c.create_action_row(|a| {
-                        a.create_button(|b| {
-                            b.label("Original");
-                            b.url(react_message.link());
-                            b.style(ButtonStyle::Link)
-                        })
-                    })
-                });
-
-                m.embed(|e| {
-                    e.title(&react_message.content_safe(&ctx.cache));
-                    e.author(|a| {
-                        if let Some(url) = &react_message.author.avatar_url() {
-                            a.icon_url(url);
-                        }
-                        a.name(&react_message.author.name)
-                    });
-
-                    if let Some(colour) = user.accent_colour {
-                        e.color(colour);
-                    }
-
-                    e.timestamp(react_message.timestamp);
-                    e.footer(|f| f.text(format!("⭐ {}", stars)));
-
-                    if let Some(a) = react_message.attachments.first() {
-                        if react_message.content.is_empty() {
-                            e.title(&a.filename);
-                        }
-                        if let Some(c) = &a.content_type {
-                            if c.contains("video") {
-                                e.description(c);
-                            } else if c.contains("image") {
-                                e.image(&a.url);
-                            }
-                        }
-                    }
-
-                    if let Some(m) = react_message.embeds.first() {
-                        if let Some(t) = &m.thumbnail {
-                            e.image(&t.url);
-                        }
-
-                        if let Some(i) = &m.image {
-                            e.image(&i.url);
-                        }
-                    }
-
-                    e
-                });
-
-                m
+    let options = poise::FrameworkOptions {
+        commands: vec![
+            help(),
+            register(),
+            voice::p(),
+            voice::dc(),
+            voice::leave(),
+            voice::quote(),
+            general::wisdom(),
+            general::add(),
+            general::remove(),
+            general::command(),
+            general::avatar(),
+            general::boop(),
+            general::server_info(),
+            general::img(),
+            general::user_info(),
+            general::move_to(),
+            general::wumbo(),
+        ],
+        prefix_options: poise::PrefixFrameworkOptions {
+            prefix: Some("~".into()),
+            edit_tracker: Some(poise::EditTracker::for_timespan(Duration::from_secs(3600))),
+            ..Default::default()
+        },
+        /// This code is run before every command
+        pre_command: |ctx| {
+            Box::pin(async move {
+                println!("Executing command {}...", ctx.command().qualified_name);
             })
-            .await?;
+        },
+        /// This code is run after a command if it was successful (returned Ok)
+        post_command: |ctx| {
+            Box::pin(async move {
+                println!("Executed command {}!", ctx.command().qualified_name);
+            })
+        },
+        command_check: Some(|ctx| {
+            Box::pin(async move {
+                let pool = ctx.data().pool.clone();
+                let command = ctx.invoked_command_name();
+                let guild = if let Some(guild) = ctx.guild() {
+                    guild
+                } else {
+                    return Ok(true);
+                };
 
-        *star_channel = Some(message.id.0);
-    } else if stars == 0 {
-        if let Some(message_id) = star_channel {
-            let star_message = channel.message(&ctx.http, *message_id).await?;
-            star_message.delete(&ctx.http).await?;
-        }
-    } else if let Some(message_id) = star_channel {
-        let mut star_message = channel.message(&ctx.http, *message_id).await?;
-        if let Some(embed) = star_message.embeds.first() {
-            let mut embed = CreateEmbed::from(embed.clone());
-            embed.footer(|f| f.text(format!("⭐ {}", stars)));
-            star_message.edit(&ctx.http, |m| m.set_embed(embed)).await?;
-        }
-    }
+                if ctx.author().id == guild.owner_id {
+                    return Ok(true);
+                }
 
-    Ok(())
+                if let Ok(row) = sqlx::query!(
+                    "SELECT * FROM disabled_commands WHERE guild_id = $1 AND command = $2",
+                    &i64::from(guild.id),
+                    &command
+                )
+                .fetch(&pool)
+                .try_next()
+                .await
+                {
+                    if row.is_none() {
+                        return Ok(true);
+                    }
+                };
+
+                ctx.say("Command is disabled").await?;
+                Ok(false)
+            })
+        }),
+        listener: |ctx, event, _framework, data| {
+            Box::pin(async move {
+                let reaction = match event {
+                    poise::Event::ReactionAdd { add_reaction } => (add_reaction, true),
+                    poise::Event::ReactionRemove { removed_reaction } => (removed_reaction, false),
+                    _ => return Ok(()),
+                };
+
+                if reaction.0.emoji != serenity::ReactionType::Unicode("⭐".into()) {
+                    return Ok(());
+                }
+
+                let guild_id = if let Some(guild_id) = reaction.0.guild_id {
+                    guild_id
+                } else {
+                    return Ok(());
+                };
+
+                let starboard = Arc::clone(&data.stars);
+                let mut starboard = starboard.write().await;
+                let (star_message_id, stars) = starboard
+                    .entry(reaction.0.message_id.0)
+                    .or_insert((None, 0));
+
+                if reaction.1 {
+                    *stars += 1;
+                } else {
+                    *stars -= 1;
+                }
+
+                let channels = guild_id.channels(&ctx.http).await?;
+
+                let channel =
+                    if let Some(channel) = channels.iter().find(|(_, gc)| gc.name == "starboard") {
+                        channel
+                    } else {
+                        return Ok(());
+                    };
+
+                let react_message = reaction.0.message(&ctx.http).await?;
+
+                if let Some(message_id) = star_message_id {
+                    let mut message = channel.0.message(&ctx.http, *message_id).await?;
+                    if *stars == 0 {
+                        starboard.remove(&reaction.0.message_id.0);
+                        message.delete(&ctx.http).await?;
+                    } else if let Some(embed) = message.embeds.first() {
+                        let mut embed = serenity::CreateEmbed::from(embed.clone());
+                        embed.footer(|f| f.text(format!("⭐ {}", stars)));
+                        message.edit(&ctx.http, |m| m.set_embed(embed)).await?;
+                    }
+                } else if *stars == 3 {
+                    let message = channel
+                        .1
+                        .send_message(&ctx.http, |m| {
+                            m.components(|c| {
+                                c.create_action_row(|a| {
+                                    a.create_button(|b| {
+                                        b.label("Original");
+                                        b.url(react_message.link());
+                                        b.style(serenity::ButtonStyle::Link)
+                                    })
+                                })
+                            });
+
+                            m.embed(|e| {
+                                e.title(&react_message.content);
+                                e.author(|a| {
+                                    if let Some(url) = &react_message.author.avatar_url() {
+                                        a.icon_url(url);
+                                    }
+                                    a.name(&react_message.author.name)
+                                });
+
+                                if let Some(colour) = react_message.author.accent_colour {
+                                    e.color(colour);
+                                }
+
+                                e.timestamp(react_message.timestamp);
+                                e.footer(|f| f.text(format!("⭐ {}", stars)));
+
+                                if let Some(a) = react_message.attachments.first() {
+                                    if react_message.content.is_empty() {
+                                        e.title(&a.filename);
+                                    }
+                                    if let Some(c) = &a.content_type {
+                                        if c.contains("video") {
+                                            e.description(c);
+                                        } else if c.contains("image") {
+                                            e.image(&a.url);
+                                        }
+                                    }
+                                }
+
+                                if let Some(m) = react_message.embeds.first() {
+                                    if let Some(t) = &m.thumbnail {
+                                        e.image(&t.url);
+                                    }
+
+                                    if let Some(i) = &m.image {
+                                        e.image(&i.url);
+                                    }
+                                }
+
+                                e
+                            });
+
+                            m
+                        })
+                        .await?;
+
+                    *star_message_id = Some(message.id.0);
+                }
+
+                Ok(())
+            })
+        },
+        ..Default::default()
+    };
+
+    poise::Framework::builder()
+        .token(
+            var("DISCORD_TOKEN")
+                .expect("Missing `DISCORD_TOKEN` env var, see README for more information."),
+        )
+        .user_data_setup(move |_ctx, _ready, _framework| Box::pin(async move { Ok(data) }))
+        .client_settings(move |f| f.voice_manager_arc(songbird))
+        .options(options)
+        .intents(
+            serenity::GatewayIntents::non_privileged() | serenity::GatewayIntents::MESSAGE_CONTENT,
+        )
+        .run()
+        .await
+        .unwrap();
 }

@@ -7,25 +7,14 @@ log = "debug"
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
-dotenv = "0.15.0"
-tracing = "0.1.36"
-tracing-subscriber = { version = "0.3.15", features = ["env-filter"] }
-tracing-futures = "0.2.5"
-ron = "0.7.1"
-rand = "0.8.5"
-chrono = "0.4.21"
-reqwest = "0.11.11"
-serde_json = "1.0.83"
-serde = { version = "1.0.143", features = ["derive"] }
-image = "0.24.3"
-tokio = { version = "1.20.1", features = ["macros", "signal", "rt-multi-thread"] }
+poise = "0.3.0"
 songbird = "0.3.0"
-#songbird = { git = "https://github.com/serenity-rs/songbird.git", branch = "next" }
 sqlx = { version = "0.6.1", features = [ "runtime-tokio-rustls", "postgres", "chrono", "macros" ] }
-futures = "0.3.21"
-
-[dependencies.serenity]
-version = "0.11.5"
-#git = "https://github.com/serenity-rs/serenity.git"
-#branch = "next"
-features = ["client", "standard_framework", "voice", "rustls_backend", "unstable_discord_api", "model", "collector"]
+tokio = { version = "1.20.1", default-features = false }
+futures = "0.3.23"
+env_logger = "0.9.0"
+dotenv = "0.15.0"
+rand = "0.8.5"
+reqwest = "0.11.11"
+serde_json = "1.0.85"
+image = "0.24.3"
