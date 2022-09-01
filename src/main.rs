@@ -109,6 +109,7 @@ async fn main() {
             help(),
             register(),
             voice::p(),
+            voice::pfile(),
             voice::dc(),
             voice::leave(),
             voice::quote(),

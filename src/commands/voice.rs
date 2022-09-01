@@ -6,7 +6,7 @@ use poise::serenity_prelude::{self as serenity, CacheHttp};
 
 #[poise::command(
     slash_command,
-    description_localized("en-US", "Play anything"),
+    description_localized("en-US", "Play any url"),
     guild_only
 )]
 pub async fn p(
@@ -52,6 +52,37 @@ pub async fn p(
     let mut handler = handler.lock().await;
     handler.play_source(source);
     ctx.say(format!("Playing {}", query)).await?;
+    Ok(())
+}
+
+#[poise::command(
+    slash_command,
+    description_localized("en-US", "Play audio files"),
+    guild_only
+)]
+pub async fn pfile(
+    ctx: Context<'_>,
+    file: serenity::Attachment,
+) -> Result<(), Error> {
+    let source = songbird::ytdl(&file.url).await?;
+    let guild_id = ctx.guild_id().unwrap();
+    let channel_id = if let Some(channel_id) = ctx
+        .guild()
+        .unwrap()
+        .voice_states
+        .get(&ctx.author().id)
+        .and_then(|voice_state| voice_state.channel_id)
+    {
+        channel_id
+    } else {
+        ctx.say("You are not in a voice channel").await?;
+        return Ok(());
+    };
+
+    let handler = ctx.data().songbird.join(guild_id, channel_id).await.0;
+    let mut handler = handler.lock().await;
+    handler.play_source(source);
+    ctx.say(format!("Playing {}", file.filename)).await?;
     Ok(())
 }
 
