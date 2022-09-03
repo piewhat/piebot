@@ -14,6 +14,8 @@ pub async fn p(
     #[description = "Youtube search or URL"] mut query: String,
 ) -> Result<(), Error> {
     if !query.starts_with("http") {
+        ctx.defer().await?;
+
         let key =
             std::env::var("GOOGLE_API_KEY").expect("Expected a GOOGLE_API_KEY in the environment");
         let endpoint = &format!("https://www.googleapis.com/youtube/v3/search?type=video&q={}&maxResults=1&part=snippet&key={}", query, key);
