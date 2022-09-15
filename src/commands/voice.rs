@@ -50,10 +50,18 @@ pub async fn p(
         return Ok(());
     };
 
-    let handler = ctx.data().songbird.join(guild_id, channel_id).await.0;
-    let mut handler = handler.lock().await;
-    handler.play_source(source);
+    let manager = songbird::get(ctx.discord())
+        .await
+        .expect("Songbird Voice client placed in at initialisation.")
+        .clone();
+    {
+        let (handler_lock, _success) = manager.join(guild_id, channel_id).await;
+        let mut handler = handler_lock.lock().await;
+        handler.play_source(source);
+    }
+
     ctx.say(format!("Playing {}", query)).await?;
+
     Ok(())
 }
 
@@ -62,10 +70,7 @@ pub async fn p(
     description_localized("en-US", "Play audio files"),
     guild_only
 )]
-pub async fn pfile(
-    ctx: Context<'_>,
-    file: serenity::Attachment,
-) -> Result<(), Error> {
+pub async fn pfile(ctx: Context<'_>, file: serenity::Attachment) -> Result<(), Error> {
     let source = songbird::ytdl(&file.url).await?;
     let guild_id = ctx.guild_id().unwrap();
     let channel_id = if let Some(channel_id) = ctx
@@ -81,10 +86,19 @@ pub async fn pfile(
         return Ok(());
     };
 
-    let handler = ctx.data().songbird.join(guild_id, channel_id).await.0;
-    let mut handler = handler.lock().await;
-    handler.play_source(source);
+    let manager = songbird::get(ctx.discord())
+        .await
+        .expect("Songbird Voice client placed in at initialisation.")
+        .clone();
+
+    {
+        let (handler_lock, _success) = manager.join(guild_id, channel_id).await;
+        let mut handler = handler_lock.lock().await;
+        handler.play_source(source);
+    }
+
     ctx.say(format!("Playing {}", file.filename)).await?;
+
     Ok(())
 }
 
@@ -94,14 +108,19 @@ pub async fn pfile(
     guild_only
 )]
 pub async fn dc(ctx: Context<'_>) -> Result<(), Error> {
+    let reply = ctx.say("Attempting to stop").await?;
     let guild_id = ctx.guild_id().unwrap();
+    let manager = songbird::get(ctx.discord())
+        .await
+        .expect("Songbird Voice client placed in at initialisation.")
+        .clone();
 
-    if let Some(handler) = ctx.data().songbird.get(guild_id) {
-        let mut handler = handler.lock().await;
+    if let Some(handler_lock) = manager.get(guild_id) {
+        let mut handler = handler_lock.lock().await;
         handler.stop();
-        ctx.say("Okay").await?;
+        reply.edit(ctx, |m| m.content("Stopped")).await?;
     } else {
-        ctx.say("I can't").await?;
+        reply.edit(ctx, |m| m.content("Failed to stop")).await?;
     }
 
     Ok(())
@@ -115,13 +134,13 @@ pub async fn dc(ctx: Context<'_>) -> Result<(), Error> {
 pub async fn leave(ctx: Context<'_>) -> Result<(), Error> {
     let guild_id = ctx.guild_id().unwrap();
 
-    if let Some(handler) = ctx.data().songbird.get(guild_id) {
-        let mut handler = handler.lock().await;
-        handler.leave().await?;
-        ctx.say("Goodbye").await?;
-    } else {
-        ctx.say("I can't").await?;
-    }
+    let manager = songbird::get(ctx.discord())
+        .await
+        .expect("Songbird Voice client placed in at initialisation.")
+        .clone();
+
+    manager.remove(guild_id).await?;
+    ctx.say("Goodbye").await?;
 
     Ok(())
 }
@@ -150,6 +169,8 @@ pub async fn quote(
 ) -> Result<(), Error> {
     let pool = ctx.data().pool.clone();
     let guild_id = ctx.guild_id().unwrap();
+
+    ctx.defer().await?;
 
     let quote = if let Some(quote) = quote {
         sqlx::query!(
@@ -194,9 +215,15 @@ pub async fn quote(
         return Ok(());
     };
 
-    let handler = ctx.data().songbird.join(guild_id, channel_id).await.0;
-    let mut handler = handler.lock().await;
-    handler.play_source(source);
+    let manager = songbird::get(ctx.discord())
+        .await
+        .expect("Songbird Voice client placed in at initialisation.")
+        .clone();
+    {
+        let (handler_lock, _success) = manager.join(guild_id, channel_id).await;
+        let mut handler = handler_lock.lock().await;
+        handler.play_source(source);
+    }
 
     let user = ctx.discord().http().get_user(user_id as u64).await?;
 

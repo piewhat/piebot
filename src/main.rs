@@ -3,6 +3,7 @@ use commands::*;
 
 use futures::TryStreamExt;
 use poise::serenity_prelude as serenity;
+use songbird::SerenityInit;
 use std::{collections::HashMap, env::var, sync::Arc, time::Duration};
 use tokio::sync::RwLock;
 // Types used by all command functions
@@ -11,7 +12,6 @@ type Context<'a> = poise::Context<'a, Data, Error>;
 
 // Custom user data passed to all command functions
 pub struct Data {
-    songbird: Arc<songbird::Songbird>,
     wisdoms: Arc<RwLock<HashMap<u64, Vec<String>>>>,
     quotes: Arc<RwLock<HashMap<u64, Vec<String>>>>,
     stars: Arc<RwLock<HashMap<u64, (Option<u64>, u32)>>>,
@@ -63,7 +63,6 @@ async fn main() {
     }
 
     let mut data = Data {
-        songbird: songbird.clone(),
         wisdoms: Arc::new(RwLock::new(HashMap::new())),
         quotes: Arc::new(RwLock::new(HashMap::new())),
         stars: Arc::new(RwLock::new(HashMap::new())),
@@ -300,7 +299,7 @@ async fn main() {
                 .expect("Missing `DISCORD_TOKEN` env var, see README for more information."),
         )
         .user_data_setup(move |_ctx, _ready, _framework| Box::pin(async move { Ok(data) }))
-        .client_settings(move |f| f.voice_manager_arc(songbird))
+        .client_settings(move |f| f.voice_manager_arc(songbird).register_songbird())
         .options(options)
         .intents(
             serenity::GatewayIntents::non_privileged() | serenity::GatewayIntents::MESSAGE_CONTENT,
