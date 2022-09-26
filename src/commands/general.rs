@@ -49,8 +49,13 @@ pub async fn wisdom(
         .await?
     };
 
-    let (user_id, phrase, time) =
-        wisdom.unwrap_or_else(|| (0, "I can't find that one".to_owned(), None));
+    let (user_id, phrase, time) = match wisdom {
+        Some(wisdom) => wisdom,
+        None => {
+            ctx.say("I can't find that one").await?;
+            return Ok(());
+        }
+    };
 
     let user = ctx.discord().http().get_user(user_id as u64).await?;
 
@@ -110,13 +115,29 @@ pub async fn add(_ctx: Context<'_>) -> Result<(), Error> {
     Ok(())
 }
 
+#[derive(poise::Modal)]
+#[name = "Add a wisdom"]
+struct WisdomModal {
+    #[paragraph]
+    wisdom: String,
+}
+
 #[poise::command(
     slash_command,
     description_localized("en-US", "Create a wisdom"),
     guild_only,
     rename = "wisdom"
 )]
-pub async fn add_wisdom(ctx: Context<'_>, wisdom: String) -> Result<(), Error> {
+pub async fn add_wisdom(ctx: Context<'_>) -> Result<(), Error> {
+    use poise::Modal as _;
+
+    let wisdom = if let Context::Application(ctx) = ctx {
+        let data = WisdomModal::execute(ctx).await?;
+        data.wisdom
+    } else {
+        return Ok(());
+    };
+
     let pool = ctx.data().pool.clone();
     let guild_id = ctx.guild_id().unwrap().0 as i64;
     let user_id = ctx.author().id.0 as i64;
@@ -143,19 +164,20 @@ pub async fn add_wisdom(ctx: Context<'_>, wisdom: String) -> Result<(), Error> {
 
     ctx.say(format!("Added `{}`", wisdom)).await?;
     let uuid_remove = ctx.id();
-    ctx.send(|f| {
-        f.components(|c| {
-            c.create_action_row(|ar| {
-                ar.create_button(|b| {
-                    b.style(serenity::ButtonStyle::Danger)
-                        .label("Remove")
-                        .custom_id(uuid_remove)
+    let message = ctx
+        .send(|f| {
+            f.components(|c| {
+                c.create_action_row(|ar| {
+                    ar.create_button(|b| {
+                        b.style(serenity::ButtonStyle::Danger)
+                            .label("Remove")
+                            .custom_id(uuid_remove)
+                    })
                 })
             })
+            .ephemeral(true)
         })
-        .ephemeral(true)
-    })
-    .await?;
+        .await?;
 
     if let Some(mci) = serenity::CollectComponentInteraction::new(ctx.discord())
         .author_id(ctx.author().id)
@@ -204,6 +226,21 @@ pub async fn add_wisdom(ctx: Context<'_>, wisdom: String) -> Result<(), Error> {
                 })
         })
         .await?;
+    } else {
+        message
+            .edit(ctx, |m| {
+                m.components(|c| {
+                    c.create_action_row(|ar| {
+                        ar.create_button(|b| {
+                            b.label("Remove")
+                                .style(serenity::ButtonStyle::Danger)
+                                .disabled(true)
+                                .custom_id(uuid_remove)
+                        })
+                    })
+                })
+            })
+            .await?;
     }
 
     Ok(())
@@ -247,19 +284,20 @@ pub async fn add_quote(
 
     ctx.say(format!("Added `{}`", name)).await?;
     let uuid_remove = ctx.id();
-    ctx.send(|f| {
-        f.components(|c| {
-            c.create_action_row(|ar| {
-                ar.create_button(|b| {
-                    b.style(serenity::ButtonStyle::Danger)
-                        .label("Remove")
-                        .custom_id(uuid_remove)
+    let message = ctx
+        .send(|f| {
+            f.components(|c| {
+                c.create_action_row(|ar| {
+                    ar.create_button(|b| {
+                        b.style(serenity::ButtonStyle::Danger)
+                            .label("Remove")
+                            .custom_id(uuid_remove)
+                    })
                 })
             })
+            .ephemeral(true)
         })
-        .ephemeral(true)
-    })
-    .await?;
+        .await?;
 
     if let Some(mci) = serenity::CollectComponentInteraction::new(ctx.discord())
         .author_id(ctx.author().id)
@@ -308,6 +346,21 @@ pub async fn add_quote(
                 })
         })
         .await?;
+    } else {
+        message
+            .edit(ctx, |m| {
+                m.components(|c| {
+                    c.create_action_row(|ar| {
+                        ar.create_button(|b| {
+                            b.label("Remove")
+                                .style(serenity::ButtonStyle::Danger)
+                                .disabled(true)
+                                .custom_id(uuid_remove)
+                        })
+                    })
+                })
+            })
+            .await?;
     }
 
     Ok(())
