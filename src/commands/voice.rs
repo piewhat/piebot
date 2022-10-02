@@ -154,8 +154,9 @@ pub async fn autocomplete_quote<'a>(
     let quotes = quotes.read().await;
     let quotes = quotes.get(&guild_id.0).map_or(vec![], |x| x.to_owned());
 
-    futures::stream::iter(quotes)
-        .filter(move |name| futures::future::ready(name.contains(&partial)))
+    futures::stream::iter(quotes).filter(move |name| {
+        futures::future::ready(name.to_lowercase().contains(&partial.to_lowercase()))
+    })
 }
 
 #[poise::command(
@@ -228,21 +229,22 @@ pub async fn quote(
     let user = ctx.discord().http().get_user(user_id as u64).await?;
 
     let uuid_info = ctx.id();
-    ctx.send(|f| {
-        f.content(name).components(|c| {
-            if user_id == 0 {
-                return c;
-            }
-            c.create_action_row(|ar| {
-                ar.create_button(|b| {
-                    b.style(serenity::ButtonStyle::Primary)
-                        .label("Info")
-                        .custom_id(uuid_info)
+    let message = ctx
+        .send(|f| {
+            f.content(name).components(|c| {
+                if user_id == 0 {
+                    return c;
+                }
+                c.create_action_row(|ar| {
+                    ar.create_button(|b| {
+                        b.style(serenity::ButtonStyle::Primary)
+                            .label("Info")
+                            .custom_id(uuid_info)
+                    })
                 })
             })
         })
-    })
-    .await?;
+        .await?;
 
     if let Some(mci) = serenity::CollectComponentInteraction::new(ctx.discord())
         .author_id(ctx.author().id)
@@ -269,6 +271,21 @@ pub async fn quote(
                 })
         })
         .await?;
+    } else {
+        message
+            .edit(ctx, |m| {
+                m.components(|c| {
+                    c.create_action_row(|ar| {
+                        ar.create_button(|b| {
+                            b.label("Info")
+                                .style(serenity::ButtonStyle::Primary)
+                                .disabled(true)
+                                .custom_id(uuid_info)
+                        })
+                    })
+                })
+            })
+            .await?;
     }
 
     Ok(())
