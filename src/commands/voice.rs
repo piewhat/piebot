@@ -201,7 +201,7 @@ pub async fn quote(
 
     let (user_id, name, url, time) = quote;
 
-    let source = songbird::ytdl(&url).await?;
+    let source = songbird::ffmpeg(format!("./data/quotes/{}", &url)).await?;
     let guild_id = ctx.guild_id().unwrap();
     let channel_id = if let Some(channel_id) = ctx
         .guild()

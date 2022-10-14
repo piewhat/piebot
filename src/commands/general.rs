@@ -278,10 +278,12 @@ pub async fn add_quote(
     let user_id = ctx.author().id.0 as i64;
     let timestamp = ctx.created_at().naive_utc();
     let url = file.url;
+    let file_name = url.split('/').last().unwrap();
+    std::fs::create_dir_all("./data/quotes")?;
 
     let result = sqlx::query!(
         "INSERT INTO quote (guild_id, user_id, url, name, time) values ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING",
-        &guild_id, &user_id, &url, &name, &timestamp
+        &guild_id, &user_id, &file_name, &name, &timestamp
     )
     .execute(&pool)
     .await?;
@@ -290,6 +292,11 @@ pub async fn add_quote(
         ctx.say(format!("`{}` is already a quote", name)).await?;
         return Ok(());
     }
+
+    let response = reqwest::get(url.clone()).await?;
+    let mut file = std::fs::File::create(format!("./data/quotes/{}", file_name))?;
+    let mut content = std::io::Cursor::new(response.bytes().await?);
+    std::io::copy(&mut content, &mut file)?;
 
     if name.len() <= 100 {
         let quotes = Arc::clone(&ctx.data().quotes);
