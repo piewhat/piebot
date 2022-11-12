@@ -174,7 +174,7 @@ pub async fn add_wisdom(ctx: Context<'_>) -> Result<(), Error> {
     if wisdom.len() <= 100 {
         let wisdoms = Arc::clone(&ctx.data().wisdoms);
         let mut wisdoms = wisdoms.write().await;
-        let wisdoms = wisdoms.entry(guild_id as u64).or_insert(vec![]);
+        let wisdoms = wisdoms.entry(guild_id as u64).or_insert_with(Vec::new);
         wisdoms.push(wisdom.clone());
     }
 
@@ -216,7 +216,7 @@ pub async fn add_wisdom(ctx: Context<'_>) -> Result<(), Error> {
             if wisdom.len() <= 100 {
                 let wisdoms = Arc::clone(&ctx.data().wisdoms);
                 let mut wisdoms = wisdoms.write().await;
-                let wisdoms = wisdoms.entry(guild_id as u64).or_insert(vec![]);
+                let wisdoms = wisdoms.entry(guild_id as u64).or_insert_with(Vec::new);
                 if let Some(index) = wisdoms.iter().position(|x| *x == wisdom) {
                     wisdoms.remove(index);
                 }
@@ -301,7 +301,7 @@ pub async fn add_quote(
     if name.len() <= 100 {
         let quotes = Arc::clone(&ctx.data().quotes);
         let mut quotes = quotes.write().await;
-        let quotes = quotes.entry(guild_id as u64).or_insert(vec![]);
+        let quotes = quotes.entry(guild_id as u64).or_default();
         quotes.push(name.clone());
     }
 
@@ -343,7 +343,7 @@ pub async fn add_quote(
             if name.len() <= 100 {
                 let quotes = Arc::clone(&ctx.data().quotes);
                 let mut quotes = quotes.write().await;
-                let quotes = quotes.entry(guild_id as u64).or_insert(vec![]);
+                let quotes = quotes.entry(guild_id as u64).or_insert_with(Vec::new);
                 if let Some(index) = quotes.iter().position(|x| *x == name) {
                     quotes.remove(index);
                 }
@@ -429,7 +429,7 @@ pub async fn rm_wisdom(
     if wisdom.len() <= 100 {
         let wisdoms = Arc::clone(&ctx.data().wisdoms);
         let mut wisdoms = wisdoms.write().await;
-        let wisdoms = wisdoms.entry(guild_id as u64).or_insert(vec![]);
+        let wisdoms = wisdoms.entry(guild_id as u64).or_insert_with(Vec::new);
         if let Some(index) = wisdoms.iter().position(|x| *x == wisdom) {
             wisdoms.remove(index);
         }
@@ -469,7 +469,7 @@ pub async fn rm_quote(
     if name.len() <= 100 {
         let quotes = Arc::clone(&ctx.data().quotes);
         let mut quotes = quotes.write().await;
-        let quotes = quotes.entry(guild_id as u64).or_insert(vec![]);
+        let quotes = quotes.entry(guild_id as u64).or_insert_with(Vec::new);
         if let Some(index) = quotes.iter().position(|x| *x == name) {
             quotes.remove(index);
         }

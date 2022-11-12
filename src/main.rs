@@ -78,7 +78,7 @@ async fn main() {
         let mut quotes = HashMap::default();
 
         for row in rows {
-            let gquotes = quotes.entry(row.guild_id as u64).or_insert(vec![]);
+            let gquotes = quotes.entry(row.guild_id as u64).or_insert_with(Vec::new);
             if row.name.len() <= 100 {
                 gquotes.push(row.name);
             }
@@ -94,7 +94,7 @@ async fn main() {
         let mut wisdoms = HashMap::default();
 
         for row in rows {
-            let wisdoms = wisdoms.entry(row.guild_id as u64).or_insert(vec![]);
+            let wisdoms = wisdoms.entry(row.guild_id as u64).or_insert_with(Vec::new);
             if row.phrase.len() <= 100 {
                 wisdoms.push(row.phrase);
             }
