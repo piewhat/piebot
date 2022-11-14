@@ -278,25 +278,36 @@ pub async fn add_quote(
     let user_id = ctx.author().id.0 as i64;
     let timestamp = ctx.created_at().naive_utc();
     let url = file.url;
-    let file_name = url.split('/').last().unwrap();
+    let file_name = format!("{} - {}", url.split('/').last().unwrap(), ctx.id()); //lazy
     std::fs::create_dir_all("./data/quotes")?;
 
-    let result = sqlx::query!(
-        "INSERT INTO quote (guild_id, user_id, url, name, time) values ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING",
-        &guild_id, &user_id, &file_name, &name, &timestamp
-    )
-    .execute(&pool)
+    let result = sqlx::query!("SELECT user_id, name, url, time FROM quote WHERE guild_id = $1 AND LOWER(name) LIKE $2 AND url = $3 LIMIT 1",
+            &i64::from(guild_id),
+            name,
+            file_name
+        )
+    .fetch_optional(&pool)
     .await?;
 
-    if result.rows_affected() == 0 {
+    if result.is_some() {
         ctx.say(format!("`{}` is already a quote", name)).await?;
         return Ok(());
     }
 
     let response = reqwest::get(url.clone()).await?;
-    let mut file = std::fs::File::create(format!("./data/quotes/{}", file_name))?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(format!("./data/quotes/{}", file_name))?;
     let mut content = std::io::Cursor::new(response.bytes().await?);
     std::io::copy(&mut content, &mut file)?;
+
+    sqlx::query!(
+        "INSERT INTO quote (guild_id, user_id, url, name, time) values ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING",
+        &guild_id, &user_id, &file_name, &name, &timestamp
+    )
+    .execute(&pool)
+    .await?;
 
     if name.len() <= 100 {
         let quotes = Arc::clone(&ctx.data().quotes);
