@@ -94,7 +94,7 @@ async fn main() {
         let mut wisdoms = HashMap::default();
 
         for row in rows {
-            let wisdoms = wisdoms.entry(row.guild_id as u64).or_insert_with(Vec::new);
+            let wisdoms = wisdoms.entry(row.guild_id as u64).or_insert(vec![]);
             if row.phrase.len() <= 100 {
                 wisdoms.push(row.phrase);
             }
