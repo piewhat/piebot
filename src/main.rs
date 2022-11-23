@@ -94,7 +94,7 @@ async fn main() {
         let mut wisdoms = HashMap::default();
 
         for row in rows {
-            let wisdoms = wisdoms.entry(row.guild_id as u64).or_insert(vec![]);
+            let wisdoms = wisdoms.entry(row.guild_id as u64).or_insert_with(Vec::new);
             if row.phrase.len() <= 100 {
                 wisdoms.push(row.phrase);
             }
@@ -173,7 +173,7 @@ async fn main() {
                 Ok(false)
             })
         }),
-        listener: |ctx, event, _framework, data| {
+        event_handler: |ctx, event, _framework, data| {
             Box::pin(async move {
                 let reaction = match event {
                     poise::Event::ReactionAdd { add_reaction } => (add_reaction, true),
@@ -298,7 +298,7 @@ async fn main() {
             var("DISCORD_TOKEN")
                 .expect("Missing `DISCORD_TOKEN` env var, see README for more information."),
         )
-        .user_data_setup(move |_ctx, _ready, _framework| Box::pin(async move { Ok(data) }))
+        .setup(move |_ctx, _ready, _framework| Box::pin(async move { Ok(data) }))
         .client_settings(move |f| f.voice_manager_arc(songbird).register_songbird())
         .options(options)
         .intents(

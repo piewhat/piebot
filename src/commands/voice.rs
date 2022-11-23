@@ -50,7 +50,7 @@ pub async fn p(
         return Ok(());
     };
 
-    let manager = songbird::get(ctx.discord())
+    let manager = songbird::get(ctx.serenity_context())
         .await
         .expect("Songbird Voice client placed in at initialisation.")
         .clone();
@@ -86,7 +86,7 @@ pub async fn pfile(ctx: Context<'_>, file: serenity::Attachment) -> Result<(), E
         return Ok(());
     };
 
-    let manager = songbird::get(ctx.discord())
+    let manager = songbird::get(ctx.serenity_context())
         .await
         .expect("Songbird Voice client placed in at initialisation.")
         .clone();
@@ -110,7 +110,7 @@ pub async fn pfile(ctx: Context<'_>, file: serenity::Attachment) -> Result<(), E
 pub async fn dc(ctx: Context<'_>) -> Result<(), Error> {
     let reply = ctx.say("Attempting to stop").await?;
     let guild_id = ctx.guild_id().unwrap();
-    let manager = songbird::get(ctx.discord())
+    let manager = songbird::get(ctx.serenity_context())
         .await
         .expect("Songbird Voice client placed in at initialisation.")
         .clone();
@@ -134,7 +134,7 @@ pub async fn dc(ctx: Context<'_>) -> Result<(), Error> {
 pub async fn leave(ctx: Context<'_>) -> Result<(), Error> {
     let guild_id = ctx.guild_id().unwrap();
 
-    let manager = songbird::get(ctx.discord())
+    let manager = songbird::get(ctx.serenity_context())
         .await
         .expect("Songbird Voice client placed in at initialisation.")
         .clone();
@@ -216,7 +216,7 @@ pub async fn quote(
         return Ok(());
     };
 
-    let manager = songbird::get(ctx.discord())
+    let manager = songbird::get(ctx.serenity_context())
         .await
         .expect("Songbird Voice client placed in at initialisation.")
         .clone();
@@ -226,7 +226,7 @@ pub async fn quote(
         handler.play_source(source);
     }
 
-    let user = ctx.discord().http().get_user(user_id as u64).await?;
+    let user = ctx.http().get_user(user_id as u64).await?;
 
     let uuid_info = ctx.id();
     let message = ctx
@@ -246,14 +246,14 @@ pub async fn quote(
         })
         .await?;
 
-    if let Some(mci) = serenity::CollectComponentInteraction::new(ctx.discord())
+    if let Some(mci) = serenity::CollectComponentInteraction::new(ctx)
         .author_id(ctx.author().id)
         .channel_id(ctx.channel_id())
         .timeout(std::time::Duration::from_secs(120))
         .filter(move |mci| mci.data.custom_id == uuid_info.to_string())
         .await
     {
-        mci.create_interaction_response(ctx.discord(), |ir| {
+        mci.create_interaction_response(ctx, |ir| {
             ir.kind(serenity::InteractionResponseType::UpdateMessage)
                 .interaction_response_data(|d| {
                     d.embed(|e| {

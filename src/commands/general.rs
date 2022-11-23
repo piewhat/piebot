@@ -57,7 +57,7 @@ pub async fn wisdom(
         }
     };
 
-    let user = ctx.discord().http().get_user(user_id as u64).await?;
+    let user = ctx.http().get_user(user_id as u64).await?;
 
     let uuid_info = ctx.id();
     let message = ctx
@@ -77,13 +77,13 @@ pub async fn wisdom(
         })
         .await?;
 
-    if let Some(mci) = serenity::CollectComponentInteraction::new(ctx.discord())
+    if let Some(mci) = serenity::CollectComponentInteraction::new(ctx)
         .channel_id(ctx.channel_id())
         .timeout(std::time::Duration::from_secs(120))
         .filter(move |mci| mci.data.custom_id == uuid_info.to_string())
         .await
     {
-        mci.create_interaction_response(ctx.discord(), |ir| {
+        mci.create_interaction_response(ctx, |ir| {
             ir.kind(serenity::InteractionResponseType::UpdateMessage)
                 .interaction_response_data(|d| {
                     d.embed(|e| {
@@ -148,7 +148,11 @@ pub async fn add_wisdom(ctx: Context<'_>) -> Result<(), Error> {
     use poise::Modal as _;
 
     let wisdom = if let Context::Application(ctx) = ctx {
-        let data = WisdomModal::execute(ctx).await?;
+        let data = if let Some(data) = WisdomModal::execute(ctx).await? {
+            data
+        } else {
+            return Ok(());
+        };
         data.wisdom
     } else {
         return Ok(());
@@ -195,7 +199,7 @@ pub async fn add_wisdom(ctx: Context<'_>) -> Result<(), Error> {
         })
         .await?;
 
-    if let Some(mci) = serenity::CollectComponentInteraction::new(ctx.discord())
+    if let Some(mci) = serenity::CollectComponentInteraction::new(ctx)
         .author_id(ctx.author().id)
         .channel_id(ctx.channel_id())
         .timeout(std::time::Duration::from_secs(120))
@@ -226,7 +230,7 @@ pub async fn add_wisdom(ctx: Context<'_>) -> Result<(), Error> {
 
         ctx.say(status).await?;
 
-        mci.create_interaction_response(ctx.discord(), |ir| {
+        mci.create_interaction_response(ctx, |ir| {
             ir.kind(serenity::InteractionResponseType::UpdateMessage)
                 .interaction_response_data(|d| {
                     d.components(|c| {
@@ -333,7 +337,7 @@ pub async fn add_quote(
         })
         .await?;
 
-    if let Some(mci) = serenity::CollectComponentInteraction::new(ctx.discord())
+    if let Some(mci) = serenity::CollectComponentInteraction::new(ctx)
         .author_id(ctx.author().id)
         .channel_id(ctx.channel_id())
         .timeout(std::time::Duration::from_secs(120))
@@ -364,7 +368,7 @@ pub async fn add_quote(
 
         ctx.say(status).await?;
 
-        mci.create_interaction_response(ctx.discord(), |ir| {
+        mci.create_interaction_response(ctx, |ir| {
             ir.kind(serenity::InteractionResponseType::UpdateMessage)
                 .interaction_response_data(|d| {
                     d.components(|c| {
@@ -597,7 +601,7 @@ pub async fn boop(ctx: Context<'_>, role: serenity::Role) -> Result<(), Error> {
         .collect();
 
     for member in members {
-        member.disconnect_from_voice(&ctx.discord().http).await?;
+        member.disconnect_from_voice(&ctx).await?;
     }
 
     ctx.say("Boop").await?;
@@ -672,8 +676,8 @@ pub async fn img(ctx: Context<'_>, search: String) -> Result<(), Error> {
 )]
 pub async fn user_info(ctx: Context<'_>, user: serenity::User) -> Result<(), Error> {
     let guild = ctx.guild().unwrap();
-    let member = guild.member(&ctx.discord().http, user).await?;
-    let role = member.highest_role_info(&ctx.discord().cache);
+    let member = guild.member(&ctx, user).await?;
+    let role = member.highest_role_info(ctx);
 
     ctx.send(|m| {
         m.embed(|e| {
@@ -687,7 +691,7 @@ pub async fn user_info(ctx: Context<'_>, user: serenity::User) -> Result<(), Err
             }
 
             if let Some((roleid, _)) = role {
-                if let Some(role) = roleid.to_role_cached(&ctx.discord().cache) {
+                if let Some(role) = roleid.to_role_cached(ctx) {
                     e.color(role.colour).field("Highest role", role, true);
                 }
             }
@@ -753,9 +757,7 @@ pub async fn move_to(ctx: Context<'_>, channel: serenity::GuildChannel) -> Resul
     ctx.say(format!("Moving to {}", channel.name())).await?;
 
     for member in members {
-        member
-            .move_to_voice_channel(&ctx.discord().http, &channel)
-            .await?;
+        member.move_to_voice_channel(&ctx, &channel).await?;
     }
 
     Ok(())
@@ -771,11 +773,9 @@ pub async fn wumbo(ctx: Context<'_>, amount: u64) -> Result<(), Error> {
     ctx.say("Deleting messages").await?;
     let messages = ctx
         .channel_id()
-        .messages(&ctx.discord().http, |m| m.limit(amount.clamp(2, 100)))
+        .messages(&ctx, |m| m.limit(amount.clamp(2, 100)))
         .await?;
-    ctx.channel_id()
-        .delete_messages(&ctx.discord().http, messages)
-        .await?;
+    ctx.channel_id().delete_messages(&ctx, messages).await?;
 
     Ok(())
 }
