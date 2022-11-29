@@ -773,7 +773,7 @@ pub async fn wumbo(ctx: Context<'_>, amount: u64) -> Result<(), Error> {
     ctx.say("Deleting messages").await?;
     let messages = ctx
         .channel_id()
-        .messages(&ctx, |m| m.limit(amount.clamp(2, 100)))
+        .messages(&ctx, |m| m.limit((amount + 1).clamp(2, 100)))
         .await?;
     ctx.channel_id().delete_messages(&ctx, messages).await?;
 
