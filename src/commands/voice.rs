@@ -247,7 +247,6 @@ pub async fn quote(
         .await?;
 
     if let Some(mci) = serenity::CollectComponentInteraction::new(ctx)
-        .author_id(ctx.author().id)
         .channel_id(ctx.channel_id())
         .timeout(std::time::Duration::from_secs(120))
         .filter(move |mci| mci.data.custom_id == uuid_info.to_string())
