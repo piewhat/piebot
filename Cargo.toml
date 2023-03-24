@@ -7,14 +7,14 @@ log = "debug"
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
-poise = "0.5.0"
-songbird = "0.3.0"
-sqlx = { version = "0.6.2", features = [ "runtime-tokio-rustls", "postgres", "chrono", "macros" ] }
-tokio = { version = "1.22.0", default-features = false }
-futures = "0.3.25"
-env_logger = "0.9.3"
+poise = "0.5.2"
+songbird = "0.3.1"
+sqlx = { version = "0.6.3", features = [ "runtime-tokio-rustls", "postgres", "chrono", "macros" ] }
+tokio = { version = "1.26.0", default-features = false }
+futures = "0.3.27"
+env_logger = "0.10.0"
 dotenv = "0.15.0"
 rand = "0.8.5"
-reqwest = "0.11.13"
-serde_json = "1.0.89"
+reqwest = "0.11.15"
+serde_json = "1.0.94"
 image = "0.24.5"
