@@ -2,7 +2,7 @@ use std::{sync::Arc, vec};
 
 use crate::{commands::voice::autocomplete_quote, Context, Error};
 use futures::{Stream, StreamExt};
-use poise::serenity_prelude::{self as serenity, CacheHttp};
+use poise::serenity_prelude::{self as serenity, AttachmentType, CacheHttp};
 
 async fn autocomplete_wisdom<'a>(
     ctx: Context<'_>,
@@ -776,6 +776,98 @@ pub async fn wumbo(ctx: Context<'_>, amount: u64) -> Result<(), Error> {
         .messages(&ctx, |m| m.limit((amount + 1).clamp(2, 100)))
         .await?;
     ctx.channel_id().delete_messages(&ctx, messages).await?;
+
+    Ok(())
+}
+
+#[poise::command(
+    prefix_command,
+    slash_command,
+    subcommands("names_set", "names_generate")
+)]
+pub async fn names(_ctx: Context<'_>) -> Result<(), Error> {
+    Ok(())
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+struct Name {
+    uid: u64,
+    username: String,
+    nickname: Option<String>,
+}
+
+#[poise::command(
+    slash_command,
+    rename = "set",
+    description_localized("en-US", "Read a csv with user ids and names to change nicknames"),
+    default_member_permissions = "ADMINISTRATOR",
+    guild_only
+)]
+pub async fn names_set(ctx: Context<'_>, file: serenity::Attachment) -> Result<(), Error> {
+    let data = file.download().await?;
+    let mut rdr = csv::Reader::from_reader(data.as_slice());
+
+    let guild = ctx.guild().unwrap();
+    let mut failed_names = vec![];
+
+    ctx.defer().await?;
+
+    for result in rdr.deserialize() {
+        let record: Name = result?;
+        if let Some(name) = record.nickname {
+            let member = guild.member(&ctx, record.uid).await?;
+            if let Some(nick) = &member.nick {
+                if nick == &name {
+                    continue;
+                }
+            }
+            if let Err(_) = member.edit(&ctx, |m| m.nickname(name)).await {
+                failed_names.push(member.user.to_string());
+            }
+        }
+    }
+
+    if !failed_names.is_empty() {
+        ctx.say(format!(
+            "Failed to change some names\n{}",
+            failed_names.join("\n")
+        ))
+        .await?;
+    } else {
+        ctx.say("Names changed.").await?;
+    }
+
+    Ok(())
+}
+
+#[poise::command(
+    slash_command,
+    rename = "generate",
+    description_localized("en-US", "Create a template csv to use with the names set command"),
+    default_member_permissions = "ADMINISTRATOR",
+    guild_only
+)]
+pub async fn names_generate(ctx: Context<'_>) -> Result<(), Error> {
+    let guild = ctx.guild().unwrap();
+
+    let mut wtr = csv::Writer::from_writer(vec![]);
+    for member in guild.members(&ctx, None, None).await? {
+        wtr.serialize(Name {
+            uid: member.user.id.into(),
+            username: member.user.name,
+            nickname: member.nick,
+        })?;
+    }
+
+    let data = std::borrow::Cow::from(wtr.into_inner()?);
+
+    ctx.send(|m| {
+        m.attachment(AttachmentType::Bytes {
+            data,
+            filename: "names.csv".to_owned(),
+        })
+    })
+    .await?;
 
     Ok(())
 }

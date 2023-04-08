@@ -123,6 +123,7 @@ async fn main() {
             general::user_info(),
             general::move_to(),
             general::wumbo(),
+            general::names(),
         ],
         prefix_options: poise::PrefixFrameworkOptions {
             prefix: Some("~".into()),

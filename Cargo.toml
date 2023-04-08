@@ -10,11 +10,13 @@ log = "debug"
 poise = "0.5.2"
 songbird = "0.3.1"
 sqlx = { version = "0.6.3", features = [ "runtime-tokio-rustls", "postgres", "chrono", "macros" ] }
-tokio = { version = "1.26.0", default-features = false }
-futures = "0.3.27"
+tokio = { version = "1.27.0", default-features = false }
+futures = "0.3.28"
 env_logger = "0.10.0"
 dotenv = "0.15.0"
 rand = "0.8.5"
-reqwest = "0.11.15"
-serde_json = "1.0.94"
-image = "0.24.5"
+reqwest = "0.11.16"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1.0.95"
+image = "0.24.6"
+csv = "1.2.1"
