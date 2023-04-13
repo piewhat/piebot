@@ -864,7 +864,7 @@ pub async fn names_generate(ctx: Context<'_>) -> Result<(), Error> {
     ctx.send(|m| {
         m.attachment(AttachmentType::Bytes {
             data,
-            filename: "names.csv".to_owned(),
+            filename: format!("{} names.csv", guild.name),
         })
     })
     .await?;
