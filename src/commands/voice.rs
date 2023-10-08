@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use crate::{Context, Error};
 use futures::{Stream, StreamExt};
-use poise::serenity_prelude::{self as serenity, CacheHttp};
+use poise::serenity_prelude::{self as serenity};
 
 #[poise::command(
     slash_command,
@@ -13,9 +13,8 @@ pub async fn p(
     ctx: Context<'_>,
     #[description = "Youtube search or URL"] mut query: String,
 ) -> Result<(), Error> {
+    ctx.defer().await?;
     if !query.starts_with("http") {
-        ctx.defer().await?;
-
         let key =
             std::env::var("GOOGLE_API_KEY").expect("Expected a GOOGLE_API_KEY in the environment");
         let endpoint = &format!("https://www.googleapis.com/youtube/v3/search?type=video&q={}&maxResults=1&part=snippet&key={}", query, key);
@@ -61,6 +60,66 @@ pub async fn p(
     }
 
     ctx.say(format!("Playing {}", query)).await?;
+
+    Ok(())
+}
+
+#[poise::command(
+    slash_command,
+    description_localized("en-US", "Queue any playable url"),
+    guild_only
+)]
+pub async fn pq(
+    ctx: Context<'_>,
+    #[description = "Youtube search or URL"] mut query: String,
+) -> Result<(), Error> {
+    ctx.defer().await?;
+    if !query.starts_with("http") {
+        let key =
+            std::env::var("GOOGLE_API_KEY").expect("Expected a GOOGLE_API_KEY in the environment");
+        let endpoint = &format!("https://www.googleapis.com/youtube/v3/search?type=video&q={}&maxResults=1&part=snippet&key={}", query, key);
+
+        let search_results = reqwest::Client::new()
+            .get(endpoint)
+            .send()
+            .await?
+            .json::<serde_json::Value>()
+            .await?;
+
+        if let Some(id) = search_results["items"][0]["id"]["videoId"].as_str() {
+            query = format!("https://www.youtube.com/watch?v={}", id);
+        } else {
+            ctx.say("No results").await?;
+            return Ok(());
+        }
+    }
+
+    let source = songbird::ytdl(&query).await?;
+    let guild_id = ctx.guild_id().unwrap();
+    let channel_id = if let Some(channel_id) = ctx
+        .guild()
+        .unwrap()
+        .voice_states
+        .get(&ctx.author().id)
+        .and_then(|voice_state| voice_state.channel_id)
+    {
+        channel_id
+    } else {
+        ctx.say("You are not in a voice channel").await?;
+        return Ok(());
+    };
+
+    let manager = songbird::get(ctx.serenity_context())
+        .await
+        .expect("Songbird Voice client placed in at initialisation.")
+        .clone();
+    {
+        let (handler_lock, _success) = manager.join(guild_id, channel_id).await;
+        let mut handler = handler_lock.lock().await;
+        handler.enqueue_source(source);
+    }
+
+    ctx.say(format!("Added {} to queue", query)).await?;
 
     Ok(())
 }

@@ -2,7 +2,7 @@ use std::{sync::Arc, vec};
 
 use crate::{commands::voice::autocomplete_quote, Context, Error};
 use futures::{Stream, StreamExt};
-use poise::serenity_prelude::{self as serenity, AttachmentType, CacheHttp};
+use poise::serenity_prelude::{self as serenity, AttachmentType};
 
 async fn autocomplete_wisdom<'a>(
     ctx: Context<'_>,
