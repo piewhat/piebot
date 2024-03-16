@@ -2,14 +2,7 @@ use std::{sync::Arc, time::Duration, vec};
 
 use crate::{voice::autocomplete_quote, Context, Error};
 use futures::{Stream, StreamExt};
-use poise::{
-    serenity_prelude::{
-        self as serenity, model::channel, AttachmentType, ButtonStyle, CreateActionRow,
-        CreateButton, CreateEmbed, CreateEmbedAuthor, CreateInteractionResponseMessage,
-        CreateMessage, EditMessage, GetMessages, UserId, AUTHENTICATION_FAILED,
-    },
-    CreateReply,
-};
+use poise::{serenity_prelude::*, CreateReply};
 
 async fn autocomplete_wisdom<'a>(
     ctx: Context<'_>,
@@ -72,7 +65,7 @@ pub async fn wisdom(
     let reply = {
         let button = CreateButton::new(uuid_info.to_string())
             .label("Info")
-            .style(serenity::ButtonStyle::Primary);
+            .style(ButtonStyle::Primary);
         let row = CreateActionRow::Buttons(vec![button]);
         if user_id == 0 {
             poise::CreateReply::default().content(phrase)
@@ -109,8 +102,8 @@ pub async fn wisdom(
     let embed = CreateEmbed::new()
         .title(format!("Added by {}", user.name))
         .timestamp(
-            serenity::Timestamp::from_unix_timestamp(time.unwrap_or_default().timestamp())
-                .unwrap_or_else(|_| serenity::Timestamp::now()),
+            Timestamp::from_unix_timestamp(time.unwrap_or_default().and_utc().timestamp())
+                .unwrap_or_else(|_| Timestamp::now()),
         );
 
     let interaction = match message
@@ -126,7 +119,7 @@ pub async fn wisdom(
 
     let button = CreateButton::new(uuid_info.to_string())
         .label("Info")
-        .style(serenity::ButtonStyle::Primary)
+        .style(ButtonStyle::Primary)
         .disabled(true);
     let row = CreateActionRow::Buttons(vec![button]);
 
@@ -137,7 +130,7 @@ pub async fn wisdom(
     interaction
         .create_response(
             &ctx,
-            serenity::CreateInteractionResponse::UpdateMessage(
+            CreateInteractionResponse::UpdateMessage(
                 CreateInteractionResponseMessage::default().embed(embed),
             ),
         )
@@ -172,7 +165,7 @@ struct WisdomModal {
 pub async fn add_wisdom(ctx: Context<'_>) -> Result<(), Error> {
     use poise::Modal as _;
 
-    let (wisdom, actx) = if let Context::Application(ctx) = ctx {
+    let (wisdom, _actx) = if let Context::Application(ctx) = ctx {
         let data = if let Some(data) = WisdomModal::execute(ctx).await? {
             data
         } else {
@@ -207,16 +200,18 @@ pub async fn add_wisdom(ctx: Context<'_>) -> Result<(), Error> {
         wisdoms.push(wisdom.clone());
     }
 
+    let status_message = ctx.say(format!("Added `{}`", wisdom)).await?;
     let uuid_remove = ctx.id();
+
     let button = CreateButton::new(uuid_remove.to_string())
         .label("Remove")
-        .style(serenity::ButtonStyle::Danger);
+        .style(ButtonStyle::Danger);
     let row = CreateActionRow::Buttons(vec![button]);
     let message = ctx
         .send(
             poise::CreateReply::default()
-                .content(format!("Added `{}`", wisdom))
-                .components(vec![row]),
+                .components(vec![row])
+                .ephemeral(true),
         )
         .await?;
 
@@ -253,20 +248,36 @@ pub async fn add_wisdom(ctx: Context<'_>) -> Result<(), Error> {
                 "Removed"
             };
 
-            ctx.say(status).await?;
-            message.delete(&ctx).await?;
-            x
+            let button = CreateButton::new(uuid_remove.to_string())
+                .label(status)
+                .style(ButtonStyle::Success)
+                .disabled(true);
+            let row = CreateActionRow::Buttons(vec![button]);
+
+            x.create_response(
+                &ctx,
+                CreateInteractionResponse::UpdateMessage(
+                    CreateInteractionResponseMessage::new().components(vec![row]),
+                ),
+            )
+            .await?;
+
+            status_message
+                .edit(
+                    ctx,
+                    CreateReply::default().content(&format!("Removed `{}`", wisdom)),
+                )
+                .await?;
         }
         None => {
             let button = CreateButton::new(uuid_remove.to_string())
                 .label("Remove")
-                .style(serenity::ButtonStyle::Primary)
+                .style(ButtonStyle::Danger)
                 .disabled(true);
             let row = CreateActionRow::Buttons(vec![button]);
             message
                 .edit(&ctx, EditMessage::new().components(vec![row]))
                 .await?;
-            return Ok(());
         }
     };
 
@@ -279,11 +290,7 @@ pub async fn add_wisdom(ctx: Context<'_>) -> Result<(), Error> {
     guild_only,
     rename = "quote"
 )]
-pub async fn add_quote(
-    ctx: Context<'_>,
-    name: String,
-    file: serenity::Attachment,
-) -> Result<(), Error> {
+pub async fn add_quote(ctx: Context<'_>, name: String, file: Attachment) -> Result<(), Error> {
     let pool = ctx.data().pool.clone();
     let guild_id = ctx.guild_id().unwrap().get() as i64;
     let user_id = ctx.author().id.get() as i64;
@@ -327,12 +334,12 @@ pub async fn add_quote(
         quotes.push(name.clone());
     }
 
-    ctx.say(format!("Added `{}`", name)).await?;
+    let status_message = ctx.say(format!("Added `{}`", name)).await?;
     let uuid_remove = ctx.id();
 
     let button = CreateButton::new(uuid_remove.to_string())
         .label("Remove")
-        .style(serenity::ButtonStyle::Danger);
+        .style(ButtonStyle::Danger);
     let row = CreateActionRow::Buttons(vec![button]);
     let message = ctx
         .send(
@@ -352,7 +359,7 @@ pub async fn add_quote(
         .timeout(Duration::from_secs(120))
         .await
     {
-        Some(_) => {
+        Some(x) => {
             let result = sqlx::query!(
                 "DELETE FROM quote WHERE guild_id = $1 AND name = $2;",
                 &guild_id,
@@ -374,19 +381,37 @@ pub async fn add_quote(
                 }
                 "Removed"
             };
-            ctx.say(status).await?;
-            message.delete(&ctx).await?;
+
+            let button = CreateButton::new(uuid_remove.to_string())
+                .label(status)
+                .style(ButtonStyle::Success)
+                .disabled(true);
+            let row = CreateActionRow::Buttons(vec![button]);
+
+            x.create_response(
+                &ctx,
+                CreateInteractionResponse::UpdateMessage(
+                    CreateInteractionResponseMessage::new().components(vec![row]),
+                ),
+            )
+            .await?;
+
+            status_message
+                .edit(
+                    ctx,
+                    CreateReply::default().content(&format!("Removed `{}`", name)),
+                )
+                .await?;
         }
         None => {
             let button = CreateButton::new(uuid_remove.to_string())
                 .label("Remove")
-                .style(serenity::ButtonStyle::Primary)
+                .style(ButtonStyle::Danger)
                 .disabled(true);
             let row = CreateActionRow::Buttons(vec![button]);
             message
                 .edit(&ctx, EditMessage::new().components(vec![row]))
                 .await?;
-            return Ok(());
         }
     }
 
@@ -565,7 +590,7 @@ pub async fn command(
     description_localized("en-US", "Send the users avatar"),
     guild_only
 )]
-pub async fn avatar(ctx: Context<'_>, user: serenity::User) -> Result<(), Error> {
+pub async fn avatar(ctx: Context<'_>, user: User) -> Result<(), Error> {
     ctx.say(
         user.avatar_url()
             .unwrap_or_else(|| "No avatar found.".to_owned()),
@@ -580,7 +605,7 @@ pub async fn avatar(ctx: Context<'_>, user: serenity::User) -> Result<(), Error>
     description_localized("en-US", "Boop all members with a specific role"),
     guild_only
 )]
-pub async fn boop(ctx: Context<'_>, role: serenity::Role) -> Result<(), Error> {
+pub async fn boop(ctx: Context<'_>, role: Role) -> Result<(), Error> {
     let members = {
         let guild = ctx.guild().unwrap();
         &guild
@@ -588,7 +613,7 @@ pub async fn boop(ctx: Context<'_>, role: serenity::Role) -> Result<(), Error> {
             .iter()
             .filter_map(|(_, v)| v.member.clone())
             .filter(|m| m.roles.contains(&role.id))
-            .collect::<Vec<serenity::Member>>()
+            .collect::<Vec<Member>>()
     };
 
     for member in members {
@@ -670,7 +695,7 @@ pub async fn img(ctx: Context<'_>, search: String) -> Result<(), Error> {
     description_localized("en-US", "Information about the server"),
     guild_only
 )]
-pub async fn user_info(ctx: Context<'_>, user: serenity::User) -> Result<(), Error> {
+pub async fn user_info(ctx: Context<'_>, user: User) -> Result<(), Error> {
     let guild = ctx.partial_guild().await.unwrap();
     let member = guild.member(&ctx, user).await?;
     let role = member.highest_role_info(ctx);
@@ -714,8 +739,8 @@ pub async fn clear(ctx: Context<'_>) -> Result<(), Error> {
     description_localized("en-US", "Move to a new voice channel"),
     guild_only
 )]
-pub async fn move_to(ctx: Context<'_>, channel: serenity::GuildChannel) -> Result<(), Error> {
-    if channel.kind != serenity::ChannelType::Voice {
+pub async fn move_to(ctx: Context<'_>, channel: GuildChannel) -> Result<(), Error> {
+    if channel.kind != ChannelType::Voice {
         ctx.say("Must be a voice channel").await?;
         return Ok(());
     }
@@ -745,7 +770,7 @@ pub async fn move_to(ctx: Context<'_>, channel: serenity::GuildChannel) -> Resul
 
                 None
             })
-            .collect::<Vec<serenity::Member>>()
+            .collect::<Vec<Member>>()
     };
 
     ctx.say(format!("Moving to {}", channel.name())).await?;
@@ -813,7 +838,7 @@ struct Name {
     default_member_permissions = "ADMINISTRATOR",
     guild_only
 )]
-pub async fn names_set(ctx: Context<'_>, file: serenity::Attachment) -> Result<(), Error> {
+pub async fn names_set(ctx: Context<'_>, file: Attachment) -> Result<(), Error> {
     let data = file.download().await?;
     let mut rdr = csv::Reader::from_reader(data.as_slice());
 
