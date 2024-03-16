@@ -82,23 +82,6 @@ pub async fn wisdom(
         return Ok(());
     }
 
-    // let message = ctx
-    //     .send(|f| {
-    //         f.content(phrase).components(|c| {
-    //             if user_id == 0 {
-    //                 return c;
-    //             }
-    //             c.create_action_row(|ar| {
-    //                 ar.create_button(|b| {
-    //                     b.style(serenity::ButtonStyle::Primary)
-    //                         .label("Info")
-    //                         .custom_id(uuid_info)
-    //                 })
-    //             })
-    //         })
-    //     })
-    //     .await?;
-
     let embed = CreateEmbed::new()
         .title(format!("Added by {}", user.name))
         .timestamp(
@@ -806,11 +789,6 @@ pub async fn wumbo(ctx: Context<'_>, amount: u8) -> Result<(), Error> {
     ctx.channel_id()
         .delete_messages(&ctx.http(), &message_ids)
         .await?;
-    // let messages = ctx
-    //     .channel_id()
-    //     .messages(&ctx, |m| m.limit((amount + 1).clamp(2, 100)))
-    //     .await?;
-    // ctx.channel_id().delete_messages(&ctx, messages).await?;
 
     Ok(())
 }
@@ -842,35 +820,36 @@ pub async fn names_set(ctx: Context<'_>, file: Attachment) -> Result<(), Error> 
     let data = file.download().await?;
     let mut rdr = csv::Reader::from_reader(data.as_slice());
 
-    // let guild = ctx.guild().unwrap();
-    // let mut failed_names = vec![];
+    let guild = ctx.guild_id().unwrap();
+    let mut failed_names = vec![];
 
-    // ctx.defer().await?;
+    ctx.defer().await?;
 
-    // for result in rdr.deserialize() {
-    //     let record: Name = result?;
-    //     if let Some(name) = record.nickname {
-    //         let member = guild.member(&ctx, record.uid).await?;
-    //         if let Some(nick) = &member.nick {
-    //             if nick == &name {
-    //                 continue;
-    //             }
-    //         }
-    //         if let Err(_) = member.edit(&ctx, |m| m.nickname(name)).await {
-    //             failed_names.push(member.user.to_string());
-    //         }
-    //     }
-    // }
+    for result in rdr.deserialize() {
+        let record: Name = result?;
+        if let Some(name) = record.nickname {
+            let mut member = guild.member(&ctx, record.uid).await?;
+            if let Some(nick) = &member.nick {
+                if nick == &name {
+                    continue;
+                }
+            }
 
-    // if !failed_names.is_empty() {
-    //     ctx.say(format!(
-    //         "Failed to change some names\n{}",
-    //         failed_names.join("\n")
-    //     ))
-    //     .await?;
-    // } else {
-    //     ctx.say("Names changed.").await?;
-    // }
+            if let Err(_) = member.edit(&ctx, EditMember::new().nickname(name)).await {
+                failed_names.push(member.user.to_string());
+            }
+        }
+    }
+
+    if !failed_names.is_empty() {
+        ctx.say(format!(
+            "Failed to change some names\n{}",
+            failed_names.join("\n")
+        ))
+        .await?;
+    } else {
+        ctx.say("Names changed.").await?;
+    }
 
     Ok(())
 }
@@ -896,13 +875,10 @@ pub async fn names_generate(ctx: Context<'_>) -> Result<(), Error> {
 
     let data = std::borrow::Cow::from(wtr.into_inner()?);
 
-    // ctx.send(|m| {
-    //     m.attachment(AttachmentType::Bytes {
-    //         data,
-    //         filename: format!("{} names.csv", guild.name),
-    //     })
-    // })
-    // .await?;
+    let attachment = CreateReply::default()
+        .attachment(CreateAttachment::bytes(data, format!("{} names.csv", guild.name)));
+
+    ctx.send(attachment).await?;
 
     Ok(())
 }
