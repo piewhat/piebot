@@ -3,7 +3,7 @@ use std::{sync::Arc, time::Duration, vec};
 use crate::{voice::autocomplete_quote, Context, Error};
 use futures::{Stream, StreamExt};
 use poise::{serenity_prelude::{
-    self as serenity, AttachmentType, CreateActionRow, CreateButton, CreateEmbed, CreateEmbedAuthor, CreateInteractionResponseMessage, EditMessage, UserId, AUTHENTICATION_FAILED
+    self as serenity, model::channel, AttachmentType, ButtonStyle, CreateActionRow, CreateButton, CreateEmbed, CreateEmbedAuthor, CreateInteractionResponseMessage, CreateMessage, EditMessage, GetMessages, UserId, AUTHENTICATION_FAILED
 }, CreateReply};
 
 async fn autocomplete_wisdom<'a>(
@@ -217,7 +217,7 @@ pub async fn add_wisdom(ctx: Context<'_>) -> Result<(), Error> {
 
     let mut message = message.into_message().await?;
 
-    let interaction = match message
+    match message
         .await_component_interaction(&ctx.serenity_context().shard)
         .author_id(ctx.author().id)
         .channel_id(ctx.channel_id())
@@ -324,84 +324,65 @@ pub async fn add_quote(
 
     ctx.say(format!("Added `{}`", name)).await?;
     let uuid_remove = ctx.id();
-    // let message = ctx
-    //     .send(|f| {
-    //         f.components(|c| {
-    //             c.create_action_row(|ar| {
-    //                 ar.create_button(|b| {
-    //                     b.style(serenity::ButtonStyle::Danger)
-    //                         .label("Remove")
-    //                         .custom_id(uuid_remove)
-    //                 })
-    //             })
-    //         })
-    //         .ephemeral(true)
-    //     })
-    //     .await?;
 
-    // if let Some(mci) = serenity::CollectComponentInteraction::new(ctx)
-    //     .author_id(ctx.author().id)
-    //     .channel_id(ctx.channel_id())
-    //     .timeout(std::time::Duration::from_secs(120))
-    //     .filter(move |mci| mci.data.custom_id == uuid_remove.to_string())
-    //     .await
-    // {
-    //     let result = sqlx::query!(
-    //         "DELETE FROM quote WHERE guild_id = $1 AND name = $2;",
-    //         &guild_id,
-    //         &name
-    //     )
-    //     .execute(&pool)
-    //     .await?;
+    let button = CreateButton::new(uuid_remove.to_string())
+        .label("Remove")
+        .style(serenity::ButtonStyle::Danger);
+    let row = CreateActionRow::Buttons(vec![button]);
+    let message = ctx
+        .send(
+            poise::CreateReply::default()
+                .components(vec![row])
+                .ephemeral(true)
+        )
+        .await?;
 
-    //     let status = if result.rows_affected() == 0 {
-    //         "Failed"
-    //     } else {
-    //         if name.len() <= 100 {
-    //             let quotes = Arc::clone(&ctx.data().quotes);
-    //             let mut quotes = quotes.write().await;
-    //             let quotes = quotes.entry(guild_id as u64).or_insert_with(Vec::new);
-    //             if let Some(index) = quotes.iter().position(|x| *x == name) {
-    //                 quotes.remove(index);
-    //             }
-    //         }
-    //         "Removed"
-    //     };
+    let mut message = message.into_message().await?;
 
-    //     ctx.say(status).await?;
-
-    //     mci.create_interaction_response(ctx, |ir| {
-    //         ir.kind(serenity::InteractionResponseType::UpdateMessage)
-    //             .interaction_response_data(|d| {
-    //                 d.components(|c| {
-    //                     c.create_action_row(|ar| {
-    //                         ar.create_button(|b| {
-    //                             b.label(status)
-    //                                 .style(serenity::ButtonStyle::Danger)
-    //                                 .disabled(true)
-    //                                 .custom_id(uuid_remove)
-    //                         })
-    //                     })
-    //                 })
-    //             })
-    //     })
-    //     .await?;
-    // } else {
-    //     message
-    //         .edit(ctx, |m| {
-    //             m.components(|c| {
-    //                 c.create_action_row(|ar| {
-    //                     ar.create_button(|b| {
-    //                         b.label("Remove")
-    //                             .style(serenity::ButtonStyle::Danger)
-    //                             .disabled(true)
-    //                             .custom_id(uuid_remove)
-    //                     })
-    //                 })
-    //             })
-    //         })
-    //         .await?;
-    // }
+        match message
+            .await_component_interaction(&ctx.serenity_context().shard)
+            .author_id(ctx.author().id)
+            .channel_id(ctx.channel_id())
+            .filter(move |mci| mci.data.custom_id == uuid_remove.to_string())
+            .timeout(Duration::from_secs(120))
+            .await{
+                Some(_) => {
+                    let result = sqlx::query!(
+                        "DELETE FROM quote WHERE guild_id = $1 AND name = $2;",
+                        &guild_id,
+                        &name
+                    )
+                    .execute(&pool)
+                    .await?;
+                    
+                    let status = if result.rows_affected() == 0 {
+                        "Failed"
+                    } else {
+                        if name.len() <= 100 {
+                            let quotes = Arc::clone(&ctx.data().quotes);
+                            let mut quotes = quotes.write().await;
+                            let quotes = quotes.entry(guild_id as u64).or_insert_with(Vec::new);
+                            if let Some(index) = quotes.iter().position(|x| *x == name) {
+                                quotes.remove(index);
+                            }
+                        }
+                        "Removed"
+                    };
+                    ctx.say(status).await?;
+                    message.delete(&ctx).await?;
+                },
+                None => {
+                    let button = CreateButton::new(uuid_remove.to_string())
+                        .label("Remove")
+                        .style(serenity::ButtonStyle::Primary)
+                        .disabled(true);
+                    let row = CreateActionRow::Buttons(vec![button]);
+                    message
+                        .edit(&ctx, EditMessage::new().components(vec![row]))
+                        .await?;
+                    return Ok(());
+                },
+            }
 
     Ok(())
 }
@@ -769,8 +750,19 @@ pub async fn move_to(ctx: Context<'_>, channel: serenity::GuildChannel) -> Resul
     default_member_permissions = "MANAGE_MESSAGES",
     guild_only
 )]
-pub async fn wumbo(ctx: Context<'_>, amount: u64) -> Result<(), Error> {
+pub async fn wumbo(ctx: Context<'_>, amount: u8) -> Result<(), Error> {
     ctx.say("Deleting messages").await?;
+
+    let limit = (amount + 1).min(100);
+    let messages_builder = GetMessages::default().limit(limit);
+    let messages = ctx.channel_id().messages(&ctx.http(), messages_builder).await?;
+
+    let mut message_ids = Vec::new();
+    for message in &messages {
+        message_ids.push(message.id);
+    }
+
+    ctx.channel_id().delete_messages(&ctx.http(), &message_ids).await?;
     // let messages = ctx
     //     .channel_id()
     //     .messages(&ctx, |m| m.limit((amount + 1).clamp(2, 100)))
