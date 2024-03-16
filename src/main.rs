@@ -4,7 +4,7 @@ use commands::*;
 use futures::TryStreamExt;
 use poise::serenity_prelude::{
     self as serenity, CreateActionRow, CreateButton, CreateEmbed, CreateEmbedAuthor,
-    CreateEmbedFooter, CreateMessage, EditMessage,
+    CreateEmbedFooter, CreateMessage, EditMessage, Request,
 };
 use songbird::SerenityInit;
 use std::{collections::HashMap, env::var, sync::Arc, time::Duration};
@@ -19,6 +19,7 @@ pub struct Data {
     quotes: Arc<RwLock<HashMap<u64, Vec<String>>>>,
     stars: Arc<RwLock<HashMap<u64, (Option<u64>, u32)>>>,
     pool: sqlx::Pool<sqlx::Postgres>,
+    http_client: reqwest::Client,
 }
 
 /// Show this help menu
@@ -70,6 +71,7 @@ async fn main() {
         quotes: Arc::new(RwLock::new(HashMap::new())),
         stars: Arc::new(RwLock::new(HashMap::new())),
         pool: pool.clone(),
+        http_client: reqwest::Client::new(),
     };
 
     {
@@ -110,7 +112,7 @@ async fn main() {
         commands: vec![
             help(),
             register(),
-            // voice::p(),
+            voice::p(),
             // voice::pq(),
             // voice::queue(),
             // voice::pfile(),

@@ -6,7 +6,61 @@ use poise::{
     serenity_prelude::{self as serenity, ChannelId, User, UserId},
     Modal,
 };
-use songbird::error::ConnectionResult;
+use songbird::{error::ConnectionResult, input::YoutubeDl};
+
+#[poise::command(
+    slash_command,
+    description_localized("en-US", "Play any url"),
+    guild_only
+)]
+pub async fn p(
+    ctx: Context<'_>,
+    #[description = "Youtube search or URL"] query: String,
+) -> Result<(), Error> {
+    let url = query;
+
+    let do_search = !url.starts_with("http");
+
+    let http_client = ctx.data().http_client.clone();
+
+    let (guild_id, channel_id) = {
+        let guild = ctx.guild().unwrap();
+        let channel_id = guild
+            .voice_states
+            .get(&ctx.author().id)
+            .and_then(|voice_state| voice_state.channel_id);
+
+        (guild.id, channel_id)
+    };
+
+    let connect_to = match channel_id {
+        Some(channel) => channel,
+        None => {
+            return Ok(());
+        },
+    };
+
+    let manager = songbird::get(ctx.serenity_context())
+        .await
+        .expect("Songbird Voice client placed in at initialisation.")
+        .clone();
+
+    if let Ok(handler_lock) = manager.join(guild_id, connect_to).await {
+        let mut handler = handler_lock.lock().await;
+
+        let src = if do_search {
+            YoutubeDl::new_search(http_client, url.clone())
+        } else {
+            YoutubeDl::new(http_client, url.clone())
+        };
+        let _ = handler.play_input(src.clone().into());
+
+        ctx.say(url).await?;
+
+    } 
+
+    Ok(())
+}
 
 // #[poise::command(
 //     slash_command,
@@ -21,28 +75,28 @@ use songbird::error::ConnectionResult;
 //     query = parse_query(&query).await?;
 //     let source = songbird::ytdl(&query).await?;
 //     let guild_id = ctx.guild_id().unwrap();
-//     let channel_id = if let Some(channel_id) = ctx
-//         .guild()
-//         .unwrap()
-//         .voice_states
-//         .get(&ctx.author().id)
-//         .and_then(|voice_state| voice_state.channel_id)
-//     {
-//         channel_id
-//     } else {
-//         ctx.say("You are not in a voice channel").await?;
-//         return Ok(());
-//     };
+    // let channel_id = if let Some(channel_id) = ctx
+    //     .guild()
+    //     .unwrap()
+    //     .voice_states
+    //     .get(&ctx.author().id)
+    //     .and_then(|voice_state| voice_state.channel_id)
+    // {
+    //     channel_id
+    // } else {
+    //     ctx.say("You are not in a voice channel").await?;
+    //     return Ok(());
+    // };
 
 //     let manager = songbird::get(ctx.serenity_context())
 //         .await
 //         .expect("Songbird Voice client placed in at initialisation.")
 //         .clone();
-//     {
-//         let (handler_lock, _success) = manager.join(guild_id, channel_id).await;
-//         let mut handler = handler_lock.lock().await;
-//         handler.play_source(source);
-//     }
+    // {
+    //     let (handler_lock, _success) = manager.join(guild_id, channel_id).await;
+    //     let mut handler = handler_lock.lock().await;
+    //     handler.play_source(source);
+    // }
 
 //     ctx.say(format!("Playing {}", query)).await?;
 
@@ -88,30 +142,6 @@ use songbird::error::ConnectionResult;
 //     ctx.say(format!("Added {} to queue", query)).await?;
 
 //     Ok(())
-// }
-
-// async fn parse_query(query: &str) -> Result<String, Error> {
-//     let mut query = query.to_owned();
-//     if !query.starts_with("http") {
-//         let key =
-//             std::env::var("GOOGLE_API_KEY").expect("Expected a GOOGLE_API_KEY in the environment");
-//         let endpoint = &format!("https://www.googleapis.com/youtube/v3/search?type=video&q={}&maxResults=1&part=snippet&key={}", query, key);
-
-//         let search_results = reqwest::Client::new()
-//             .get(endpoint)
-//             .send()
-//             .await?
-//             .json::<serde_json::Value>()
-//             .await?;
-
-//         if let Some(id) = search_results["items"][0]["id"]["videoId"].as_str() {
-//             query = format!("https://www.youtube.com/watch?v={}", id);
-//         } else {
-//             return Err("Youtube API search result was empty".into());
-//         }
-//     }
-
-//     Ok(query)
 // }
 
 // #[derive(poise::Modal)]
