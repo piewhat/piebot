@@ -119,7 +119,7 @@ async fn main() {
             // voice::quote(),
             general::wisdom(),
             general::add(),
-            // general::remove(),
+            general::remove(),
             general::command(),
             general::avatar(),
             general::boop(),

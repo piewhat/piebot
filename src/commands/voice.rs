@@ -288,19 +288,19 @@ use songbird::error::ConnectionResult;
 //     Ok(())
 // }
 
-// pub async fn autocomplete_quote<'a>(
-//     ctx: Context<'_>,
-//     partial: &'a str,
-// ) -> impl Stream<Item = String> + 'a {
-//     let guild_id = ctx.guild_id().unwrap();
-//     let quotes = Arc::clone(&ctx.data().quotes);
-//     let quotes = quotes.read().await;
-//     let quotes = quotes.get(&guild_id.0).map_or(vec![], |x| x.to_owned());
+pub async fn autocomplete_quote<'a>(
+    ctx: Context<'_>,
+    partial: &'a str,
+) -> impl Stream<Item = String> + 'a {
+    let guild_id = ctx.guild_id().unwrap();
+    let quotes = Arc::clone(&ctx.data().quotes);
+    let quotes = quotes.read().await;
+    let quotes = quotes.get(&guild_id.get()).map_or(vec![], |x| x.to_owned());
 
-//     futures::stream::iter(quotes).filter(move |name| {
-//         futures::future::ready(name.to_lowercase().contains(&partial.to_lowercase()))
-//     })
-// }
+    futures::stream::iter(quotes).filter(move |name| {
+        futures::future::ready(name.to_lowercase().contains(&partial.to_lowercase()))
+    })
+}
 
 // #[poise::command(
 //     slash_command,

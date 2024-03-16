@@ -1,11 +1,10 @@
 use std::{sync::Arc, time::Duration, vec};
 
-use crate::{Context, Error};
+use crate::{voice::autocomplete_quote, Context, Error};
 use futures::{Stream, StreamExt};
-use poise::serenity_prelude::{
-    self as serenity, AttachmentType, CreateActionRow, CreateButton, CreateEmbed,
-    CreateInteractionResponseMessage, EditMessage, UserId,
-};
+use poise::{serenity_prelude::{
+    self as serenity, AttachmentType, CreateActionRow, CreateButton, CreateEmbed, CreateEmbedAuthor, CreateInteractionResponseMessage, EditMessage, UserId, AUTHENTICATION_FAILED
+}, CreateReply};
 
 async fn autocomplete_wisdom<'a>(
     ctx: Context<'_>,
@@ -407,16 +406,16 @@ pub async fn add_quote(
     Ok(())
 }
 
-// #[poise::command(
-//     slash_command,
-//     description_localized("en-US", "Remove stuff"),
-//     default_member_permissions = "ADMINISTRATOR",
-//     guild_only,
-//     subcommands("rm_wisdom", "rm_quote")
-// )]
-// pub async fn remove(_ctx: Context<'_>) -> Result<(), Error> {
-//     Ok(())
-// }
+#[poise::command(
+    slash_command,
+    description_localized("en-US", "Remove stuff"),
+    default_member_permissions = "ADMINISTRATOR",
+    guild_only,
+    subcommands("rm_wisdom", "rm_quote")
+)]
+pub async fn remove(_ctx: Context<'_>) -> Result<(), Error> {
+    Ok(())
+}
 
 #[poise::command(
     slash_command,
@@ -458,45 +457,45 @@ pub async fn rm_wisdom(
     Ok(())
 }
 
-// #[poise::command(
-//     slash_command,
-//     description_localized("en-US", "Remove a quote"),
-//     guild_only,
-//     rename = "quote"
-// )]
-// pub async fn rm_quote(
-//     ctx: Context<'_>,
-//     #[autocomplete = "autocomplete_quote"] name: String,
-// ) -> Result<(), Error> {
-//     let pool = ctx.data().pool.clone();
-//     let guild_id = ctx.guild_id().unwrap().get() as i64;
+#[poise::command(
+    slash_command,
+    description_localized("en-US", "Remove a quote"),
+    guild_only,
+    rename = "quote"
+)]
+pub async fn rm_quote(
+    ctx: Context<'_>,
+    #[autocomplete = "autocomplete_quote"] name: String, 
+) -> Result<(), Error> {
+    let pool = ctx.data().pool.clone();
+    let guild_id = ctx.guild_id().unwrap().get() as i64;
 
-//     let result = sqlx::query!(
-//         "DELETE FROM quote WHERE guild_id = $1 AND name = $2;",
-//         &guild_id,
-//         &name,
-//     )
-//     .execute(&pool)
-//     .await?;
+    let result = sqlx::query!(
+        "DELETE FROM quote WHERE guild_id = $1 AND name = $2;",
+        &guild_id,
+        &name,
+    )
+    .execute(&pool)
+    .await?;
 
-//     if result.rows_affected() == 0 {
-//         ctx.say(format!("`{}` is not a quote", name)).await?;
-//         return Ok(());
-//     }
+    if result.rows_affected() == 0 {
+        ctx.say(format!("`{}` is not a quote", name)).await?;
+        return Ok(());
+    }
 
-//     if name.len() <= 100 {
-//         let quotes = Arc::clone(&ctx.data().quotes);
-//         let mut quotes = quotes.write().await;
-//         let quotes = quotes.entry(guild_id as u64).or_insert_with(Vec::new);
-//         if let Some(index) = quotes.iter().position(|x| *x == name) {
-//             quotes.remove(index);
-//         }
-//     }
+    if name.len() <= 100 {
+        let quotes = Arc::clone(&ctx.data().quotes);
+        let mut quotes = quotes.write().await;
+        let quotes = quotes.entry(guild_id as u64).or_insert_with(Vec::new);
+        if let Some(index) = quotes.iter().position(|x| *x == name) {
+            quotes.remove(index);
+        }
+    }
 
-//     ctx.say(format!("Removed `{}`", name)).await?;
+    ctx.say(format!("Removed `{}`", name)).await?;
 
-//     Ok(())
-// }
+    Ok(())
+}
 
 #[derive(Debug, poise::ChoiceParameter)]
 pub enum CommandChoice {
@@ -621,18 +620,19 @@ pub async fn boop(ctx: Context<'_>, role: serenity::Role) -> Result<(), Error> {
     guild_only
 )]
 pub async fn server_info(ctx: Context<'_>) -> Result<(), Error> {
-    let guild = ctx.guild().unwrap();
     let created = ctx.guild_id().unwrap().created_at();
+    let (name, members, owner) = {
+        let guild = ctx.guild().unwrap();
+        (guild.name.clone(), guild.member_count, guild.owner_id)
+    };
 
-    // ctx.send(|m| {
-    //     m.embed(|e| {
-    //         e.title(guild.name)
-    //             .field("Owner", format!("<@{}>", guild.owner_id), false)
-    //             .field("Members", guild.member_count, true)
-    //             .field("Created", created.format("%b %e %Y at %r"), true)
-    //     })
-    // })
-    // .await?;
+    let embed = CreateEmbed::default()
+        .title(name)
+        .field("Owner", format!("<@{}>", owner), false)
+        .field("Members", members.to_string(), true)
+        .field("Created", &created.format("%b %e %Y at %r").to_string(), true);
+
+    ctx.send(CreateReply::default().embed(embed)).await?;
 
     Ok(())
 }
@@ -684,27 +684,21 @@ pub async fn user_info(ctx: Context<'_>, user: serenity::User) -> Result<(), Err
     let member = guild.member(&ctx, user).await?;
     let role = member.highest_role_info(ctx);
 
-    // ctx.send(|m| {
-    //     m.embed(|e| {
-    //         e.author(|a| {
-    //             a.name(&member.user.name)
-    //                 .icon_url(member.user.avatar_url().unwrap_or_else(|| "".to_owned()))
-    //         });
+    let author = CreateEmbedAuthor::new(&member.user.name).icon_url(member.user.avatar_url().unwrap());
 
-    //         if let Some(time) = member.joined_at {
-    //             e.field("Joined", time.format("%b %e %Y at %r"), false);
-    //         }
+    let mut e = CreateEmbed::default().author(author);
 
-    //         if let Some((roleid, _)) = role {
-    //             if let Some(role) = roleid.to_role_cached(ctx) {
-    //                 e.color(role.colour).field("Highest role", role, true);
-    //             }
-    //         }
+    if let Some(time) = member.joined_at {
+        e = e.field("Joined", time.format("%b %e %Y at %r").to_string(), false);
+    }
 
-    //         e
-    //     })
-    // })
-    // .await?;
+    if let Some((roleid, _)) = role {
+        if let Some(role) = guild.roles.get(&roleid) {
+            e = e.color(role.colour).field("Highest role", role.to_string(), true);
+        }
+    }
+
+    ctx.send(CreateReply::default().embed(e)).await?;
 
     Ok(())
 }
