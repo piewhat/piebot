@@ -2,7 +2,10 @@ mod commands;
 use commands::*;
 
 use futures::TryStreamExt;
-use poise::serenity_prelude as serenity;
+use poise::serenity_prelude::{
+    self as serenity, CreateActionRow, CreateButton, CreateEmbed, CreateEmbedAuthor,
+    CreateEmbedFooter, CreateMessage, EditMessage,
+};
 use songbird::SerenityInit;
 use std::{collections::HashMap, env::var, sync::Arc, time::Duration};
 use tokio::sync::RwLock;
@@ -107,16 +110,16 @@ async fn main() {
         commands: vec![
             help(),
             register(),
-            voice::p(),
-            voice::pq(),
-            voice::queue(),
-            voice::pfile(),
-            voice::dc(),
-            voice::leave(),
-            voice::quote(),
+            // voice::p(),
+            // voice::pq(),
+            // voice::queue(),
+            // voice::pfile(),
+            // voice::dc(),
+            // voice::leave(),
+            // voice::quote(),
             general::wisdom(),
             general::add(),
-            general::remove(),
+            // general::remove(),
             general::command(),
             general::avatar(),
             general::boop(),
@@ -129,7 +132,9 @@ async fn main() {
         ],
         prefix_options: poise::PrefixFrameworkOptions {
             prefix: Some("~".into()),
-            edit_tracker: Some(poise::EditTracker::for_timespan(Duration::from_secs(3600))),
+            edit_tracker: Some(Arc::new(poise::EditTracker::for_timespan(
+                Duration::from_secs(3600),
+            ))),
             ..Default::default()
         },
         /// This code is run before every command
@@ -144,43 +149,45 @@ async fn main() {
                 println!("Executed command {}!", ctx.command().qualified_name);
             })
         },
-        command_check: Some(|ctx| {
-            Box::pin(async move {
-                let pool = ctx.data().pool.clone();
-                let command = ctx.invoked_command_name();
-                let guild = if let Some(guild) = ctx.guild() {
-                    guild
-                } else {
-                    return Ok(true);
-                };
+        // command_check: Some(|ctx| {
+        //     Box::pin(async move {
+        //         let pool = ctx.data().pool.clone();
+        //         let command = ctx.invoked_command_name();
+        //         let guild = if let Some(guild) = ctx.guild() {
+        //             guild
+        //         } else {
+        //             return Ok(true);
+        //         };
 
-                if ctx.author().id == guild.owner_id {
-                    return Ok(true);
-                }
+        //         if ctx.author().id == guild.owner_id {
+        //             return Ok(true);
+        //         }
 
-                if let Ok(row) = sqlx::query!(
-                    "SELECT * FROM disabled_commands WHERE guild_id = $1 AND command = $2",
-                    &i64::from(guild.id),
-                    &command
-                )
-                .fetch(&pool)
-                .try_next()
-                .await
-                {
-                    if row.is_none() {
-                        return Ok(true);
-                    }
-                };
+        //         if let Ok(row) = sqlx::query!(
+        //             "SELECT * FROM disabled_commands WHERE guild_id = $1 AND command = $2",
+        //             &i64::from(guild.id),
+        //             &command
+        //         )
+        //         .fetch(&pool)
+        //         .try_next()
+        //         .await
+        //         {
+        //             if row.is_none() {
+        //                 return Ok(true);
+        //             }
+        //         };
 
-                ctx.say("Command is disabled").await?;
-                Ok(false)
-            })
-        }),
+        //         ctx.say("Command is disabled").await?;
+        //         Ok(false)
+        //     })
+        // }),
         event_handler: |ctx, event, _framework, data| {
             Box::pin(async move {
                 let reaction = match event {
-                    poise::Event::ReactionAdd { add_reaction } => (add_reaction, true),
-                    poise::Event::ReactionRemove { removed_reaction } => (removed_reaction, false),
+                    serenity::FullEvent::ReactionAdd { add_reaction } => (add_reaction, true),
+                    serenity::FullEvent::ReactionRemove { removed_reaction } => {
+                        (removed_reaction, false)
+                    }
                     _ => return Ok(()),
                 };
 
@@ -197,7 +204,7 @@ async fn main() {
                 let starboard = Arc::clone(&data.stars);
                 let mut starboard = starboard.write().await;
                 let (star_message_id, stars) = starboard
-                    .entry(reaction.0.message_id.0)
+                    .entry(reaction.0.message_id.get())
                     .or_insert((None, 0));
 
                 if reaction.1 {
@@ -220,74 +227,65 @@ async fn main() {
                 if let Some(message_id) = star_message_id {
                     let mut message = channel.0.message(&ctx.http, *message_id).await?;
                     if *stars == 0 {
-                        starboard.remove(&reaction.0.message_id.0);
+                        starboard.remove(&reaction.0.message_id.get());
                         message.delete(&ctx.http).await?;
                     } else if let Some(embed) = message.embeds.first() {
                         let mut embed = serenity::CreateEmbed::from(embed.clone());
-                        embed.footer(|f| f.text(format!("⭐ {}", stars)));
-                        message.edit(&ctx.http, |m| m.set_embed(embed)).await?;
+                        embed = embed.footer(CreateEmbedFooter::new(format!("⭐ {}", stars)));
+
+                        message
+                            .edit(&ctx.http, EditMessage::new().embed(embed))
+                            .await?;
                     }
                 } else if *stars == 3 {
-                    let message = channel
-                        .1
-                        .send_message(&ctx.http, |m| {
-                            m.components(|c| {
-                                c.create_action_row(|a| {
-                                    a.create_button(|b| {
-                                        b.label("Original");
-                                        b.url(react_message.link());
-                                        b.style(serenity::ButtonStyle::Link)
-                                    })
-                                })
-                            });
+                    let button = CreateButton::new_link(react_message.link()).label("Original");
+                    let row = CreateActionRow::Buttons(vec![button]);
+                    let mut author = CreateEmbedAuthor::new(&react_message.author.name);
+                    if let Some(url) = &react_message.author.avatar_url() {
+                        author = author.icon_url(url);
+                    }
 
-                            m.embed(|e| {
-                                e.title(&react_message.content);
-                                e.author(|a| {
-                                    if let Some(url) = &react_message.author.avatar_url() {
-                                        a.icon_url(url);
-                                    }
-                                    a.name(&react_message.author.name)
-                                });
+                    let footer = CreateEmbedFooter::new(format!("⭐ {}", stars));
 
-                                if let Some(colour) = react_message.author.accent_colour {
-                                    e.color(colour);
-                                }
+                    let mut embed = CreateEmbed::new()
+                        .title(&react_message.content)
+                        .author(author)
+                        .timestamp(react_message.timestamp)
+                        .footer(footer);
+                    if let Some(colour) = react_message.author.accent_colour {
+                        embed = embed.color(colour);
+                    }
 
-                                e.timestamp(react_message.timestamp);
-                                e.footer(|f| f.text(format!("⭐ {}", stars)));
+                    if let Some(a) = react_message.attachments.first() {
+                        if react_message.content.is_empty() {
+                            embed = embed.title(&a.filename);
+                        }
+                        if let Some(c) = &a.content_type {
+                            if c.contains("video") {
+                                embed = embed.description(c);
+                            } else if c.contains("image") {
+                                embed = embed.image(&a.url);
+                            }
+                        }
+                    }
 
-                                if let Some(a) = react_message.attachments.first() {
-                                    if react_message.content.is_empty() {
-                                        e.title(&a.filename);
-                                    }
-                                    if let Some(c) = &a.content_type {
-                                        if c.contains("video") {
-                                            e.description(c);
-                                        } else if c.contains("image") {
-                                            e.image(&a.url);
-                                        }
-                                    }
-                                }
+                    if let Some(a) = react_message.attachments.first() {
+                        if react_message.content.is_empty() {
+                            embed = embed.title(&a.filename);
+                        }
+                        if let Some(c) = &a.content_type {
+                            if c.contains("video") {
+                                embed = embed.description(c);
+                            } else if c.contains("image") {
+                                embed = embed.image(&a.url);
+                            }
+                        }
+                    }
 
-                                if let Some(m) = react_message.embeds.first() {
-                                    if let Some(t) = &m.thumbnail {
-                                        e.image(&t.url);
-                                    }
+                    let msg = CreateMessage::new().components(vec![row]);
+                    let message = channel.1.send_message(&ctx.http, msg).await?;
 
-                                    if let Some(i) = &m.image {
-                                        e.image(&i.url);
-                                    }
-                                }
-
-                                e
-                            });
-
-                            m
-                        })
-                        .await?;
-
-                    *star_message_id = Some(message.id.0);
+                    *star_message_id = Some(message.id.get());
                 }
 
                 Ok(())
@@ -296,18 +294,39 @@ async fn main() {
         ..Default::default()
     };
 
-    poise::Framework::builder()
-        .token(
-            var("DISCORD_TOKEN")
-                .expect("Missing `DISCORD_TOKEN` env var, see README for more information."),
-        )
-        .setup(move |_ctx, _ready, _framework| Box::pin(async move { Ok(data) }))
-        .client_settings(move |f| f.voice_manager_arc(songbird).register_songbird())
+    let framework = poise::Framework::builder()
+        .setup(move |ctx, _ready, framework| {
+            Box::pin(async move {
+                println!("Logged in as {}", _ready.user.name);
+                poise::builtins::register_globally(ctx, &framework.options().commands).await?;
+                Ok(data)
+            })
+        })
         .options(options)
-        .intents(
-            serenity::GatewayIntents::non_privileged() | serenity::GatewayIntents::MESSAGE_CONTENT,
-        )
-        .run()
-        .await
-        .unwrap();
+        .build();
+    let client = serenity::ClientBuilder::new(
+        var("DISCORD_TOKEN")
+            .expect("Missing `DISCORD_TOKEN` env var, see README for more information."),
+        serenity::GatewayIntents::all(),
+    )
+    .register_songbird()
+    .framework(framework)
+    .await;
+
+    client.unwrap().start().await.unwrap();
+
+    // poise::Framework::builder().setup(move )
+    //     .token(
+    //         var("DISCORD_TOKEN")
+    //             .expect("Missing `DISCORD_TOKEN` env var, see README for more information."),
+    //     )
+    //     .setup(move |_ctx, _ready, _framework| Box::pin(async move { Ok(data) }))
+    //     .client_settings(move |f| f.voice_manager_arc(songbird).register_songbird())
+    //     .options(options)
+    //     .intents(
+    //         serenity::GatewayIntents::non_privileged() | serenity::GatewayIntents::MESSAGE_CONTENT,
+    //     )
+    //     .run()
+    //     .await
+    //     .unwrap();
 }

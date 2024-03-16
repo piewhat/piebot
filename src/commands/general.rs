@@ -1,8 +1,11 @@
-use std::{sync::Arc, vec};
+use std::{sync::Arc, time::Duration, vec};
 
-use crate::{commands::voice::autocomplete_quote, Context, Error};
+use crate::{Context, Error};
 use futures::{Stream, StreamExt};
-use poise::serenity_prelude::{self as serenity, AttachmentType};
+use poise::serenity_prelude::{
+    self as serenity, AttachmentType, CreateActionRow, CreateButton, CreateEmbed,
+    CreateInteractionResponseMessage, EditMessage, UserId,
+};
 
 async fn autocomplete_wisdom<'a>(
     ctx: Context<'_>,
@@ -11,7 +14,9 @@ async fn autocomplete_wisdom<'a>(
     let guild_id = ctx.guild_id().unwrap();
     let wisdoms = Arc::clone(&ctx.data().wisdoms);
     let wisdoms = wisdoms.read().await;
-    let wisdoms = wisdoms.get(&guild_id.0).map_or(vec![], |x| x.to_owned());
+    let wisdoms = wisdoms
+        .get(&guild_id.get())
+        .map_or(vec![], |x| x.to_owned());
 
     futures::stream::iter(wisdoms).filter(move |phrase| {
         futures::future::ready(phrase.to_lowercase().contains(&partial.to_lowercase()))
@@ -57,66 +62,82 @@ pub async fn wisdom(
         }
     };
 
-    let user = ctx.http().get_user(user_id as u64).await?;
-
+    let user = ctx.http().get_user(UserId::new(user_id as u64)).await?;
     let uuid_info = ctx.id();
-    let message = ctx
-        .send(|f| {
-            f.content(phrase).components(|c| {
-                if user_id == 0 {
-                    return c;
-                }
-                c.create_action_row(|ar| {
-                    ar.create_button(|b| {
-                        b.style(serenity::ButtonStyle::Primary)
-                            .label("Info")
-                            .custom_id(uuid_info)
-                    })
-                })
-            })
-        })
-        .await?;
 
-    if let Some(mci) = serenity::CollectComponentInteraction::new(ctx)
-        .channel_id(ctx.channel_id())
-        .timeout(std::time::Duration::from_secs(120))
-        .filter(move |mci| mci.data.custom_id == uuid_info.to_string())
+    let reply = {
+        let button = CreateButton::new(uuid_info.to_string())
+            .label("Info")
+            .style(serenity::ButtonStyle::Primary);
+        let row = CreateActionRow::Buttons(vec![button]);
+        if user_id == 0 {
+            poise::CreateReply::default().content(phrase)
+        } else {
+            poise::CreateReply::default()
+                .content(phrase)
+                .components(vec![row])
+        }
+    };
+
+    let message = ctx.send(reply).await?;
+    let mut message = message.into_message().await?;
+    if user_id == 0 {
+        return Ok(());
+    }
+
+    // let message = ctx
+    //     .send(|f| {
+    //         f.content(phrase).components(|c| {
+    //             if user_id == 0 {
+    //                 return c;
+    //             }
+    //             c.create_action_row(|ar| {
+    //                 ar.create_button(|b| {
+    //                     b.style(serenity::ButtonStyle::Primary)
+    //                         .label("Info")
+    //                         .custom_id(uuid_info)
+    //                 })
+    //             })
+    //         })
+    //     })
+    //     .await?;
+
+    let embed = CreateEmbed::new()
+        .title(format!("Added by {}", user.name))
+        .timestamp(
+            serenity::Timestamp::from_unix_timestamp(time.unwrap_or_default().timestamp())
+                .unwrap_or_else(|_| serenity::Timestamp::now()),
+        );
+
+    let interaction = match message
+        .await_component_interaction(&ctx.serenity_context().shard)
+        .timeout(Duration::from_secs(120))
         .await
     {
-        mci.create_interaction_response(ctx, |ir| {
-            ir.kind(serenity::InteractionResponseType::UpdateMessage)
-                .interaction_response_data(|d| {
-                    d.embed(|e| {
-                        e.title(format!("Added by {}", user.name));
+        Some(x) => x,
+        None => {
+            return Ok(());
+        }
+    };
 
-                        e.timestamp(
-                            serenity::Timestamp::from_unix_timestamp(
-                                time.unwrap_or_default().timestamp(),
-                            )
-                            .unwrap_or_else(|_| serenity::Timestamp::now()),
-                        )
-                    });
+    let button = CreateButton::new(uuid_info.to_string())
+        .label("Info")
+        .style(serenity::ButtonStyle::Primary)
+        .disabled(true);
+    let row = CreateActionRow::Buttons(vec![button]);
 
-                    d.set_components(serenity::CreateComponents::default())
-                })
-        })
+    message
+        .edit(&ctx, EditMessage::new().components(vec![row]))
         .await?;
-    } else {
-        message
-            .edit(ctx, |m| {
-                m.components(|c| {
-                    c.create_action_row(|ar| {
-                        ar.create_button(|b| {
-                            b.label("Info")
-                                .style(serenity::ButtonStyle::Primary)
-                                .disabled(true)
-                                .custom_id(uuid_info)
-                        })
-                    })
-                })
-            })
-            .await?;
-    }
+
+    interaction
+        .create_response(
+            &ctx,
+            serenity::CreateInteractionResponse::UpdateMessage(
+                CreateInteractionResponseMessage::default().embed(embed),
+            ),
+        )
+        .await?;
 
     Ok(())
 }
@@ -147,20 +168,20 @@ struct WisdomModal {
 pub async fn add_wisdom(ctx: Context<'_>) -> Result<(), Error> {
     use poise::Modal as _;
 
-    let wisdom = if let Context::Application(ctx) = ctx {
+    let (wisdom, actx) = if let Context::Application(ctx) = ctx {
         let data = if let Some(data) = WisdomModal::execute(ctx).await? {
             data
         } else {
             return Ok(());
         };
-        data.wisdom
+        (data.wisdom, ctx)
     } else {
         return Ok(());
     };
 
     let pool = ctx.data().pool.clone();
-    let guild_id = ctx.guild_id().unwrap().0 as i64;
-    let user_id = ctx.author().id.0 as i64;
+    let guild_id = ctx.guild_id().unwrap().get() as i64;
+    let user_id = ctx.author().id.get() as i64;
     let timestamp = ctx.created_at().naive_utc();
 
     let result = sqlx::query!(
@@ -182,86 +203,68 @@ pub async fn add_wisdom(ctx: Context<'_>) -> Result<(), Error> {
         wisdoms.push(wisdom.clone());
     }
 
-    ctx.say(format!("Added `{}`", wisdom)).await?;
     let uuid_remove = ctx.id();
+    let button = CreateButton::new(uuid_remove.to_string())
+        .label("Remove")
+        .style(serenity::ButtonStyle::Danger);
+    let row = CreateActionRow::Buttons(vec![button]);
     let message = ctx
-        .send(|f| {
-            f.components(|c| {
-                c.create_action_row(|ar| {
-                    ar.create_button(|b| {
-                        b.style(serenity::ButtonStyle::Danger)
-                            .label("Remove")
-                            .custom_id(uuid_remove)
-                    })
-                })
-            })
-            .ephemeral(true)
-        })
+        .send(
+            poise::CreateReply::default()
+                .content(format!("Added `{}`", wisdom))
+                .components(vec![row]),
+        )
         .await?;
 
-    if let Some(mci) = serenity::CollectComponentInteraction::new(ctx)
+    let mut message = message.into_message().await?;
+
+    let interaction = match message
+        .await_component_interaction(&ctx.serenity_context().shard)
         .author_id(ctx.author().id)
         .channel_id(ctx.channel_id())
-        .timeout(std::time::Duration::from_secs(120))
         .filter(move |mci| mci.data.custom_id == uuid_remove.to_string())
+        .timeout(Duration::from_secs(120))
         .await
     {
-        let result = sqlx::query!(
-            "DELETE FROM wisdom WHERE guild_id = $1 AND phrase = $2;",
-            &guild_id,
-            &wisdom
-        )
-        .execute(&pool)
-        .await?;
-
-        let status = if result.rows_affected() == 0 {
-            "Failed"
-        } else {
-            if wisdom.len() <= 100 {
-                let wisdoms = Arc::clone(&ctx.data().wisdoms);
-                let mut wisdoms = wisdoms.write().await;
-                let wisdoms = wisdoms.entry(guild_id as u64).or_insert_with(Vec::new);
-                if let Some(index) = wisdoms.iter().position(|x| *x == wisdom) {
-                    wisdoms.remove(index);
-                }
-            }
-            "Removed"
-        };
-
-        ctx.say(status).await?;
-
-        mci.create_interaction_response(ctx, |ir| {
-            ir.kind(serenity::InteractionResponseType::UpdateMessage)
-                .interaction_response_data(|d| {
-                    d.components(|c| {
-                        c.create_action_row(|ar| {
-                            ar.create_button(|b| {
-                                b.label(status)
-                                    .style(serenity::ButtonStyle::Danger)
-                                    .disabled(true)
-                                    .custom_id(uuid_remove)
-                            })
-                        })
-                    })
-                })
-        })
-        .await?;
-    } else {
-        message
-            .edit(ctx, |m| {
-                m.components(|c| {
-                    c.create_action_row(|ar| {
-                        ar.create_button(|b| {
-                            b.label("Remove")
-                                .style(serenity::ButtonStyle::Danger)
-                                .disabled(true)
-                                .custom_id(uuid_remove)
-                        })
-                    })
-                })
-            })
+        Some(x) => {
+            let result = sqlx::query!(
+                "DELETE FROM wisdom WHERE guild_id = $1 AND phrase = $2;",
+                &guild_id,
+                &wisdom
+            )
+            .execute(&pool)
             .await?;
-    }
+
+            let status = if result.rows_affected() == 0 {
+                "Failed"
+            } else {
+                if wisdom.len() <= 100 {
+                    let wisdoms = Arc::clone(&ctx.data().wisdoms);
+                    let mut wisdoms = wisdoms.write().await;
+                    let wisdoms = wisdoms.entry(guild_id as u64).or_insert_with(Vec::new);
+                    if let Some(index) = wisdoms.iter().position(|x| *x == wisdom) {
+                        wisdoms.remove(index);
+                    }
+                }
+                "Removed"
+            };
+
+            ctx.say(status).await?;
+            message.delete(&ctx).await?;
+            x
+        }
+        None => {
+            let button = CreateButton::new(uuid_remove.to_string())
+                .label("Remove")
+                .style(serenity::ButtonStyle::Primary)
+                .disabled(true);
+            let row = CreateActionRow::Buttons(vec![button]);
+            message
+                .edit(&ctx, EditMessage::new().components(vec![row]))
+                .await?;
+            return Ok(());
+        }
+    };
 
     Ok(())
 }
@@ -278,8 +281,8 @@ pub async fn add_quote(
     file: serenity::Attachment,
 ) -> Result<(), Error> {
     let pool = ctx.data().pool.clone();
-    let guild_id = ctx.guild_id().unwrap().0 as i64;
-    let user_id = ctx.author().id.0 as i64;
+    let guild_id = ctx.guild_id().unwrap().get() as i64;
+    let user_id = ctx.author().id.get() as i64;
     let timestamp = ctx.created_at().naive_utc();
     let url = file.url;
     let file_name = format!("{} - {}", url.split('/').last().unwrap(), ctx.id()); //lazy
@@ -322,98 +325,98 @@ pub async fn add_quote(
 
     ctx.say(format!("Added `{}`", name)).await?;
     let uuid_remove = ctx.id();
-    let message = ctx
-        .send(|f| {
-            f.components(|c| {
-                c.create_action_row(|ar| {
-                    ar.create_button(|b| {
-                        b.style(serenity::ButtonStyle::Danger)
-                            .label("Remove")
-                            .custom_id(uuid_remove)
-                    })
-                })
-            })
-            .ephemeral(true)
-        })
-        .await?;
+    // let message = ctx
+    //     .send(|f| {
+    //         f.components(|c| {
+    //             c.create_action_row(|ar| {
+    //                 ar.create_button(|b| {
+    //                     b.style(serenity::ButtonStyle::Danger)
+    //                         .label("Remove")
+    //                         .custom_id(uuid_remove)
+    //                 })
+    //             })
+    //         })
+    //         .ephemeral(true)
+    //     })
+    //     .await?;
 
-    if let Some(mci) = serenity::CollectComponentInteraction::new(ctx)
-        .author_id(ctx.author().id)
-        .channel_id(ctx.channel_id())
-        .timeout(std::time::Duration::from_secs(120))
-        .filter(move |mci| mci.data.custom_id == uuid_remove.to_string())
-        .await
-    {
-        let result = sqlx::query!(
-            "DELETE FROM quote WHERE guild_id = $1 AND name = $2;",
-            &guild_id,
-            &name
-        )
-        .execute(&pool)
-        .await?;
+    // if let Some(mci) = serenity::CollectComponentInteraction::new(ctx)
+    //     .author_id(ctx.author().id)
+    //     .channel_id(ctx.channel_id())
+    //     .timeout(std::time::Duration::from_secs(120))
+    //     .filter(move |mci| mci.data.custom_id == uuid_remove.to_string())
+    //     .await
+    // {
+    //     let result = sqlx::query!(
+    //         "DELETE FROM quote WHERE guild_id = $1 AND name = $2;",
+    //         &guild_id,
+    //         &name
+    //     )
+    //     .execute(&pool)
+    //     .await?;
 
-        let status = if result.rows_affected() == 0 {
-            "Failed"
-        } else {
-            if name.len() <= 100 {
-                let quotes = Arc::clone(&ctx.data().quotes);
-                let mut quotes = quotes.write().await;
-                let quotes = quotes.entry(guild_id as u64).or_insert_with(Vec::new);
-                if let Some(index) = quotes.iter().position(|x| *x == name) {
-                    quotes.remove(index);
-                }
-            }
-            "Removed"
-        };
+    //     let status = if result.rows_affected() == 0 {
+    //         "Failed"
+    //     } else {
+    //         if name.len() <= 100 {
+    //             let quotes = Arc::clone(&ctx.data().quotes);
+    //             let mut quotes = quotes.write().await;
+    //             let quotes = quotes.entry(guild_id as u64).or_insert_with(Vec::new);
+    //             if let Some(index) = quotes.iter().position(|x| *x == name) {
+    //                 quotes.remove(index);
+    //             }
+    //         }
+    //         "Removed"
+    //     };
 
-        ctx.say(status).await?;
+    //     ctx.say(status).await?;
 
-        mci.create_interaction_response(ctx, |ir| {
-            ir.kind(serenity::InteractionResponseType::UpdateMessage)
-                .interaction_response_data(|d| {
-                    d.components(|c| {
-                        c.create_action_row(|ar| {
-                            ar.create_button(|b| {
-                                b.label(status)
-                                    .style(serenity::ButtonStyle::Danger)
-                                    .disabled(true)
-                                    .custom_id(uuid_remove)
-                            })
-                        })
-                    })
-                })
-        })
-        .await?;
-    } else {
-        message
-            .edit(ctx, |m| {
-                m.components(|c| {
-                    c.create_action_row(|ar| {
-                        ar.create_button(|b| {
-                            b.label("Remove")
-                                .style(serenity::ButtonStyle::Danger)
-                                .disabled(true)
-                                .custom_id(uuid_remove)
-                        })
-                    })
-                })
-            })
-            .await?;
-    }
+    //     mci.create_interaction_response(ctx, |ir| {
+    //         ir.kind(serenity::InteractionResponseType::UpdateMessage)
+    //             .interaction_response_data(|d| {
+    //                 d.components(|c| {
+    //                     c.create_action_row(|ar| {
+    //                         ar.create_button(|b| {
+    //                             b.label(status)
+    //                                 .style(serenity::ButtonStyle::Danger)
+    //                                 .disabled(true)
+    //                                 .custom_id(uuid_remove)
+    //                         })
+    //                     })
+    //                 })
+    //             })
+    //     })
+    //     .await?;
+    // } else {
+    //     message
+    //         .edit(ctx, |m| {
+    //             m.components(|c| {
+    //                 c.create_action_row(|ar| {
+    //                     ar.create_button(|b| {
+    //                         b.label("Remove")
+    //                             .style(serenity::ButtonStyle::Danger)
+    //                             .disabled(true)
+    //                             .custom_id(uuid_remove)
+    //                     })
+    //                 })
+    //             })
+    //         })
+    //         .await?;
+    // }
 
     Ok(())
 }
 
-#[poise::command(
-    slash_command,
-    description_localized("en-US", "Remove stuff"),
-    default_member_permissions = "ADMINISTRATOR",
-    guild_only,
-    subcommands("rm_wisdom", "rm_quote")
-)]
-pub async fn remove(_ctx: Context<'_>) -> Result<(), Error> {
-    Ok(())
-}
+// #[poise::command(
+//     slash_command,
+//     description_localized("en-US", "Remove stuff"),
+//     default_member_permissions = "ADMINISTRATOR",
+//     guild_only,
+//     subcommands("rm_wisdom", "rm_quote")
+// )]
+// pub async fn remove(_ctx: Context<'_>) -> Result<(), Error> {
+//     Ok(())
+// }
 
 #[poise::command(
     slash_command,
@@ -426,7 +429,7 @@ pub async fn rm_wisdom(
     #[autocomplete = "autocomplete_wisdom"] wisdom: String,
 ) -> Result<(), Error> {
     let pool = ctx.data().pool.clone();
-    let guild_id = ctx.guild_id().unwrap().0 as i64;
+    let guild_id = ctx.guild_id().unwrap().get() as i64;
 
     let result = sqlx::query!(
         "DELETE FROM wisdom WHERE guild_id = $1 AND phrase = $2;",
@@ -455,45 +458,45 @@ pub async fn rm_wisdom(
     Ok(())
 }
 
-#[poise::command(
-    slash_command,
-    description_localized("en-US", "Remove a quote"),
-    guild_only,
-    rename = "quote"
-)]
-pub async fn rm_quote(
-    ctx: Context<'_>,
-    #[autocomplete = "autocomplete_quote"] name: String,
-) -> Result<(), Error> {
-    let pool = ctx.data().pool.clone();
-    let guild_id = ctx.guild_id().unwrap().0 as i64;
+// #[poise::command(
+//     slash_command,
+//     description_localized("en-US", "Remove a quote"),
+//     guild_only,
+//     rename = "quote"
+// )]
+// pub async fn rm_quote(
+//     ctx: Context<'_>,
+//     #[autocomplete = "autocomplete_quote"] name: String,
+// ) -> Result<(), Error> {
+//     let pool = ctx.data().pool.clone();
+//     let guild_id = ctx.guild_id().unwrap().get() as i64;
 
-    let result = sqlx::query!(
-        "DELETE FROM quote WHERE guild_id = $1 AND name = $2;",
-        &guild_id,
-        &name,
-    )
-    .execute(&pool)
-    .await?;
+//     let result = sqlx::query!(
+//         "DELETE FROM quote WHERE guild_id = $1 AND name = $2;",
+//         &guild_id,
+//         &name,
+//     )
+//     .execute(&pool)
+//     .await?;
 
-    if result.rows_affected() == 0 {
-        ctx.say(format!("`{}` is not a quote", name)).await?;
-        return Ok(());
-    }
+//     if result.rows_affected() == 0 {
+//         ctx.say(format!("`{}` is not a quote", name)).await?;
+//         return Ok(());
+//     }
 
-    if name.len() <= 100 {
-        let quotes = Arc::clone(&ctx.data().quotes);
-        let mut quotes = quotes.write().await;
-        let quotes = quotes.entry(guild_id as u64).or_insert_with(Vec::new);
-        if let Some(index) = quotes.iter().position(|x| *x == name) {
-            quotes.remove(index);
-        }
-    }
+//     if name.len() <= 100 {
+//         let quotes = Arc::clone(&ctx.data().quotes);
+//         let mut quotes = quotes.write().await;
+//         let quotes = quotes.entry(guild_id as u64).or_insert_with(Vec::new);
+//         if let Some(index) = quotes.iter().position(|x| *x == name) {
+//             quotes.remove(index);
+//         }
+//     }
 
-    ctx.say(format!("Removed `{}`", name)).await?;
+//     ctx.say(format!("Removed `{}`", name)).await?;
 
-    Ok(())
-}
+//     Ok(())
+// }
 
 #[derive(Debug, poise::ChoiceParameter)]
 pub enum CommandChoice {
@@ -530,7 +533,7 @@ pub async fn command(
     choice: CommandChoice,
 ) -> Result<(), Error> {
     let pool = ctx.data().pool.clone();
-    let guild_id = ctx.guild_id().unwrap().0 as i64;
+    let guild_id = ctx.guild_id().unwrap().get() as i64;
 
     match choice {
         CommandChoice::Enable => {
@@ -592,13 +595,15 @@ pub async fn avatar(ctx: Context<'_>, user: serenity::User) -> Result<(), Error>
     guild_only
 )]
 pub async fn boop(ctx: Context<'_>, role: serenity::Role) -> Result<(), Error> {
-    let guild = ctx.guild().unwrap();
-    let members: Vec<serenity::Member> = guild
-        .voice_states
-        .into_iter()
-        .filter_map(|(_, v)| v.member)
-        .filter(|m| m.roles.contains(&role.id))
-        .collect();
+    let members = {
+        let guild = ctx.guild().unwrap();
+        &guild
+            .voice_states
+            .iter()
+            .filter_map(|(_, v)| v.member.clone())
+            .filter(|m| m.roles.contains(&role.id))
+            .collect::<Vec<serenity::Member>>()
+    };
 
     for member in members {
         member.disconnect_from_voice(&ctx).await?;
@@ -619,15 +624,15 @@ pub async fn server_info(ctx: Context<'_>) -> Result<(), Error> {
     let guild = ctx.guild().unwrap();
     let created = ctx.guild_id().unwrap().created_at();
 
-    ctx.send(|m| {
-        m.embed(|e| {
-            e.title(guild.name)
-                .field("Owner", format!("<@{}>", guild.owner_id), false)
-                .field("Members", guild.member_count, true)
-                .field("Created", created.format("%b %e %Y at %r"), true)
-        })
-    })
-    .await?;
+    // ctx.send(|m| {
+    //     m.embed(|e| {
+    //         e.title(guild.name)
+    //             .field("Owner", format!("<@{}>", guild.owner_id), false)
+    //             .field("Members", guild.member_count, true)
+    //             .field("Created", created.format("%b %e %Y at %r"), true)
+    //     })
+    // })
+    // .await?;
 
     Ok(())
 }
@@ -675,31 +680,31 @@ pub async fn img(ctx: Context<'_>, search: String) -> Result<(), Error> {
     guild_only
 )]
 pub async fn user_info(ctx: Context<'_>, user: serenity::User) -> Result<(), Error> {
-    let guild = ctx.guild().unwrap();
+    let guild = ctx.partial_guild().await.unwrap();
     let member = guild.member(&ctx, user).await?;
     let role = member.highest_role_info(ctx);
 
-    ctx.send(|m| {
-        m.embed(|e| {
-            e.author(|a| {
-                a.name(&member.user.name)
-                    .icon_url(member.user.avatar_url().unwrap_or_else(|| "".to_owned()))
-            });
+    // ctx.send(|m| {
+    //     m.embed(|e| {
+    //         e.author(|a| {
+    //             a.name(&member.user.name)
+    //                 .icon_url(member.user.avatar_url().unwrap_or_else(|| "".to_owned()))
+    //         });
 
-            if let Some(time) = member.joined_at {
-                e.field("Joined", time.format("%b %e %Y at %r"), false);
-            }
+    //         if let Some(time) = member.joined_at {
+    //             e.field("Joined", time.format("%b %e %Y at %r"), false);
+    //         }
 
-            if let Some((roleid, _)) = role {
-                if let Some(role) = roleid.to_role_cached(ctx) {
-                    e.color(role.colour).field("Highest role", role, true);
-                }
-            }
+    //         if let Some((roleid, _)) = role {
+    //             if let Some(role) = roleid.to_role_cached(ctx) {
+    //                 e.color(role.colour).field("Highest role", role, true);
+    //             }
+    //         }
 
-            e
-        })
-    })
-    .await?;
+    //         e
+    //     })
+    // })
+    // .await?;
 
     Ok(())
 }
@@ -722,37 +727,38 @@ pub async fn clear(ctx: Context<'_>) -> Result<(), Error> {
     guild_only
 )]
 pub async fn move_to(ctx: Context<'_>, channel: serenity::GuildChannel) -> Result<(), Error> {
-    let guild = ctx.guild().unwrap();
-
     if channel.kind != serenity::ChannelType::Voice {
         ctx.say("Must be a voice channel").await?;
         return Ok(());
     }
 
-    let member_channel = if let Some(channel) = guild
-        .voice_states
-        .get(&ctx.author().id)
-        .and_then(|vs| vs.channel_id)
-    {
-        channel
-    } else {
-        ctx.say("You are not in a voice channel").await?;
-        return Ok(());
+    let member_channel = {
+        let guild = ctx.guild().unwrap();
+        guild
+            .voice_states
+            .get(&ctx.author().id)
+            .and_then(|vs| vs.channel_id)
     };
 
-    let members: Vec<&serenity::Member> = guild
-        .voice_states
-        .into_iter()
-        .filter_map(|(u, v)| {
-            if let Some(v_channel_id) = v.channel_id {
-                if v_channel_id == member_channel {
-                    return guild.members.get(&u);
-                }
-            }
+    let member_channel = member_channel.ok_or("Not in a voice channel")?;
 
-            None
-        })
-        .collect();
+    let members = {
+        let guild = ctx.guild().unwrap();
+        &guild
+            .voice_states
+            .iter()
+            .filter_map(|(u, v)| {
+                if let Some(v_channel_id) = v.channel_id {
+                    if v_channel_id == member_channel {
+                        let member = guild.members.get(&u).unwrap().clone();
+                        return Some(member);
+                    }
+                }
+
+                None
+            })
+            .collect::<Vec<serenity::Member>>()
+    };
 
     ctx.say(format!("Moving to {}", channel.name())).await?;
 
@@ -771,11 +777,11 @@ pub async fn move_to(ctx: Context<'_>, channel: serenity::GuildChannel) -> Resul
 )]
 pub async fn wumbo(ctx: Context<'_>, amount: u64) -> Result<(), Error> {
     ctx.say("Deleting messages").await?;
-    let messages = ctx
-        .channel_id()
-        .messages(&ctx, |m| m.limit((amount + 1).clamp(2, 100)))
-        .await?;
-    ctx.channel_id().delete_messages(&ctx, messages).await?;
+    // let messages = ctx
+    //     .channel_id()
+    //     .messages(&ctx, |m| m.limit((amount + 1).clamp(2, 100)))
+    //     .await?;
+    // ctx.channel_id().delete_messages(&ctx, messages).await?;
 
     Ok(())
 }
@@ -807,35 +813,35 @@ pub async fn names_set(ctx: Context<'_>, file: serenity::Attachment) -> Result<(
     let data = file.download().await?;
     let mut rdr = csv::Reader::from_reader(data.as_slice());
 
-    let guild = ctx.guild().unwrap();
-    let mut failed_names = vec![];
+    // let guild = ctx.guild().unwrap();
+    // let mut failed_names = vec![];
 
-    ctx.defer().await?;
+    // ctx.defer().await?;
 
-    for result in rdr.deserialize() {
-        let record: Name = result?;
-        if let Some(name) = record.nickname {
-            let member = guild.member(&ctx, record.uid).await?;
-            if let Some(nick) = &member.nick {
-                if nick == &name {
-                    continue;
-                }
-            }
-            if let Err(_) = member.edit(&ctx, |m| m.nickname(name)).await {
-                failed_names.push(member.user.to_string());
-            }
-        }
-    }
+    // for result in rdr.deserialize() {
+    //     let record: Name = result?;
+    //     if let Some(name) = record.nickname {
+    //         let member = guild.member(&ctx, record.uid).await?;
+    //         if let Some(nick) = &member.nick {
+    //             if nick == &name {
+    //                 continue;
+    //             }
+    //         }
+    //         if let Err(_) = member.edit(&ctx, |m| m.nickname(name)).await {
+    //             failed_names.push(member.user.to_string());
+    //         }
+    //     }
+    // }
 
-    if !failed_names.is_empty() {
-        ctx.say(format!(
-            "Failed to change some names\n{}",
-            failed_names.join("\n")
-        ))
-        .await?;
-    } else {
-        ctx.say("Names changed.").await?;
-    }
+    // if !failed_names.is_empty() {
+    //     ctx.say(format!(
+    //         "Failed to change some names\n{}",
+    //         failed_names.join("\n")
+    //     ))
+    //     .await?;
+    // } else {
+    //     ctx.say("Names changed.").await?;
+    // }
 
     Ok(())
 }
@@ -848,7 +854,7 @@ pub async fn names_set(ctx: Context<'_>, file: serenity::Attachment) -> Result<(
     guild_only
 )]
 pub async fn names_generate(ctx: Context<'_>) -> Result<(), Error> {
-    let guild = ctx.guild().unwrap();
+    let guild = ctx.partial_guild().await.unwrap();
 
     let mut wtr = csv::Writer::from_writer(vec![]);
     for member in guild.members(&ctx, None, None).await? {
@@ -861,13 +867,13 @@ pub async fn names_generate(ctx: Context<'_>) -> Result<(), Error> {
 
     let data = std::borrow::Cow::from(wtr.into_inner()?);
 
-    ctx.send(|m| {
-        m.attachment(AttachmentType::Bytes {
-            data,
-            filename: format!("{} names.csv", guild.name),
-        })
-    })
-    .await?;
+    // ctx.send(|m| {
+    //     m.attachment(AttachmentType::Bytes {
+    //         data,
+    //         filename: format!("{} names.csv", guild.name),
+    //     })
+    // })
+    // .await?;
 
     Ok(())
 }
