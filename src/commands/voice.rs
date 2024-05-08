@@ -64,47 +64,6 @@ pub async fn p(
 
 // #[poise::command(
 //     slash_command,
-//     description_localized("en-US", "Play any url"),
-//     guild_only
-// )]
-// pub async fn p(
-//     ctx: Context<'_>,
-//     #[description = "Youtube search or URL"] mut query: String,
-// ) -> Result<(), Error> {
-//     ctx.defer().await?;
-//     query = parse_query(&query).await?;
-//     let source = songbird::ytdl(&query).await?;
-//     let guild_id = ctx.guild_id().unwrap();
-    // let channel_id = if let Some(channel_id) = ctx
-    //     .guild()
-    //     .unwrap()
-    //     .voice_states
-    //     .get(&ctx.author().id)
-    //     .and_then(|voice_state| voice_state.channel_id)
-    // {
-    //     channel_id
-    // } else {
-    //     ctx.say("You are not in a voice channel").await?;
-    //     return Ok(());
-    // };
-
-//     let manager = songbird::get(ctx.serenity_context())
-//         .await
-//         .expect("Songbird Voice client placed in at initialisation.")
-//         .clone();
-    // {
-    //     let (handler_lock, _success) = manager.join(guild_id, channel_id).await;
-    //     let mut handler = handler_lock.lock().await;
-    //     handler.play_source(source);
-    // }
-
-//     ctx.say(format!("Playing {}", query)).await?;
-
-//     Ok(())
-// }
-
-// #[poise::command(
-//     slash_command,
 //     description_localized("en-US", "Queue any playable url"),
 //     guild_only
 // )]
