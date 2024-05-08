@@ -284,7 +284,7 @@ async fn main() {
                         }
                     }
 
-                    let msg = CreateMessage::new().components(vec![row]);
+                    let msg = CreateMessage::new().embed(embed).components(vec![row]);
                     let message = channel.1.send_message(&ctx.http, msg).await?;
 
                     *star_message_id = Some(message.id.get());
