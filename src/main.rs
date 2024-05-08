@@ -1,10 +1,9 @@
 mod commands;
 use commands::*;
 
-use futures::TryStreamExt;
 use poise::serenity_prelude::{
     self as serenity, CreateActionRow, CreateButton, CreateEmbed, CreateEmbedAuthor,
-    CreateEmbedFooter, CreateMessage, EditMessage, Request,
+    CreateEmbedFooter, CreateMessage, EditMessage,
 };
 use songbird::SerenityInit;
 use std::{collections::HashMap, env::var, sync::Arc, time::Duration};
@@ -54,7 +53,6 @@ async fn register(ctx: Context<'_>) -> Result<(), Error> {
 async fn main() {
     env_logger::init();
     dotenv::dotenv().expect("Failed to load .env file");
-    let songbird = songbird::Songbird::serenity();
 
     let pool = sqlx::postgres::PgPoolOptions::new()
         .connect(&std::env::var("DATABASE_URL").expect("DATABASE_URL env"))
@@ -139,13 +137,11 @@ async fn main() {
             ))),
             ..Default::default()
         },
-        /// This code is run before every command
         pre_command: |ctx| {
             Box::pin(async move {
                 println!("Executing command {}...", ctx.command().qualified_name);
             })
         },
-        /// This code is run after a command if it was successful (returned Ok)
         post_command: |ctx| {
             Box::pin(async move {
                 println!("Executed command {}!", ctx.command().qualified_name);
