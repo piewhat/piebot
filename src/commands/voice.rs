@@ -2,11 +2,8 @@ use std::{sync::Arc, time::Duration};
 
 use crate::{Context, Error};
 use futures::{Stream, StreamExt};
-use poise::{
-    serenity_prelude::{self as serenity, ChannelId, User, UserId},
-    Modal,
-};
-use songbird::{error::ConnectionResult, input::YoutubeDl};
+use poise::{serenity_prelude::*, CreateReply, Modal};
+use songbird::input::YoutubeDl;
 
 #[poise::command(
     slash_command,
@@ -17,10 +14,6 @@ pub async fn p(
     ctx: Context<'_>,
     #[description = "Youtube search or URL"] query: String,
 ) -> Result<(), Error> {
-    let url = query;
-
-    let do_search = !url.starts_with("http");
-
     let http_client = ctx.data().http_client.clone();
 
     let (guild_id, channel_id) = {
@@ -37,7 +30,7 @@ pub async fn p(
         Some(channel) => channel,
         None => {
             return Ok(());
-        },
+        }
     };
 
     let manager = songbird::get(ctx.serenity_context())
@@ -48,234 +41,262 @@ pub async fn p(
     if let Ok(handler_lock) = manager.join(guild_id, connect_to).await {
         let mut handler = handler_lock.lock().await;
 
-        let src = if do_search {
-            YoutubeDl::new_search(http_client, url.clone())
+        let src = if !query.starts_with("http") {
+            YoutubeDl::new_search(http_client, query.clone())
         } else {
-            YoutubeDl::new(http_client, url.clone())
+            YoutubeDl::new(http_client, query.clone())
         };
         let _ = handler.play_input(src.clone().into());
 
-        ctx.say(url).await?;
-
-    } 
+        ctx.say(query).await?;
+    }
 
     Ok(())
 }
 
-// #[poise::command(
-//     slash_command,
-//     description_localized("en-US", "Queue any playable url"),
-//     guild_only
-// )]
-// pub async fn pq(
-//     ctx: Context<'_>,
-//     #[description = "Youtube search or URL"] mut query: String,
-// ) -> Result<(), Error> {
-//     ctx.defer().await?;
-//     query = parse_query(&query).await?;
-//     let source = songbird::ytdl(&query).await?;
-//     let guild_id = ctx.guild_id().unwrap();
-//     let channel_id = if let Some(channel_id) = ctx
-//         .guild()
-//         .unwrap()
-//         .voice_states
-//         .get(&ctx.author().id)
-//         .and_then(|voice_state| voice_state.channel_id)
-//     {
-//         channel_id
-//     } else {
-//         ctx.say("You are not in a voice channel").await?;
-//         return Ok(());
-//     };
+#[poise::command(
+    slash_command,
+    description_localized("en-US", "Queue any playable url"),
+    guild_only
+)]
+pub async fn pq(
+    ctx: Context<'_>,
+    #[description = "Youtube search or URL"] query: String,
+) -> Result<(), Error> {
+    let http_client = ctx.data().http_client.clone();
 
-//     let manager = songbird::get(ctx.serenity_context())
-//         .await
-//         .expect("Songbird Voice client placed in at initialisation.")
-//         .clone();
-//     {
-//         let (handler_lock, _success) = manager.join(guild_id, channel_id).await;
-//         let mut handler = handler_lock.lock().await;
-//         handler.enqueue_source(source);
-//     }
+    let (guild_id, channel_id) = {
+        let guild = ctx.guild().unwrap();
+        let channel_id = guild
+            .voice_states
+            .get(&ctx.author().id)
+            .and_then(|voice_state| voice_state.channel_id);
 
-//     ctx.say(format!("Added {} to queue", query)).await?;
+        (guild.id, channel_id)
+    };
 
-//     Ok(())
-// }
+    let connect_to = match channel_id {
+        Some(channel) => channel,
+        None => {
+            return Ok(());
+        }
+    };
 
-// #[derive(poise::Modal)]
-// #[name = "Queue"]
-// struct QueueModal {
-//     #[name = "Each line can be a search or link"]
-//     #[paragraph]
-//     queue: String,
-// }
+    let manager = songbird::get(ctx.serenity_context())
+        .await
+        .expect("Songbird Voice client placed in at initialisation.")
+        .clone();
 
-// #[poise::command(
-//     slash_command,
-//     description_localized("en-US", "Start the queue"),
-//     guild_only,
-//     rename = "q",
-//     subcommands("q_add", "q_skip")
-// )]
-// pub async fn queue(ctx: Context<'_>) -> Result<(), Error> {
-//     Ok(())
-// }
+    if let Ok(handler_lock) = manager.join(guild_id, connect_to).await {
+        let mut handler = handler_lock.lock().await;
 
-// #[poise::command(
-//     slash_command,
-//     description_localized("en-US", "Add links or Youtube searches"),
-//     guild_only,
-//     rename = "add"
-// )]
-// pub async fn q_add(ctx: Context<'_>) -> Result<(), Error> {
-//     let queue = if let Context::Application(ctx) = ctx {
-//         if let Some(data) = QueueModal::execute(ctx).await? {
-//             data.queue
-//         } else {
-//             return Ok(());
-//         }
-//     } else {
-//         return Ok(());
-//     };
+        let src = if !query.starts_with("http") {
+            YoutubeDl::new_search(http_client, query.clone())
+        } else {
+            YoutubeDl::new(http_client, query.clone())
+        };
+        let _ = handler.play_input(src.clone().into());
+        ctx.say(format!("Added {} to queue", query)).await?;
+    }
 
-//     let guild_id = ctx.guild_id().unwrap();
-//     let channel_id = if let Some(channel_id) = ctx
-//         .guild()
-//         .unwrap()
-//         .voice_states
-//         .get(&ctx.author().id)
-//         .and_then(|voice_state| voice_state.channel_id)
-//     {
-//         channel_id
-//     } else {
-//         ctx.say("You are not in a voice channel").await?;
-//         return Ok(());
-//     };
+    Ok(())
+}
 
-//     let manager = songbird::get(ctx.serenity_context())
-//         .await
-//         .expect("Songbird Voice client placed in at initialisation.")
-//         .clone();
+#[derive(poise::Modal)]
+#[name = "Queue"]
+struct QueueModal {
+    #[name = "Each line can be a search or link"]
+    #[paragraph]
+    queue: String,
+}
 
-//     let (handler_lock, _success) = manager.join(guild_id, channel_id).await;
-//     let mut handler = handler_lock.lock().await;
-//     let queue_vec = queue.split("\n");
-//     for q in queue_vec {
-//         let query = parse_query(q).await?;
-//         let source = songbird::ytdl(&query).await?;
-//         handler.enqueue_source(source);
-//     }
+#[poise::command(
+    slash_command,
+    description_localized("en-US", "Start the queue"),
+    guild_only,
+    rename = "q",
+    subcommands("q_add", "q_skip")
+)]
+pub async fn queue(_ctx: Context<'_>) -> Result<(), Error> {
+    Ok(())
+}
 
-//     Ok(())
-// }
+#[poise::command(
+    slash_command,
+    description_localized("en-US", "Add links or Youtube searches"),
+    guild_only,
+    rename = "add"
+)]
+pub async fn q_add(ctx: Context<'_>) -> Result<(), Error> {
+    let queue = if let Context::Application(ctx) = ctx {
+        if let Some(data) = QueueModal::execute(ctx).await? {
+            data.queue
+        } else {
+            return Ok(());
+        }
+    } else {
+        return Ok(());
+    };
 
-// #[poise::command(slash_command, guild_only, rename = "skip")]
-// pub async fn q_skip(ctx: Context<'_>) -> Result<(), Error> {
-//     let guild_id = ctx.guild_id().unwrap();
-//     let channel_id = if let Some(channel_id) = ctx
-//         .guild()
-//         .unwrap()
-//         .voice_states
-//         .get(&ctx.author().id)
-//         .and_then(|voice_state| voice_state.channel_id)
-//     {
-//         channel_id
-//     } else {
-//         ctx.say("You are not in a voice channel").await?;
-//         return Ok(());
-//     };
-//     let manager = songbird::get(ctx.serenity_context())
-//         .await
-//         .expect("Songbird Voice client placed in at initialisation.")
-//         .clone();
+    let (guild_id, channel_id) = {
+        let guild = ctx.guild().unwrap();
+        let channel_id = guild
+            .voice_states
+            .get(&ctx.author().id)
+            .and_then(|voice_state| voice_state.channel_id);
 
-//     let (handler_lock, _success) = manager.join(guild_id, channel_id).await;
-//     let handler = handler_lock.lock().await;
-//     handler.queue().skip()?;
-//     ctx.reply("Skipped").await?;
+        (guild.id, channel_id)
+    };
 
-//     Ok(())
-// }
-// #[poise::command(
-//     slash_command,
-//     description_localized("en-US", "Play audio files"),
-//     guild_only
-// )]
-// pub async fn pfile(ctx: Context<'_>, file: serenity::Attachment) -> Result<(), Error> {
-//     let source = songbird::ytdl(&file.url).await?;
-//     let guild_id = ctx.guild_id().unwrap();
-//     let channel_id = if let Some(channel_id) = ctx
-//         .guild()
-//         .unwrap()
-//         .voice_states
-//         .get(&ctx.author().id)
-//         .and_then(|voice_state| voice_state.channel_id)
-//     {
-//         channel_id
-//     } else {
-//         ctx.say("You are not in a voice channel").await?;
-//         return Ok(());
-//     };
+    let connect_to = match channel_id {
+        Some(channel) => channel,
+        None => {
+            return Ok(());
+        }
+    };
 
-//     let manager = songbird::get(ctx.serenity_context())
-//         .await
-//         .expect("Songbird Voice client placed in at initialisation.")
-//         .clone();
+    let manager = songbird::get(ctx.serenity_context())
+        .await
+        .expect("Songbird Voice client placed in at initialisation.")
+        .clone();
 
-//     {
-//         let (handler_lock, _success) = manager.join(guild_id, channel_id).await;
-//         let mut handler = handler_lock.lock().await;
-//         handler.play_source(source);
-//     }
+    let http_client = ctx.data().http_client.clone();
+    if let Ok(handler_lock) = manager.join(guild_id, connect_to).await {
+        let mut handler = handler_lock.lock().await;
+        let queue_vec = queue.split("\n");
+        for q in queue_vec {
+            let http_client = http_client.clone();
+            let src = if !q.starts_with("http") {
+                YoutubeDl::new_search(http_client, q.to_owned())
+            } else {
+                YoutubeDl::new(http_client, q.to_owned())
+            };
+            let _ = handler.enqueue_input(src.clone().into());
+        }
+    };
 
-//     ctx.say(format!("Playing {}", file.filename)).await?;
+    Ok(())
+}
 
-//     Ok(())
-// }
+#[poise::command(slash_command, guild_only, rename = "skip")]
+pub async fn q_skip(ctx: Context<'_>) -> Result<(), Error> {
+    let (guild_id, channel_id) = {
+        let guild = ctx.guild().unwrap();
+        let channel_id = guild
+            .voice_states
+            .get(&ctx.author().id)
+            .and_then(|voice_state| voice_state.channel_id);
 
-// #[poise::command(
-//     slash_command,
-//     description_localized("en-US", "Stop playing"),
-//     guild_only
-// )]
-// pub async fn dc(ctx: Context<'_>) -> Result<(), Error> {
-//     let reply = ctx.say("Attempting to stop").await?;
-//     let guild_id = ctx.guild_id().unwrap();
-//     let manager = songbird::get(ctx.serenity_context())
-//         .await
-//         .expect("Songbird Voice client placed in at initialisation.")
-//         .clone();
+        (guild.id, channel_id)
+    };
 
-//     if let Some(handler_lock) = manager.get(guild_id) {
-//         let mut handler = handler_lock.lock().await;
-//         handler.stop();
-//         reply.edit(ctx, |m| m.content("Stopped")).await?;
-//     } else {
-//         reply.edit(ctx, |m| m.content("Failed to stop")).await?;
-//     }
+    let connect_to = match channel_id {
+        Some(channel) => channel,
+        None => {
+            return Ok(());
+        }
+    };
 
-//     Ok(())
-// }
+    let manager = songbird::get(ctx.serenity_context())
+        .await
+        .expect("Songbird Voice client placed in at initialisation.")
+        .clone();
 
-// #[poise::command(
-//     slash_command,
-//     description_localized("en-US", "Leave the channel"),
-//     guild_only
-// )]
-// pub async fn leave(ctx: Context<'_>) -> Result<(), Error> {
-//     let guild_id = ctx.guild_id().unwrap();
+    if let Ok(handler_lock) = manager.join(guild_id, connect_to).await {
+        let handler = handler_lock.lock().await;
+        handler.queue().skip()?;
+        ctx.reply("Skipped").await?;
+    }
 
-//     let manager = songbird::get(ctx.serenity_context())
-//         .await
-//         .expect("Songbird Voice client placed in at initialisation.")
-//         .clone();
+    Ok(())
+}
 
-//     manager.remove(guild_id).await?;
-//     ctx.say("Goodbye").await?;
+#[poise::command(
+    slash_command,
+    description_localized("en-US", "Play audio files"),
+    guild_only
+)]
+pub async fn pfile(ctx: Context<'_>, file: Attachment) -> Result<(), Error> {
+    let http_client = ctx.data().http_client.clone();
+    let src = YoutubeDl::new(http_client, file.url);
 
-//     Ok(())
-// }
+    let (guild_id, channel_id) = {
+        let guild = ctx.guild().unwrap();
+        let channel_id = guild
+            .voice_states
+            .get(&ctx.author().id)
+            .and_then(|voice_state| voice_state.channel_id);
+
+        (guild.id, channel_id)
+    };
+
+    let connect_to = match channel_id {
+        Some(channel) => channel,
+        None => {
+            return Ok(());
+        }
+    };
+
+    let manager = songbird::get(ctx.serenity_context())
+        .await
+        .expect("Songbird Voice client placed in at initialisation.")
+        .clone();
+
+    if let Ok(handler_lock) = manager.join(guild_id, connect_to).await {
+        let mut handler = handler_lock.lock().await;
+        let _ = handler.play_input(src.clone().into());
+        ctx.say(format!("Playing {}", file.filename)).await?;
+    }
+
+    Ok(())
+}
+
+#[poise::command(
+    slash_command,
+    description_localized("en-US", "Stop playing"),
+    guild_only
+)]
+pub async fn dc(ctx: Context<'_>) -> Result<(), Error> {
+    let reply = ctx.say("Attempting to stop").await?;
+    let guild_id = ctx.guild_id().unwrap();
+    let manager = songbird::get(ctx.serenity_context())
+        .await
+        .expect("Songbird Voice client placed in at initialisation.")
+        .clone();
+
+    if let Some(handler_lock) = manager.get(guild_id) {
+        let mut handler = handler_lock.lock().await;
+        handler.stop();
+        reply
+            .edit(ctx, CreateReply::default().content("Stopped"))
+            .await?;
+    } else {
+        reply
+            .edit(ctx, CreateReply::default().content("Failed to stop"))
+            .await?;
+    }
+
+    Ok(())
+}
+
+#[poise::command(
+    slash_command,
+    description_localized("en-US", "Leave the channel"),
+    guild_only
+)]
+pub async fn leave(ctx: Context<'_>) -> Result<(), Error> {
+    let guild_id = ctx.guild_id().unwrap();
+
+    let manager = songbird::get(ctx.serenity_context())
+        .await
+        .expect("Songbird Voice client placed in at initialisation.")
+        .clone();
+
+    manager.remove(guild_id).await?;
+    ctx.say("Goodbye").await?;
+
+    Ok(())
+}
 
 pub async fn autocomplete_quote<'a>(
     ctx: Context<'_>,
@@ -291,133 +312,132 @@ pub async fn autocomplete_quote<'a>(
     })
 }
 
-// #[poise::command(
-//     slash_command,
-//     description_localized("en-US", "Play a quote"),
-//     guild_only
-// )]
-// pub async fn quote(
-//     ctx: Context<'_>,
-//     #[autocomplete = "autocomplete_quote"] quote: Option<String>,
-// ) -> Result<(), Error> {
-//     let pool = ctx.data().pool.clone();
-//     let guild_id = ctx.guild_id().unwrap();
+#[poise::command(
+    slash_command,
+    description_localized("en-US", "Play a quote"),
+    guild_only
+)]
+pub async fn quote(
+    ctx: Context<'_>,
+    #[autocomplete = "autocomplete_quote"] quote: Option<String>,
+) -> Result<(), Error> {
+    let pool = ctx.data().pool.clone();
+    let guild_id = ctx.guild_id().unwrap();
 
-//     ctx.defer().await?;
+    ctx.defer().await?;
 
-//     let quote = if let Some(quote) = quote {
-//         sqlx::query!(
-//             "SELECT user_id, name, url, time FROM quote WHERE guild_id = $1 AND LOWER(name) LIKE $2 LIMIT 1",
-//             &i64::from(guild_id),
-//             format!("%{}%", &quote).to_lowercase(),
-//         )
-//         .map(|r| (r.user_id, r.name, r.url, r.time))
-//         .fetch_optional(&pool)
-//         .await?
-//     } else {
-//         sqlx::query!(
-//             "SELECT user_id, name, url, time FROM quote WHERE guild_id = $1 ORDER BY RANDOM () LIMIT 1",
-//             &i64::from(guild_id),
-//         )
-//         .map(|r| (r.user_id, r.name, r.url, r.time))
-//         .fetch_optional(&pool)
-//         .await?
-//     };
+    let quote = if let Some(quote) = quote {
+        sqlx::query!(
+            "SELECT user_id, name, url, time FROM quote WHERE guild_id = $1 AND LOWER(name) LIKE $2 LIMIT 1",
+            &i64::from(guild_id),
+            format!("%{}%", &quote).to_lowercase(),
+        )
+        .map(|r| (r.user_id, r.name, r.url, r.time))
+        .fetch_optional(&pool)
+        .await?
+    } else {
+        sqlx::query!(
+            "SELECT user_id, name, url, time FROM quote WHERE guild_id = $1 ORDER BY RANDOM () LIMIT 1",
+            &i64::from(guild_id),
+        )
+        .map(|r| (r.user_id, r.name, r.url, r.time))
+        .fetch_optional(&pool)
+        .await?
+    };
 
-//     let quote = if let Some(quote) = quote {
-//         quote
-//     } else {
-//         ctx.say("I can't find that one").await?;
-//         return Ok(());
-//     };
+    let quote = if let Some(quote) = quote {
+        quote
+    } else {
+        ctx.say("I can't find that one").await?;
+        return Ok(());
+    };
 
-//     let (user_id, name, url, time) = quote;
+    let (user_id, name, url, time) = quote;
 
-//     let source = songbird::ffmpeg(format!("./data/quotes/{}", &url)).await?;
-//     let guild_id = ctx.guild_id().unwrap();
-//     let channel_id = if let Some(channel_id) = ctx
-//         .guild()
-//         .unwrap()
-//         .voice_states
-//         .get(&ctx.author().id)
-//         .and_then(|voice_state| voice_state.channel_id)
-//     {
-//         channel_id
-//     } else {
-//         ctx.say("You are not in a voice channel").await?;
-//         return Ok(());
-//     };
+    let source = songbird::input::File::new(format!("./data/quotes/{}", &url)).into();
+    let (guild_id, channel_id) = {
+        let guild = ctx.guild().unwrap();
+        let channel_id = guild
+            .voice_states
+            .get(&ctx.author().id)
+            .and_then(|voice_state| voice_state.channel_id);
 
-//     let manager = songbird::get(ctx.serenity_context())
-//         .await
-//         .expect("Songbird Voice client placed in at initialisation.")
-//         .clone();
-//     {
-//         let (handler_lock, _success) = manager.join(guild_id, channel_id).await;
-//         let mut handler = handler_lock.lock().await;
-//         handler.play_source(source);
-//     }
+        (guild.id, channel_id)
+    };
 
-//     let user = ctx.http().get_user(user_id as u64).await?;
+    let connect_to = match channel_id {
+        Some(channel) => channel,
+        None => {
+            return Ok(());
+        }
+    };
 
-//     let uuid_info = ctx.id();
-//     let message = ctx
-//         .send(|f| {
-//             f.content(name).components(|c| {
-//                 if user_id == 0 {
-//                     return c;
-//                 }
-//                 c.create_action_row(|ar| {
-//                     ar.create_button(|b| {
-//                         b.style(serenity::ButtonStyle::Primary)
-//                             .label("Info")
-//                             .custom_id(uuid_info)
-//                     })
-//                 })
-//             })
-//         })
-//         .await?;
+    let manager = songbird::get(ctx.serenity_context())
+        .await
+        .expect("Songbird Voice client placed in at initialisation.")
+        .clone();
+    {
+        if let Ok(handler_lock) = manager.join(guild_id, connect_to).await {
+            let mut handler = handler_lock.lock().await;
+            handler.play_input(source);
+        }
+    }
 
-//     if let Some(mci) = serenity::CollectComponentInteraction::new(ctx)
-//         .channel_id(ctx.channel_id())
-//         .timeout(std::time::Duration::from_secs(120))
-//         .filter(move |mci| mci.data.custom_id == uuid_info.to_string())
-//         .await
-//     {
-//         mci.create_interaction_response(ctx, |ir| {
-//             ir.kind(serenity::InteractionResponseType::UpdateMessage)
-//                 .interaction_response_data(|d| {
-//                     d.embed(|e| {
-//                         e.title(format!("Added by {}", user.name));
+    let user = ctx.http().get_user((user_id as u64).into()).await?;
+    let uuid_info = ctx.id();
+    let reply = {
+        let button = CreateButton::new(uuid_info.to_string())
+            .label("Info")
+            .style(ButtonStyle::Primary);
+        let row = CreateActionRow::Buttons(vec![button]);
 
-//                         e.timestamp(
-//                             serenity::Timestamp::from_unix_timestamp(
-//                                 time.unwrap_or_default().timestamp(),
-//                             )
-//                             .unwrap_or_else(|_| serenity::Timestamp::now()),
-//                         )
-//                     });
+        poise::CreateReply::default()
+            .content(name)
+            .components(vec![row])
+    };
 
-//                     d.set_components(serenity::CreateComponents::default())
-//                 })
-//         })
-//         .await?;
-//     } else {
-//         message
-//             .edit(ctx, |m| {
-//                 m.components(|c| {
-//                     c.create_action_row(|ar| {
-//                         ar.create_button(|b| {
-//                             b.label("Info")
-//                                 .style(serenity::ButtonStyle::Primary)
-//                                 .disabled(true)
-//                                 .custom_id(uuid_info)
-//                         })
-//                     })
-//                 })
-//             })
-//             .await?;
-//     }
+    let message = ctx.send(reply).await?;
+    let mut message = message.into_message().await?;
+    if user_id == 0 {
+        return Ok(());
+    }
 
-//     Ok(())
-// }
+    let embed = CreateEmbed::new()
+        .title(format!("Added by {}", user.name))
+        .timestamp(
+            Timestamp::from_unix_timestamp(time.unwrap_or_default().and_utc().timestamp())
+                .unwrap_or_else(|_| Timestamp::now()),
+        );
+
+    let interaction = match message
+        .await_component_interaction(&ctx.serenity_context().shard)
+        .timeout(Duration::from_secs(120))
+        .await
+    {
+        Some(x) => x,
+        None => {
+            return Ok(());
+        }
+    };
+
+    let button = CreateButton::new(uuid_info.to_string())
+        .label("Info")
+        .style(ButtonStyle::Primary)
+        .disabled(true);
+    let row = CreateActionRow::Buttons(vec![button]);
+
+    message
+        .edit(&ctx, EditMessage::new().components(vec![row]))
+        .await?;
+
+    interaction
+        .create_response(
+            &ctx,
+            CreateInteractionResponse::UpdateMessage(
+                CreateInteractionResponseMessage::default().embed(embed),
+            ),
+        )
+        .await?;
+
+    Ok(())
+}
