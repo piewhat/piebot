@@ -190,7 +190,7 @@ pub async fn add_wisdom(ctx: Context<'_>) -> Result<(), Error> {
         .label("Remove")
         .style(ButtonStyle::Danger);
     let row = CreateActionRow::Buttons(vec![button]);
-    let message = ctx
+    let reply = ctx
         .send(
             poise::CreateReply::default()
                 .components(vec![row])
@@ -198,7 +198,7 @@ pub async fn add_wisdom(ctx: Context<'_>) -> Result<(), Error> {
         )
         .await?;
 
-    let mut message = message.into_message().await?;
+    let message = reply.clone().into_message().await?;
 
     match message
         .await_component_interaction(&ctx.serenity_context().shard)
@@ -258,8 +258,8 @@ pub async fn add_wisdom(ctx: Context<'_>) -> Result<(), Error> {
                 .style(ButtonStyle::Danger)
                 .disabled(true);
             let row = CreateActionRow::Buttons(vec![button]);
-            message
-                .edit(&ctx, EditMessage::new().components(vec![row]))
+            reply
+                .edit(ctx, CreateReply::default().components(vec![row]))
                 .await?;
         }
     };
@@ -324,7 +324,7 @@ pub async fn add_quote(ctx: Context<'_>, name: String, file: Attachment) -> Resu
         .label("Remove")
         .style(ButtonStyle::Danger);
     let row = CreateActionRow::Buttons(vec![button]);
-    let message = ctx
+    let reply = ctx
         .send(
             poise::CreateReply::default()
                 .components(vec![row])
@@ -332,7 +332,7 @@ pub async fn add_quote(ctx: Context<'_>, name: String, file: Attachment) -> Resu
         )
         .await?;
 
-    let mut message = message.into_message().await?;
+    let message = reply.clone().into_message().await?;
 
     match message
         .await_component_interaction(&ctx.serenity_context().shard)
@@ -392,8 +392,8 @@ pub async fn add_quote(ctx: Context<'_>, name: String, file: Attachment) -> Resu
                 .style(ButtonStyle::Danger)
                 .disabled(true);
             let row = CreateActionRow::Buttons(vec![button]);
-            message
-                .edit(&ctx, EditMessage::new().components(vec![row]))
+            reply
+                .edit(ctx, CreateReply::default().components(vec![row]))
                 .await?;
         }
     }
