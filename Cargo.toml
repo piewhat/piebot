@@ -30,4 +30,4 @@ csv = "1.3.0"
 
 [dependencies.symphonia]
 version = "0.5.4"
-features = ["aac", "mp3", "isomp4", "alac", "mkv", "vorbis"]
+features = ["all"]
