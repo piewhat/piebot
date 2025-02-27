@@ -1,8 +1,8 @@
 use std::{sync::Arc, time::Duration, vec};
 
-use crate::{voice::autocomplete_quote, Context, Error};
+use crate::{Context, Error, voice::autocomplete_quote};
 use futures::{Stream, StreamExt};
-use poise::{serenity_prelude::*, CreateReply};
+use poise::{CreateReply, serenity_prelude::*};
 
 async fn autocomplete_wisdom<'a>(
     ctx: Context<'_>,
@@ -651,7 +651,10 @@ pub async fn img(ctx: Context<'_>, search: String) -> Result<(), Error> {
         return Ok(());
     }
 
-    let endpoint = &format!("https://www.googleapis.com/customsearch/v1?key={}&cx={}&searchType=image&num=10&safe=active&q={}", key, cx, search);
+    let endpoint = &format!(
+        "https://www.googleapis.com/customsearch/v1?key={}&cx={}&searchType=image&num=10&safe=active&q={}",
+        key, cx, search
+    );
     let search_results = reqwest::Client::new()
         .get(endpoint)
         .send()
@@ -681,7 +684,15 @@ pub async fn img(ctx: Context<'_>, search: String) -> Result<(), Error> {
 pub async fn user_info(ctx: Context<'_>, user: User) -> Result<(), Error> {
     let guild = ctx.partial_guild().await.unwrap();
     let member = guild.member(&ctx, user).await?;
-    let role = member.highest_role_info(ctx);
+
+    let role = {
+        let guild = ctx.guild().unwrap();
+        if let Some(role) = guild.member_highest_role(&member) {
+            Some(role.clone())
+        } else {
+            None
+        }
+    };
 
     let author =
         CreateEmbedAuthor::new(&member.user.name).icon_url(member.user.avatar_url().unwrap());
@@ -692,12 +703,10 @@ pub async fn user_info(ctx: Context<'_>, user: User) -> Result<(), Error> {
         e = e.field("Joined", time.format("%b %e %Y at %r").to_string(), false);
     }
 
-    if let Some((roleid, _)) = role {
-        if let Some(role) = guild.roles.get(&roleid) {
-            e = e
-                .color(role.colour)
-                .field("Highest role", role.to_string(), true);
-        }
+    if let Some(role) = role {
+        e = e
+            .color(role.colour)
+            .field("Highest role", role.to_string(), true);
     }
 
     ctx.send(CreateReply::default().embed(e)).await?;
@@ -875,8 +884,10 @@ pub async fn names_generate(ctx: Context<'_>) -> Result<(), Error> {
 
     let data = std::borrow::Cow::from(wtr.into_inner()?);
 
-    let attachment = CreateReply::default()
-        .attachment(CreateAttachment::bytes(data, format!("{} names.csv", guild.name)));
+    let attachment = CreateReply::default().attachment(CreateAttachment::bytes(
+        data,
+        format!("{} names.csv", guild.name),
+    ));
 
     ctx.send(attachment).await?;
 
