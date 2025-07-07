@@ -2,7 +2,7 @@ use std::{sync::Arc, time::Duration};
 
 use crate::{Context, Error};
 use futures::{Stream, StreamExt};
-use poise::{serenity_prelude::*, CreateReply, Modal};
+use poise::{CreateReply, Modal, serenity_prelude::*};
 use songbird::input::YoutubeDl;
 
 #[poise::command(
