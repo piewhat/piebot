@@ -6,6 +6,7 @@ use poise::serenity_prelude::{
     CreateEmbedFooter, CreateMessage, EditMessage,
 };
 use songbird::SerenityInit;
+use songbird::tracks::TrackHandle;
 use std::{collections::HashMap, env::var, sync::Arc, time::Duration};
 use tokio::sync::RwLock;
 // Types used by all command functions
@@ -17,6 +18,7 @@ pub struct Data {
     wisdoms: Arc<RwLock<HashMap<u64, Vec<String>>>>,
     quotes: Arc<RwLock<HashMap<u64, Vec<String>>>>,
     stars: Arc<RwLock<HashMap<u64, (Option<u64>, u32)>>>,
+    direct_tracks: Arc<RwLock<HashMap<u64, Vec<TrackHandle>>>>,
     pool: sqlx::Pool<sqlx::Postgres>,
     http_client: reqwest::Client,
 }
@@ -68,6 +70,7 @@ async fn main() {
         wisdoms: Arc::new(RwLock::new(HashMap::new())),
         quotes: Arc::new(RwLock::new(HashMap::new())),
         stars: Arc::new(RwLock::new(HashMap::new())),
+        direct_tracks: Arc::new(RwLock::new(HashMap::new())),
         pool: pool.clone(),
         http_client: reqwest::Client::new(),
     };
@@ -113,6 +116,7 @@ async fn main() {
             voice::p(),
             voice::pq(),
             voice::queue(),
+            voice::killme(),
             voice::pfile(),
             voice::dc(),
             voice::leave(),
@@ -147,38 +151,42 @@ async fn main() {
                 println!("Executed command {}!", ctx.command().qualified_name);
             })
         },
-        // command_check: Some(|ctx| {
-        //     Box::pin(async move {
-        //         let pool = ctx.data().pool.clone();
-        //         let command = ctx.invoked_command_name();
-        //         let guild = if let Some(guild) = ctx.guild() {
-        //             guild
-        //         } else {
-        //             return Ok(true);
-        //         };
+        command_check: Some(|ctx| {
+            Box::pin(async move {
+                let (guild_id, owner_id) = if let Some(guild) = ctx.guild() {
+                    (guild.id, guild.owner_id)
+                } else {
+                    return Ok(true);
+                };
 
-        //         if ctx.author().id == guild.owner_id {
-        //             return Ok(true);
-        //         }
+                if ctx.author().id == owner_id {
+                    return Ok(true);
+                }
 
-        //         if let Ok(row) = sqlx::query!(
-        //             "SELECT * FROM disabled_commands WHERE guild_id = $1 AND command = $2",
-        //             &i64::from(guild.id),
-        //             &command
-        //         )
-        //         .fetch(&pool)
-        //         .try_next()
-        //         .await
-        //         {
-        //             if row.is_none() {
-        //                 return Ok(true);
-        //             }
-        //         };
+                let command = ctx
+                    .command()
+                    .qualified_name
+                    .split(' ')
+                    .next()
+                    .unwrap_or(ctx.command().name.as_str())
+                    .to_owned();
 
-        //         ctx.say("Command is disabled").await?;
-        //         Ok(false)
-        //     })
-        // }),
+                let row = sqlx::query!(
+                    "SELECT guild_id, command FROM disabled_commands WHERE guild_id = $1 AND command = $2 LIMIT 1",
+                    &i64::from(guild_id),
+                    &command
+                )
+                .fetch_optional(&ctx.data().pool)
+                .await?;
+
+                if row.is_none() {
+                    return Ok(true);
+                }
+
+                ctx.say("Command is disabled").await?;
+                Ok(false)
+            })
+        }),
         event_handler: |ctx, event, _framework, data| {
             Box::pin(async move {
                 let reaction = match event {

@@ -7,7 +7,6 @@ edition = "2024"
 
 [dependencies]
 poise = "0.6.1"
-songbird = { version = "0.5.0", features = ["builtin-queue"] }
 sqlx = { version = "0.8.6", features = [
     "runtime-tokio-rustls",
     "postgres",
@@ -30,3 +29,9 @@ csv = "1.4.0"
 [dependencies.symphonia]
 version = "0.5.5"
 features = ["all"]
+
+[dependencies.songbird]
+# https://github.com/beerpsi-forks/songbird.git if you're on stable serenity
+git = "https://github.com/beerpsi-forks/songbird.git"
+branch = "davey"
+features = ["builtin-queue"]

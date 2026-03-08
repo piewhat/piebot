@@ -278,15 +278,15 @@ pub async fn add_quote(ctx: Context<'_>, name: String, file: Attachment) -> Resu
     let guild_id = ctx.guild_id().unwrap().get() as i64;
     let user_id = ctx.author().id.get() as i64;
     let timestamp = ctx.created_at().naive_utc();
-    let url = file.url;
-    let file_name = format!("{} - {}", url.split('/').last().unwrap(), ctx.id()); //lazy
+    let file_name = format!("{} - {}", file.filename.clone(), ctx.id());
+    let file_path = format!("./data/quotes/{}", file_name);
     std::fs::create_dir_all("./data/quotes")?;
 
-    let result = sqlx::query!("SELECT user_id, name, url, time FROM quote WHERE guild_id = $1 AND LOWER(name) LIKE $2 AND url = $3 LIMIT 1",
-            &i64::from(guild_id),
-            name,
-            file_name
-        )
+    let result = sqlx::query!(
+        "SELECT user_id, name, url, time FROM quote WHERE guild_id = $1 AND name = $2 LIMIT 1",
+        &guild_id,
+        &name,
+    )
     .fetch_optional(&pool)
     .await?;
 
@@ -295,20 +295,21 @@ pub async fn add_quote(ctx: Context<'_>, name: String, file: Attachment) -> Resu
         return Ok(());
     }
 
-    let response = reqwest::get(url.clone()).await?;
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(format!("./data/quotes/{}", file_name))?;
-    let mut content = std::io::Cursor::new(response.bytes().await?);
-    std::io::copy(&mut content, &mut file)?;
+    let content = file.download().await?;
+    std::fs::write(&file_path, content)?;
 
-    sqlx::query!(
+    let result = sqlx::query!(
         "INSERT INTO quote (guild_id, user_id, url, name, time) values ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING",
         &guild_id, &user_id, &file_name, &name, &timestamp
     )
     .execute(&pool)
     .await?;
+
+    if result.rows_affected() == 0 {
+        let _ = std::fs::remove_file(&file_path);
+        ctx.say(format!("`{}` is already a quote", name)).await?;
+        return Ok(());
+    }
 
     if name.len() <= 100 {
         let quotes = Arc::clone(&ctx.data().quotes);
@@ -576,6 +577,7 @@ pub async fn command(
 pub async fn avatar(ctx: Context<'_>, user: User) -> Result<(), Error> {
     ctx.say(
         user.avatar_url()
+            .or_else(|| Some(user.default_avatar_url()))
             .unwrap_or_else(|| "No avatar found.".to_owned()),
     )
     .await?;
@@ -694,8 +696,14 @@ pub async fn user_info(ctx: Context<'_>, user: User) -> Result<(), Error> {
         }
     };
 
-    let author =
-        CreateEmbedAuthor::new(&member.user.name).icon_url(member.user.avatar_url().unwrap());
+    let mut author = CreateEmbedAuthor::new(&member.user.name);
+    if let Some(icon_url) = member
+        .user
+        .avatar_url()
+        .or_else(|| Some(member.user.default_avatar_url()))
+    {
+        author = author.icon_url(icon_url);
+    }
 
     let mut e = CreateEmbed::default().author(author);
 

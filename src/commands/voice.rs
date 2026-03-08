@@ -4,6 +4,22 @@ use crate::{Context, Error};
 use futures::{Stream, StreamExt};
 use poise::{CreateReply, Modal, serenity_prelude::*};
 use songbird::input::YoutubeDl;
+use songbird::tracks::{PlayMode, TrackHandle};
+
+async fn register_direct_track(ctx: &Context<'_>, guild_id: GuildId, handle: TrackHandle) {
+    let direct_tracks = Arc::clone(&ctx.data().direct_tracks);
+    let mut direct_tracks = direct_tracks.write().await;
+    direct_tracks
+        .entry(guild_id.get())
+        .or_default()
+        .push(handle);
+}
+
+async fn clear_direct_tracks(ctx: &Context<'_>, guild_id: GuildId) {
+    let direct_tracks = Arc::clone(&ctx.data().direct_tracks);
+    let mut direct_tracks = direct_tracks.write().await;
+    direct_tracks.remove(&guild_id.get());
+}
 
 #[poise::command(
     slash_command,
@@ -46,7 +62,8 @@ pub async fn p(
         } else {
             YoutubeDl::new(http_client, query.clone())
         };
-        let _ = handler.play_input(src.clone().into());
+        let handle = handler.play_input(src.into());
+        register_direct_track(&ctx, guild_id, handle).await;
 
         ctx.say(query).await?;
     }
@@ -95,7 +112,7 @@ pub async fn pq(
         } else {
             YoutubeDl::new(http_client, query.clone())
         };
-        let _ = handler.play_input(src.clone().into());
+        handler.enqueue_input(src.into()).await;
         ctx.say(format!("Added {} to queue", query)).await?;
     }
 
@@ -165,14 +182,20 @@ pub async fn q_add(ctx: Context<'_>) -> Result<(), Error> {
         let mut handler = handler_lock.lock().await;
         let queue_vec = queue.split("\n");
         for q in queue_vec {
+            if q.trim().is_empty() {
+                continue;
+            }
+
             let http_client = http_client.clone();
             let src = if !q.starts_with("http") {
                 YoutubeDl::new_search(http_client, q.to_owned())
             } else {
                 YoutubeDl::new(http_client, q.to_owned())
             };
-            let _ = handler.enqueue_input(src.clone().into());
+            handler.enqueue_input(src.into()).await;
         }
+
+        ctx.say("Added entries to queue").await?;
     };
 
     Ok(())
@@ -180,32 +203,92 @@ pub async fn q_add(ctx: Context<'_>) -> Result<(), Error> {
 
 #[poise::command(slash_command, guild_only, rename = "skip")]
 pub async fn q_skip(ctx: Context<'_>) -> Result<(), Error> {
-    let (guild_id, channel_id) = {
-        let guild = ctx.guild().unwrap();
-        let channel_id = guild
-            .voice_states
-            .get(&ctx.author().id)
-            .and_then(|voice_state| voice_state.channel_id);
-
-        (guild.id, channel_id)
-    };
-
-    let connect_to = match channel_id {
-        Some(channel) => channel,
-        None => {
-            return Ok(());
-        }
-    };
+    let guild_id = ctx.guild_id().unwrap();
 
     let manager = songbird::get(ctx.serenity_context())
         .await
         .expect("Songbird Voice client placed in at initialisation.")
         .clone();
 
-    if let Ok(handler_lock) = manager.join(guild_id, connect_to).await {
+    if let Some(handler_lock) = manager.get(guild_id) {
         let handler = handler_lock.lock().await;
         handler.queue().skip()?;
         ctx.reply("Skipped").await?;
+    } else {
+        ctx.reply("Nothing is playing").await?;
+    }
+
+    Ok(())
+}
+
+#[poise::command(
+    slash_command,
+    description_localized("en-US", "Increase the volume of all playing tracks by 1000%"),
+    guild_only
+)]
+pub async fn killme(ctx: Context<'_>) -> Result<(), Error> {
+    let guild_id = ctx.guild_id().unwrap();
+
+    let manager = songbird::get(ctx.serenity_context())
+        .await
+        .expect("Songbird Voice client placed in at initialisation.")
+        .clone();
+
+    let Some(handler_lock) = manager.get(guild_id) else {
+        ctx.say("Nothing is playing").await?;
+        return Ok(());
+    };
+
+    let queued_tracks = {
+        let handler = handler_lock.lock().await;
+        handler.queue().current_queue()
+    };
+
+    let direct_tracks = {
+        let direct_tracks = Arc::clone(&ctx.data().direct_tracks);
+        let direct_tracks = direct_tracks.read().await;
+        direct_tracks
+            .get(&guild_id.get())
+            .cloned()
+            .unwrap_or_default()
+    };
+
+    let mut changed = 0_u32;
+    for track in queued_tracks {
+        let info = track.get_info().await?;
+        if matches!(info.playing, PlayMode::Play) {
+            track.set_volume(info.volume * 11.0)?;
+            changed += 1;
+        }
+    }
+
+    let mut active_direct_tracks = Vec::new();
+    for track in direct_tracks {
+        if let Ok(info) = track.get_info().await {
+            if !info.playing.is_done() {
+                active_direct_tracks.push(track.clone());
+            }
+
+            if matches!(info.playing, PlayMode::Play) {
+                track.set_volume(info.volume * 11.0)?;
+                changed += 1;
+            }
+        }
+    }
+
+    let direct_tracks = Arc::clone(&ctx.data().direct_tracks);
+    let mut direct_tracks = direct_tracks.write().await;
+    if active_direct_tracks.is_empty() {
+        direct_tracks.remove(&guild_id.get());
+    } else {
+        direct_tracks.insert(guild_id.get(), active_direct_tracks);
+    }
+
+    if changed == 0 {
+        ctx.say("Nothing is playing").await?;
+    } else {
+        ctx.say(format!("Increased volume for {changed} track(s) by 1000%"))
+            .await?;
     }
 
     Ok(())
@@ -244,7 +327,8 @@ pub async fn pfile(ctx: Context<'_>, file: Attachment) -> Result<(), Error> {
 
     if let Ok(handler_lock) = manager.join(guild_id, connect_to).await {
         let mut handler = handler_lock.lock().await;
-        let _ = handler.play_input(src.clone().into());
+        let handle = handler.play_input(src.into());
+        register_direct_track(&ctx, guild_id, handle).await;
         ctx.say(format!("Playing {}", file.filename)).await?;
     }
 
@@ -267,6 +351,7 @@ pub async fn dc(ctx: Context<'_>) -> Result<(), Error> {
     if let Some(handler_lock) = manager.get(guild_id) {
         let mut handler = handler_lock.lock().await;
         handler.stop();
+        clear_direct_tracks(&ctx, guild_id).await;
         reply
             .edit(ctx, CreateReply::default().content("Stopped"))
             .await?;
@@ -293,6 +378,7 @@ pub async fn leave(ctx: Context<'_>) -> Result<(), Error> {
         .clone();
 
     manager.remove(guild_id).await?;
+    clear_direct_tracks(&ctx, guild_id).await;
     ctx.say("Goodbye").await?;
 
     Ok(())
@@ -379,7 +465,8 @@ pub async fn quote(
     {
         if let Ok(handler_lock) = manager.join(guild_id, connect_to).await {
             let mut handler = handler_lock.lock().await;
-            handler.play_input(source);
+            let handle = handler.play_input(source);
+            register_direct_track(&ctx, guild_id, handle).await;
         }
     }
 
