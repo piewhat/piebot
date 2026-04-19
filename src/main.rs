@@ -91,6 +91,13 @@ async fn run() -> error::Result<()> {
         )
     })?;
 
+    sqlx::migrate!("./migrations").run(&db).await.or_raise(|| {
+        error::AppError::new(
+            error::ErrorKind::Config,
+            "Failed to run database migrations",
+        )
+    })?;
+
     let user_id = Id::<UserMarker>::new(app_id.get());
     let lavalink = Arc::new(Lavalink::new(user_id, 1));
 
