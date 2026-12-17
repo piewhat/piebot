@@ -1,3 +1,8 @@
+//! Shared bot state, split into immutable configuration, services, and
+//! per-feature mutable state.
+
+use std::time::{Duration, Instant};
+
 use fluxer_neptunium::{
     model::{
         id::{
@@ -9,17 +14,72 @@ use fluxer_neptunium::{
     prelude::*,
 };
 
-/// The bot's shared state: database pool and starboard bookkeeping.
-pub struct BotContext {
+use crate::base_url::BaseUrl;
+
+/// Immutable configuration read from the environment at startup.
+#[derive(Debug, Clone)]
+pub struct Config {
+    /// The command prefix (e.g. `!`).
+    pub prefix: String,
+    /// The bot's own user ID (for ignoring itself).
+    pub user_id: Id<UserMarker>,
+    /// Base URL of the Fluxer instance, used for links (message links,
+    /// avatar URLs).
+    pub instance_root: BaseUrl,
+}
+
+/// Long-lived services shared across handlers.
+pub struct Services {
     /// Postgres connection pool.
     pub db: sqlx::PgPool,
+    /// Cached admin-check results, keyed by (guild, user).
+    pub admin_cache: dashmap::DashMap<(Id<GuildMarker>, Id<UserMarker>), AdminCheck>,
+}
+
+impl Services {
+    /// Creates the service bundle.
+    #[must_use]
+    pub fn new(db: sqlx::PgPool) -> Self {
+        Self {
+            db,
+            admin_cache: dashmap::DashMap::new(),
+        }
+    }
+}
+
+/// A cached admin-check result with a TTL.
+#[derive(Debug, Clone, Copy)]
+pub struct AdminCheck {
+    /// Whether the user is an administrator.
+    pub is_admin: bool,
+    /// When the result expires.
+    pub expires: Instant,
+}
+
+impl AdminCheck {
+    /// Creates a new cached result with the given TTL.
+    #[must_use]
+    pub fn new(is_admin: bool, ttl: Duration) -> Self {
+        Self {
+            is_admin,
+            expires: Instant::now() + ttl,
+        }
+    }
+
+    /// Whether the result is still fresh.
+    #[must_use]
+    pub fn is_fresh(&self) -> bool {
+        Instant::now() < self.expires
+    }
+}
+
+/// Per-feature mutable state for the starboard.
+#[derive(Debug, Default)]
+pub struct StarboardState {
     /// Tracks starboard entries: original message ID -> starboard message info.
-    pub starboard_entries: dashmap::DashMap<Id<MessageMarker>, StarboardEntry>,
+    pub entries: dashmap::DashMap<Id<MessageMarker>, StarboardEntry>,
     /// Cache of guild ID -> starboard channel ID.
-    pub starboard_channels: dashmap::DashMap<Id<GuildMarker>, Id<ChannelMarker>>,
-    /// Base URL of the Fluxer instance, used for links (message links,
-    /// avatar URLs). Defaults to the official instance.
-    pub instance_root: String,
+    pub channels: dashmap::DashMap<Id<GuildMarker>, Id<ChannelMarker>>,
 }
 
 /// Information about a message that has been posted to the starboard.
@@ -31,33 +91,58 @@ pub struct StarboardEntry {
     pub message_id: Id<MessageMarker>,
 }
 
+/// The full bot context: config + services + per-feature state.
+pub struct BotContext {
+    /// Immutable configuration.
+    pub config: Config,
+    /// Shared services.
+    pub services: Services,
+    /// Starboard state.
+    pub starboard: StarboardState,
+}
+
 impl BotContext {
     /// Creates a new context.
-    pub fn new(db: sqlx::PgPool, instance_root: String) -> Self {
+    #[must_use]
+    pub fn new(config: Config, services: Services) -> Self {
         Self {
-            db,
-            starboard_entries: dashmap::DashMap::new(),
-            starboard_channels: dashmap::DashMap::new(),
-            instance_root,
+            config,
+            services,
+            starboard: StarboardState::default(),
         }
     }
 
     /// Whether the user may manage other members' wisdom: either the
     /// guild owner or a member with the ADMINISTRATOR permission.
+    ///
+    /// Results are cached for a short TTL to avoid repeated HTTP calls.
     pub async fn is_administrator(
         &self,
         fluxer: &Context,
         guild_id: Id<GuildMarker>,
         user_id: Id<UserMarker>,
     ) -> bool {
+        let key = (guild_id, user_id);
+
+        // Check the cache first.
+        if let Some(cached) = self.services.admin_cache.get(&key)
+            && cached.is_fresh()
+        {
+            return cached.is_admin;
+        }
+
         // The guild owner may always manage entries.
         use fluxer_neptunium::http::endpoints::guild::GetGuildInformation;
-        if let Ok(guild) = fluxer
+        let is_owner = fluxer
             .get_http_client()
             .execute(GetGuildInformation { guild_id })
             .await
-            && guild.owner_id == user_id
-        {
+            .is_ok_and(|guild| guild.owner_id == user_id);
+
+        if is_owner {
+            self.services
+                .admin_cache
+                .insert(key, AdminCheck::new(true, Duration::from_secs(300)));
             return true;
         }
 
@@ -85,7 +170,12 @@ impl BotContext {
                 perms |= role.permissions;
             }
         }
-        perms.contains(Permissions::ADMINISTRATOR)
+        let is_admin = perms.contains(Permissions::ADMINISTRATOR);
+
+        self.services
+            .admin_cache
+            .insert(key, AdminCheck::new(is_admin, Duration::from_secs(300)));
+        is_admin
     }
 }
 
@@ -95,19 +185,6 @@ pub fn display_name(user: &PartialUser) -> String {
     user.global_name
         .clone()
         .unwrap_or_else(|| user.username.clone())
-}
-
-/// Builds the URL of a user's avatar, if they have one.
-///
-/// NOTE: the exact media URL layout is an assumption — verify against the
-/// target Fluxer instance (see port notes).
-#[must_use]
-pub fn avatar_url(instance_root: &str, user: &PartialUser) -> Option<String> {
-    let hash = user.avatar.as_deref()?;
-    Some(format!(
-        "{}/media/avatars/{}.{}",
-        instance_root, user.id, hash
-    ))
 }
 
 /// Fetches a user's display name, preferring the gateway cache.
