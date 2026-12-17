@@ -1,9 +1,9 @@
 use fluxer_neptunium::{cache::CachedMessage, prelude::*};
 
-use crate::error::{Result, fluxer_error};
+use crate::error::Result;
 
-/// Handles the `!ping` command: replies with a simple pong message.
+/// Handles the `!ping` command.
 pub async fn handle(fluxer: &Context, message: &CachedMessage) -> Result<()> {
-    fluxer_error(message.reply(fluxer, "Pong!").await)?;
+    crate::error::fluxer(message.reply(fluxer, "Pong!").await)?;
     Ok(())
 }

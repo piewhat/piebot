@@ -6,7 +6,7 @@ use fluxer_neptunium::{
 };
 use serde::Deserialize;
 
-use crate::error::{AppError, ErrorKind, Result, fluxer_error};
+use crate::{commands::parse::ImageArgs, error::Result};
 
 #[derive(Deserialize)]
 struct SearchResult {
@@ -19,10 +19,10 @@ struct SearchItem {
 }
 
 /// Handles the `!image <query>` command (Google Programmable Search).
-pub async fn handle(fluxer: &Context, message: &CachedMessage, args: &str) -> Result<()> {
-    let query = args.trim();
+pub async fn handle(fluxer: &Context, message: &CachedMessage, args: ImageArgs) -> Result<()> {
+    let query = args.query.trim();
     if query.is_empty() {
-        fluxer_error(
+        crate::error::fluxer(
             message
                 .reply(fluxer, "Usage: `!image <query>` — e.g. `!image cute cat`.")
                 .await,
@@ -31,16 +31,10 @@ pub async fn handle(fluxer: &Context, message: &CachedMessage, args: &str) -> Re
     }
 
     let api_key = std::env::var("GOOGLE_API_KEY").or_raise(|| {
-        AppError::new(
-            ErrorKind::Config,
-            "GOOGLE_API_KEY environment variable is not set",
-        )
+        crate::error::AppError::config("GOOGLE_API_KEY environment variable is not set")
     })?;
     let cx = std::env::var("GOOGLE_SEARCH_CX").or_raise(|| {
-        AppError::new(
-            ErrorKind::Config,
-            "GOOGLE_SEARCH_CX environment variable is not set",
-        )
+        crate::error::AppError::config("GOOGLE_SEARCH_CX environment variable is not set")
     })?;
 
     let url = format!(
@@ -49,18 +43,12 @@ pub async fn handle(fluxer: &Context, message: &CachedMessage, args: &str) -> Re
         query_encoded = urlencoding::encode(query)
     );
 
-    let resp = reqwest::get(&url).await.or_raise(|| {
-        AppError::new(
-            ErrorKind::Internal,
-            "Failed to send the image search request",
-        )
-    })?;
+    let resp = reqwest::get(&url)
+        .await
+        .or_raise(|| crate::error::AppError::internal("Failed to send the image search request"))?;
 
     let search_result: SearchResult = resp.json().await.or_raise(|| {
-        AppError::new(
-            ErrorKind::Internal,
-            "Failed to parse the image search response",
-        )
+        crate::error::AppError::internal("Failed to parse the image search response")
     })?;
 
     let image_url = search_result
@@ -74,9 +62,9 @@ pub async fn handle(fluxer: &Context, message: &CachedMessage, args: &str) -> Re
             .image(EmbedMediaInput::builder().url(image_url).build())
             .build();
 
-        fluxer_error(message.reply(fluxer, embed).await)?;
+        crate::error::fluxer(message.reply(fluxer, embed).await)?;
     } else {
-        fluxer_error(
+        crate::error::fluxer(
             message
                 .reply(fluxer, "No images found for that query.")
                 .await,
