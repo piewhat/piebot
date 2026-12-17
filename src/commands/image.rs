@@ -1,12 +1,12 @@
-use crate::context::BotContext;
-use crate::error::{AppError, ErrorKind, Result};
 use exn::ResultExt;
+use fluxer_neptunium::{
+    cache::CachedMessage,
+    model::channel::message::embed::{EmbedMediaInput, RichEmbed},
+    prelude::*,
+};
 use serde::Deserialize;
-use std::sync::Arc;
-use twilight_model::application::interaction::application_command::CommandOptionValue;
-use twilight_model::application::interaction::{Interaction, InteractionData};
-use twilight_model::http::interaction::{InteractionResponse, InteractionResponseType};
-use twilight_util::builder::embed::{EmbedBuilder, ImageSource};
+
+use crate::error::{AppError, ErrorKind, Result, fluxer_error};
 
 #[derive(Deserialize)]
 struct SearchResult {
@@ -18,36 +18,17 @@ struct SearchItem {
     link: String,
 }
 
-/// Handler for the `/image` command.
-pub async fn handle(ctx: Arc<BotContext>, interaction: Interaction) -> Result<()> {
-    let data = match &interaction.data {
-        Some(InteractionData::ApplicationCommand(data)) => data,
-        _ => return Ok(()),
-    };
-
-    let query = data
-        .options
-        .iter()
-        .find(|opt| opt.name == "query")
-        .and_then(|opt| match &opt.value {
-            CommandOptionValue::String(s) => Some(s.as_str()),
-            _ => None,
-        })
-        .ok_or_else(|| AppError::new(ErrorKind::Internal, "Missing query option"))?;
-
-    let interaction_client = ctx.http.interaction(ctx.application_id);
-
-    interaction_client
-        .create_response(
-            interaction.id,
-            &interaction.token,
-            &InteractionResponse {
-                kind: InteractionResponseType::DeferredChannelMessageWithSource,
-                data: None,
-            },
-        )
-        .await
-        .or_raise(|| AppError::new(ErrorKind::Discord, "Failed to defer interaction response"))?;
+/// Handles the `!image <query>` command (Google Programmable Search).
+pub async fn handle(fluxer: &Context, message: &CachedMessage, args: &str) -> Result<()> {
+    let query = args.trim();
+    if query.is_empty() {
+        fluxer_error(
+            message
+                .reply(fluxer, "Usage: `!image <query>` — e.g. `!image cute cat`.")
+                .await,
+        )?;
+        return Ok(());
+    }
 
     let api_key = std::env::var("GOOGLE_API_KEY").or_raise(|| {
         AppError::new(
@@ -63,48 +44,43 @@ pub async fn handle(ctx: Arc<BotContext>, interaction: Interaction) -> Result<()
     })?;
 
     let url = format!(
-        "https://www.googleapis.com/customsearch/v1?key={}&cx={}&q={}&searchType=image&num=1",
-        api_key,
-        cx,
-        urlencoding::encode(query)
+        "https://www.googleapis.com/customsearch/v1?\
+         key={api_key}&cx={cx}&q={query_encoded}&searchType=image&num=1",
+        query_encoded = urlencoding::encode(query)
     );
 
-    let resp =
-        ctx.reqwest.get(&url).send().await.or_raise(|| {
-            AppError::new(ErrorKind::Internal, "Failed to send image search request")
-        })?;
+    let resp = reqwest::get(&url).await.or_raise(|| {
+        AppError::new(
+            ErrorKind::Internal,
+            "Failed to send the image search request",
+        )
+    })?;
 
-    let search_result: SearchResult = resp
-        .json()
-        .await
-        .or_raise(|| AppError::new(ErrorKind::Internal, "Failed to parse image search response"))?;
+    let search_result: SearchResult = resp.json().await.or_raise(|| {
+        AppError::new(
+            ErrorKind::Internal,
+            "Failed to parse the image search response",
+        )
+    })?;
 
     let image_url = search_result
         .items
         .and_then(|items| items.into_iter().next())
         .map(|item| item.link);
 
-    if let Some(url) = image_url {
-        let embed = EmbedBuilder::new()
+    if let Some(image_url) = image_url {
+        let embed = RichEmbed::builder()
             .title(format!("Image search: {query}"))
-            .image(ImageSource::url(url).or_raise(|| {
-                AppError::new(ErrorKind::Internal, "Invalid image URL found in search")
-            })?)
+            .image(EmbedMediaInput::builder().url(image_url).build())
             .build();
 
-        interaction_client
-            .update_response(&interaction.token)
-            .embeds(Some(&[embed]))
-            .await
-            .or_raise(|| AppError::new(ErrorKind::Discord, "Failed to send image result"))?;
+        fluxer_error(message.reply(fluxer, embed).await)?;
     } else {
-        interaction_client
-            .update_response(&interaction.token)
-            .content(Some("No images found for that query."))
-            .await
-            .or_raise(|| {
-                AppError::new(ErrorKind::Discord, "Failed to send 'no results' message")
-            })?;
+        fluxer_error(
+            message
+                .reply(fluxer, "No images found for that query.")
+                .await,
+        )?;
     }
 
     Ok(())
