@@ -1,6 +1,9 @@
+mod args;
+mod base_url;
 mod commands;
 mod context;
 mod error;
+mod ids;
 mod starboard;
 
 use std::sync::Arc;
@@ -13,11 +16,14 @@ use fluxer_neptunium::{
 use tracing::info;
 use tracing_subscriber::{EnvFilter, fmt, prelude::*};
 
-use crate::context::BotContext;
-use crate::error::{AppError, ErrorKind};
+use crate::{
+    base_url::BaseUrl,
+    context::{BotContext, Config, Services},
+    error::{AppError, Result},
+};
 
 #[tokio::main]
-async fn main() -> error::Result<()> {
+async fn main() -> Result<()> {
     let _ = dotenvy::dotenv();
 
     tracing_subscriber::registry()
@@ -33,77 +39,66 @@ async fn main() -> error::Result<()> {
     Ok(())
 }
 
-async fn run() -> error::Result<()> {
-    let token = std::env::var("FLUXER_TOKEN").or_raise(|| {
-        AppError::new(
-            ErrorKind::Config,
-            "FLUXER_TOKEN environment variable is missing",
-        )
-    })?;
+async fn run() -> Result<()> {
+    let token = std::env::var("FLUXER_TOKEN")
+        .map_err(|_| AppError::config("FLUXER_TOKEN environment variable is missing"))?;
 
-    let db_url = std::env::var("DATABASE_URL").or_raise(|| {
-        AppError::new(
-            ErrorKind::Config,
-            "DATABASE_URL environment variable is missing",
-        )
-    })?;
+    let db_url = std::env::var("DATABASE_URL")
+        .map_err(|_| AppError::config("DATABASE_URL environment variable is missing"))?;
 
     let prefix = std::env::var("PREFIX").unwrap_or_else(|_| "!".to_string());
 
-    let instance_root = std::env::var("FLUXER_INSTANCE_ROOT")
-        .unwrap_or_else(|_| "https://fluxer.com".to_string())
-        .trim_end_matches('/')
-        .to_string();
+    let instance_root = BaseUrl::parse(
+        &std::env::var("FLUXER_INSTANCE_ROOT").unwrap_or_else(|_| "https://fluxer.com".to_string()),
+    )
+    .map_err(|err| AppError::Config(err.to_string()))?;
 
     let db = sqlx::PgPool::connect(&db_url)
         .await
-        .or_raise(|| AppError::new(ErrorKind::Config, "Failed to connect to the database"))?;
+        .map_err(|err| AppError::Internal(format!("Failed to connect to the database: {err}")))?;
 
     sqlx::migrate!("./migrations")
         .run(&db)
         .await
-        .or_raise(|| AppError::new(ErrorKind::Config, "Failed to run database migrations"))?;
+        .map_err(|err| AppError::Internal(format!("Failed to run database migrations: {err}")))?;
 
     // Fluxer bot tokens are passed raw (no "Bot " prefix) and there are no
     // Discord-style gateway intents.
     let session_config = SessionConfig::builder().token(token).build();
     let client_config = ClientConfig::builder()
-        .instance_root(instance_root.clone())
+        .instance_root(instance_root.as_str().to_string())
         .build();
 
     let mut client = Client::create_with_config(session_config, client_config)
         .await
         .or_raise(|| {
-            AppError::new(
-                ErrorKind::Config,
-                "Failed to create the Fluxer client (instance discovery failed)",
-            )
+            AppError::config("Failed to create the Fluxer client (instance discovery failed)")
         })?;
 
     // The bot's own user ID comes from the token (`<user id>.<token>`).
     let user_id = client.context().get_user_id_from_token().ok_or_else(|| {
-        AppError::new(
-            ErrorKind::Config,
+        AppError::config(
             "FLUXER_TOKEN is not a bot token of the expected `<user id>.<token>` format",
         )
     })?;
 
-    let ctx = Arc::new(BotContext::new(db, instance_root));
+    let config = Config {
+        prefix,
+        user_id,
+        instance_root,
+    };
+    let services = Services::new(db);
+    let ctx = Arc::new(BotContext::new(config, services));
 
     let handler = commands::Handler {
         ctx: Arc::clone(&ctx),
-        prefix,
-        user_id,
     };
     client.register_event_handler(handler);
 
     info!("Bot context initialized; connecting to the Fluxer gateway.");
     // `start` runs until the process exits; its Ok variant is uninhabited.
     match client.start().await {
-        Err(err) => Err(AppError::new(
-            ErrorKind::Fluxer,
-            format!("The gateway session ended: {err}"),
-        ))?,
+        Err(err) => Err(AppError::Fluxer(err))?,
         Ok(infallible) => match infallible {},
     }
 }
