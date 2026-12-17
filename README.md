@@ -1,62 +1,56 @@
-# PieBot
+# PieBot (Fluxer port)
 
-A simple Discord bot written in Rust using Twilight. It provides music playback via Lavalink, image searching, quotes and wisdom commands.
+A text bot for [Fluxer](https://fluxer.com), written in Rust on top of
+`fluxer-neptunium`. It stores wisdom and quotes in PostgreSQL, searches
+images via Google Custom Search, and runs a starboard that re-posts
+star-reaction-worthy messages into a starboard channel.
 
-## Features
-
-- **Music Playback**: Play audio from URLs, file uploads, or searches. Supports queuing, skipping, pausing, and volume control.
-- **Wisdom & Quotes**: Save and retrieve text-based wisdom or audio-based quotes.
-- **Image Search**: Integrated Google Image Search.
-- **Starboard**: Posts star reacted messages in the starboard text channel.
+Commands are prefix-based (default `!`) rather than slash commands.
 
 ## Prerequisites
 
-- Rust
+- Rust (stable toolchain)
 - PostgreSQL
-- Lavalink server
-- Discord Bot Token and Application ID
-- Google Custom Search API Key and CX (for image search)
+- A Fluxer bot token (from the Fluxer developer portal)
+- A Google Custom Search API key and CX id (only for `!image`)
 
-## Environment Variables
+## Environment variables
 
-Create a `.env` file in the root directory with the following variables:
+Set these in a `.env` file in the repository root:
 
-- `DISCORD_TOKEN`: Your Discord bot token.
-- `DISCORD_APPLICATION_ID`: Your Discord application ID.
-- `LAVALINK_ADDR`: The address of your Lavalink node (e.g., `127.0.0.1:2333`).
-- `LAVALINK_AUTH`: The password for your Lavalink node.
-- `DATABASE_URL`: PostgreSQL connection string (e.g., `postgres://user:pass@localhost/db`).
-- `GOOGLE_API_KEY`: Google Cloud API key for Custom Search.
-- `GOOGLE_SEARCH_CX`: Google Programmable Search Engine ID.
-
-## Use
-
-### Setup Database
-
-You must have a PostgreSQL database running and set `DATABASE_URL=postgres://user:pass@localhost/db` in the `.env` file or `sqlx` can't see the database types and it won't compile.
-
-### Running the Bot
-
-```bash
-cargo run --release
-```
-
-### Docker
-
-```bash
-docker build -t piebot .
-```
+| Variable | Meaning |
+| --- | --- |
+| `PREFIX` | Command prefix, e.g. `!` for `!ping` |
+| `FLUXER_TOKEN` | Bot token, used raw (no `Bot ` prefix) |
+| `FLUXER_INSTANCE_ROOT` | Instance root for API discovery, e.g. `https://fluxer.com` |
+| `DATABASE_URL` | PostgreSQL connection string, e.g. `postgres://USER:PASSWORD@HOST/DB` |
+| `GOOGLE_API_KEY` | Google Cloud API key for Custom Search |
+| `GOOGLE_SEARCH_CX` | Programmable Search Engine id |
 
 ## Commands
 
-- `/play [query|file]`: Adds a track to the queue.
-- `/skip`: Skips the current track.
-- `/pause`: Toggles pause/resume.
-- `/stop`: Clears the queue and stops playback.
-- `/volume [level]`: Gets or sets the volume.
-- `/wisdom [query|user]`: Retrieves a piece of wisdom.
-- `/quote [name]`: Plays a saved audio quote.
-- `/add [wisdom|quote]`: Adds a new entry to the database.
-- `/remove [wisdom|quote]`: Removes an entry (requires ownership or admin).
-- `/image [query]`: Searches for an image.
-- `/ping`: Checks bot responsiveness.
+- `!ping` — check bot responsiveness.
+- `!image <query>` — search Google Images.
+- `!wisdom [query]` — retrieve a stored piece of wisdom.
+- `!add wisdom <phrase>` — store a wisdom phrase.
+- `!add quote <name> <url>` — store a quote linked to a URL.
+- `!remove wisdom <phrase>` — remove wisdom (author or admin only).
+- `!remove quote <name>` — remove a quote (author or admin only).
+- `!help` — list available commands.
+
+Star reactions automatically feed the starboard.
+
+## Building
+
+The repository ships a committed `.sqlx` offline query cache, so
+`cargo build` works without a live database (`SQLX_OFFLINE=true`).
+Migrations run with `sqlx-cli` against your `DATABASE_URL`.
+
+## Music
+
+Music/voice playback is not included in this branch yet; it will return
+in phase 2 via a NodeLink → LiveKit bridge.
+
+## License
+
+See [LICENSE](LICENSE).
