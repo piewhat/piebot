@@ -12,9 +12,17 @@ thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 futures-util = "0.3"
 urlencoding = "2"
+# TLS provider note: `runtime-tokio-rustls` would pull sqlx-core's ring-based
+# rustls connector, while reqwest (0.13 default-tls) and fluxer-neptunium both
+# enable rustls' aws-lc-rs provider. Feature unification then enables TWO
+# crypto providers on the single rustls crate, which panics at startup with
+# "Could not automatically determine the process-level CryptoProvider".
+# `tls-rustls-aws-lc-rs` is sqlx's opt-in provider-matched alternative, so
+# exactly one provider (aws-lc-rs) is enabled across the whole graph.
 sqlx = { version = "0.8", features = [
     "postgres",
-    "runtime-tokio-rustls",
+    "runtime-tokio",
+    "tls-rustls-aws-lc-rs",
     "macros",
     "time",
 ] }
