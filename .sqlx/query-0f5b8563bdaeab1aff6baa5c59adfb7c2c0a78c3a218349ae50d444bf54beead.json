@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO wisdom (guild_id, user_id, phrase, \"time\") VALUES ($1, $2, $3, $4) RETURNING phrase",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "phrase",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8",
+        "Text",
+        "Timestamp"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "0f5b8563bdaeab1aff6baa5c59adfb7c2c0a78c3a218349ae50d444bf54beead"
+}

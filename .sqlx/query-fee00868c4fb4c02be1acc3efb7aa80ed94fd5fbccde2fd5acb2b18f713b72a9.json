@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM wisdom WHERE guild_id = $1 AND phrase = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "fee00868c4fb4c02be1acc3efb7aa80ed94fd5fbccde2fd5acb2b18f713b72a9"
+}
