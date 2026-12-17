@@ -20,8 +20,8 @@ pub enum Command {
     Add(AddArgs),
     /// `!remove wisdom <phrase>` or `!remove quote <name>`
     Remove(RemoveArgs),
-    /// `!help`
-    Help,
+    /// `!help [command]`
+    Help(Option<String>),
     /// An unrecognized command.
     Unknown(String),
 }
@@ -47,8 +47,12 @@ pub enum AddArgs {
     Wisdom { phrase: String },
     /// `!add quote <name> <url>`
     Quote { name: String, url: reqwest::Url },
+    /// `!add quote <name>` with no URL argument — the URL may still be supplied
+    /// by an attachment (on this message or its reply target), which the
+    /// handler resolves before deciding the command is incomplete.
+    QuoteNeedsUrl { name: String },
     /// The `wisdom` or `quote` subcommand was given but required arguments are
-    /// missing (e.g. `!add wisdom` with no phrase, or `!add quote` with no url).
+    /// missing (e.g. `!add wisdom` with no phrase).
     Incomplete { kind: Kind },
     /// An unknown subcommand (e.g. `!add foobar`).
     Unknown { kind: String },
@@ -61,9 +65,15 @@ pub enum RemoveArgs {
     Wisdom { phrase: String },
     /// `!remove quote <name>`
     Quote { name: String },
-    /// The `wisdom` or `quote` subcommand was given but required arguments are
-    /// missing (e.g. `!remove wisdom` with no phrase).
-    Incomplete { kind: Kind },
+    /// `!remove wisdom` / `!remove quote` with no name: send the caller a
+    /// numbered list of their own entries (DM if possible), and remove by
+    /// number with `!remove <kind> <number>`.
+    List { kind: Kind },
+    /// `!remove wisdom <number>` / `!remove quote <number>`: remove the Nth
+    /// entry of the caller's own ordered list (see [`crate::commands::listing`]).
+    WisdomByNumber { number: u32 },
+    /// `!remove quote <number>`
+    QuoteByNumber { number: u32 },
     /// An unknown subcommand (e.g. `!remove foobar`).
     Unknown { kind: String },
 }
@@ -77,6 +87,17 @@ pub enum Kind {
     Quote,
 }
 
+impl Kind {
+    /// The kind's name, as it appears in commands.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::Wisdom => "wisdom",
+            Kind::Quote => "quote",
+        }
+    }
+}
+
 /// A command registry entry for help text generation.
 #[derive(Debug, Clone, Copy)]
 pub struct CommandInfo {
@@ -86,6 +107,8 @@ pub struct CommandInfo {
     pub description: &'static str,
     /// Usage syntax.
     pub usage: &'static str,
+    /// Longer explanation shown by `!help <name>`; `None` keeps help terse.
+    pub details: &'static str,
 }
 
 /// The command registry, used to generate help text.
@@ -94,31 +117,52 @@ pub const COMMANDS: &[CommandInfo] = &[
         name: "ping",
         description: "Check bot responsiveness.",
         usage: "!ping",
+        details: "Checks that the bot is running and responding.",
     },
     CommandInfo {
         name: "image",
         description: "Search for an image.",
         usage: "!image <query>",
+        details: "Searches Google Images for the query and posts the best result.\n\
+                  Example: `!image cute cat`",
     },
     CommandInfo {
         name: "wisdom",
         description: "Show a random wisdom, or search for one.",
         usage: "!wisdom [query]",
+        details: "Without a query, shows a random wisdom from this server.\n\
+                  With a query, shows the first wisdom whose phrase partially matches.\n\
+                  Example: `!wisdom be excellent`",
     },
     CommandInfo {
         name: "add",
         description: "Add a piece of wisdom or a quote.",
-        usage: "!add wisdom <phrase> | !add quote <name> <url>",
+        usage: "!add wisdom <phrase> | !add quote <name> [url]",
+        details: "`!add wisdom <phrase>` — saves a quote of your wisdom for this server.\n\
+                  `!add quote <name> [url]` — saves a linkable quote (e.g. a video or image).\n\
+                  The URL is optional for quotes: reply to a message with a file/image \
+                  attachment and run `!add quote <name>` (or attach the file to the command \
+                  message itself) and the attachment's URL is used. If both an explicit URL \
+                  and an attachment are available, the explicit URL wins.",
     },
     CommandInfo {
         name: "remove",
         description: "Remove one of your wisdoms or a quote.",
-        usage: "!remove wisdom <phrase> | !remove quote <name>",
+        usage: "!remove wisdom [phrase|#] | !remove quote [name|#]",
+        details: "Removes an entry by exact name: `!remove wisdom <phrase>` or \
+                  `!remove quote <name>`. Only the entry's owner (or an administrator) \
+                  may remove it.\n\
+                  With no name (`!remove wisdom` / `!remove quote`) the bot DMs you a \
+                  numbered list of your own entries for this server; remove one with \
+                  its number: `!remove wisdom 3` or `!remove quote 3`. Numbers map to \
+                  the current ordered list, so list again if entries changed.",
     },
     CommandInfo {
         name: "help",
         description: "Show this help message.",
-        usage: "!help",
+        usage: "!help [command]",
+        details: "With no argument, lists all commands. With a command name, shows that \
+                  command's usage details (e.g. `!help remove`).",
     },
 ];
 
@@ -141,7 +185,7 @@ pub fn parse(input: &str) -> Command {
         }),
         "add" => Command::Add(parse_add_args(args)),
         "remove" => Command::Remove(parse_remove_args(args)),
-        "help" => Command::Help,
+        "help" => Command::Help(args.next().map(str::to_string)),
         _ => Command::Unknown(name),
     }
 }
@@ -166,12 +210,18 @@ fn parse_add_args(mut args: Args<'_>) -> AddArgs {
             let Some(name) = args.next() else {
                 return AddArgs::Incomplete { kind: Kind::Quote };
             };
-            let Some(url) = args.next_url() else {
-                return AddArgs::Incomplete { kind: Kind::Quote };
-            };
-            AddArgs::Quote {
-                name: name.to_string(),
-                url,
+            // The URL is optional at parse time: an attachment (on this
+            // message or the one it replies to) may supply it. Anything that
+            // is not a valid URL stays a token so the handler can tell
+            // "missing URL" apart from "malformed URL".
+            match args.next_url() {
+                Some(url) => AddArgs::Quote {
+                    name: name.to_string(),
+                    url,
+                },
+                None => AddArgs::QuoteNeedsUrl {
+                    name: name.to_string(),
+                },
             }
         }
         _ => AddArgs::Unknown { kind },
@@ -189,21 +239,44 @@ fn parse_remove_args(mut args: Args<'_>) -> RemoveArgs {
         "wisdom" => {
             let phrase = args.rest().to_string();
             if phrase.is_empty() {
-                RemoveArgs::Incomplete { kind: Kind::Wisdom }
+                // No phrase: offer the numbered-list flow instead of a bare
+                // usage error.
+                RemoveArgs::List { kind: Kind::Wisdom }
+            } else if let Some(number) = parse_number(&phrase) {
+                RemoveArgs::WisdomByNumber { number }
             } else {
                 RemoveArgs::Wisdom { phrase }
             }
         }
         "quote" => {
             let Some(name) = args.next() else {
-                return RemoveArgs::Incomplete { kind: Kind::Quote };
+                return RemoveArgs::List { kind: Kind::Quote };
             };
-            RemoveArgs::Quote {
-                name: name.to_string(),
+            if let Some(number) = parse_number(name) {
+                RemoveArgs::QuoteByNumber { number }
+            } else {
+                RemoveArgs::Quote {
+                    name: name.to_string(),
+                }
             }
         }
         _ => RemoveArgs::Unknown { kind },
     }
+}
+
+/// Parses a strict positive 1-based list number (`1`-`999`), or `None` when
+/// the token is not exactly such a number.
+///
+/// Strictness matters: a phrase or name that happens to be numeric (e.g. the
+/// wisdom `42`) is treated as a name, not a list index — only tokens that are
+/// *purely* digits are numbers, and a token with a leading `#`, `0`, or more
+/// than three digits is not a number at all.
+fn parse_number(token: &str) -> Option<u32> {
+    if token.is_empty() || token.len() > 3 || !token.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let number: u32 = token.parse().ok()?;
+    (1..=999).contains(&number).then_some(number)
 }
 
 #[cfg(test)]
@@ -271,15 +344,21 @@ mod tests {
                 url: reqwest::Url::parse("https://example.com/pie.mp3").unwrap(),
             })
         );
-        // Missing URL.
+        // Missing URL: parsed as "needs URL" so the handler can try an
+        // attachment before giving up.
         assert_eq!(
             parse("add quote pie"),
-            Command::Add(AddArgs::Incomplete { kind: Kind::Quote })
+            Command::Add(AddArgs::QuoteNeedsUrl {
+                name: "pie".to_string()
+            })
         );
-        // Invalid URL.
+        // A non-URL token after the name is also "needs URL" — the handler
+        // distinguishes attachment-availability from the final usage error.
         assert_eq!(
             parse("add quote pie not-a-url"),
-            Command::Add(AddArgs::Incomplete { kind: Kind::Quote })
+            Command::Add(AddArgs::QuoteNeedsUrl {
+                name: "pie".to_string()
+            })
         );
     }
 
@@ -291,9 +370,40 @@ mod tests {
                 phrase: "be excellent".to_string()
             })
         );
+        // No phrase: the numbered-list flow.
         assert_eq!(
             parse("remove wisdom"),
-            Command::Remove(RemoveArgs::Incomplete { kind: Kind::Wisdom })
+            Command::Remove(RemoveArgs::List { kind: Kind::Wisdom })
+        );
+        // A numeric phrase is a list index, not a name.
+        assert_eq!(
+            parse("remove wisdom 2"),
+            Command::Remove(RemoveArgs::WisdomByNumber { number: 2 })
+        );
+        // Only purely-digit tokens up to three digits count as numbers.
+        assert_eq!(
+            parse("remove wisdom 0"),
+            Command::Remove(RemoveArgs::Wisdom {
+                phrase: "0".to_string()
+            })
+        );
+        assert_eq!(
+            parse("remove wisdom #2"),
+            Command::Remove(RemoveArgs::Wisdom {
+                phrase: "#2".to_string()
+            })
+        );
+        assert_eq!(
+            parse("remove wisdom 1000"),
+            Command::Remove(RemoveArgs::Wisdom {
+                phrase: "1000".to_string()
+            })
+        );
+        assert_eq!(
+            parse("remove wisdom 2a"),
+            Command::Remove(RemoveArgs::Wisdom {
+                phrase: "2a".to_string()
+            })
         );
     }
 
@@ -305,15 +415,47 @@ mod tests {
                 name: "pie".to_string()
             })
         );
+        // No name: the numbered-list flow.
         assert_eq!(
             parse("remove quote"),
-            Command::Remove(RemoveArgs::Incomplete { kind: Kind::Quote })
+            Command::Remove(RemoveArgs::List { kind: Kind::Quote })
+        );
+        // A numeric name is a list index, not a name.
+        assert_eq!(
+            parse("remove quote 3"),
+            Command::Remove(RemoveArgs::QuoteByNumber { number: 3 })
+        );
+        assert_eq!(
+            parse("remove quote 999"),
+            Command::Remove(RemoveArgs::QuoteByNumber { number: 999 })
+        );
+        // 1000 is out of range and stays a name.
+        assert_eq!(
+            parse("remove quote 1000"),
+            Command::Remove(RemoveArgs::Quote {
+                name: "1000".to_string()
+            })
+        );
+        assert_eq!(
+            parse("remove quote #4"),
+            Command::Remove(RemoveArgs::Quote {
+                name: "#4".to_string()
+            })
         );
     }
 
     #[test]
     fn parses_help() {
-        assert_eq!(parse("help"), Command::Help);
+        assert_eq!(parse("help"), Command::Help(None));
+        assert_eq!(
+            parse("help remove"),
+            Command::Help(Some("remove".to_string()))
+        );
+        // The topic is passed through verbatim; resolving it is the handler's job.
+        assert_eq!(
+            parse("help FOOBAR"),
+            Command::Help(Some("FOOBAR".to_string()))
+        );
     }
 
     #[test]

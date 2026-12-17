@@ -1,8 +1,10 @@
 use std::sync::Arc;
 
 mod add;
+mod dm;
 mod help;
 mod image;
+mod listing;
 mod parse;
 mod ping;
 mod remove;
@@ -126,7 +128,9 @@ impl Handler {
             parse::Command::Remove(args) => {
                 remove::handle(self.ctx.as_ref(), fluxer, message, guild_id, args).await
             }
-            parse::Command::Help => help::handle(fluxer, message, &self.ctx.config.prefix).await,
+            parse::Command::Help(topic) => {
+                help::handle(fluxer, message, &self.ctx.config.prefix, topic.as_deref()).await
+            }
             parse::Command::Unknown(name) => {
                 let msg = if name.is_empty() {
                     format!(
