@@ -1,244 +1,288 @@
-use crate::context::{BotContext, StarboardEntry};
-use crate::error::{AppError, ErrorKind, Result};
-use exn::{OptionExt, ResultExt};
-use reqwest;
 use std::sync::Arc;
-use twilight_model::channel::Message;
-use twilight_model::channel::message::{Embed, EmojiReactionType};
-use twilight_model::gateway::payload::incoming::{ReactionAdd, ReactionRemove};
-use twilight_model::http::attachment::Attachment;
-use twilight_model::id::Id;
-use twilight_model::id::marker::{ChannelMarker, GuildMarker};
-use twilight_util::builder::embed::{EmbedAuthorBuilder, EmbedBuilder, ImageSource};
 
-/// Handles a reaction being added to a message.
-pub async fn handle_reaction_add(ctx: Arc<BotContext>, reaction: ReactionAdd) -> Result<()> {
-    match &reaction.emoji {
-        EmojiReactionType::Unicode { name } if name == "⭐" => {}
-        _ => return Ok(()),
-    }
+use exn::ResultExt;
+use fluxer_neptunium::{
+    cached_payload::{CachedMessageReactionAdd, CachedMessageReactionRemove},
+    http::endpoints::{
+        channel::{
+            CreateMessage, CreateMessageBody, DeleteMessage, EditMessage, EditMessageBody,
+            FetchMessage,
+        },
+        guild::ListGuildChannels,
+    },
+    model::{
+        channel::message::embed::{EmbedAuthorInput, RichEmbed},
+        channel::{ChannelType, message::Message, message::MessageReactionEmoji},
+        guild::Emoji,
+        id::{
+            Id,
+            marker::{ChannelMarker, GuildMarker, MessageMarker},
+        },
+    },
+    prelude::*,
+};
 
-    let guild_id = reaction
-        .guild_id
-        .ok_or_raise(|| AppError::new(ErrorKind::Discord, "Starboard only works in guilds"))?;
+use crate::{
+    context::{BotContext, StarboardEntry, avatar_url, display_name},
+    error::{AppError, ErrorKind, Result},
+};
 
-    let starboard_channel_id = find_starboard_channel(&ctx, guild_id)?;
+/// The star emoji the starboard reacts to.
+const STAR: &str = "⭐";
+/// How many stars a message needs to reach the starboard.
+const STAR_THRESHOLD: u32 = 3;
+/// The name of the channel messages get starboarded to.
+const STARBOARD_CHANNEL_NAME: &str = "starboard";
 
-    // Prevent starboarding messages in the starboard channel itself
-    if reaction.channel_id == starboard_channel_id {
-        return Ok(());
-    }
+/// Whether the emoji of a reaction event is the star emoji.
+fn is_star(emoji: &Emoji) -> bool {
+    matches!(emoji, Emoji::Default(name) if name == STAR)
+}
 
-    let message: Message = ctx
-        .http
-        .message(reaction.channel_id, reaction.message_id)
+/// Whether a stored reaction is the star reaction.
+fn reaction_is_star(emoji: &MessageReactionEmoji) -> bool {
+    emoji.id.is_none() && emoji.name == STAR
+}
+
+/// Counts the star reactions on a message.
+fn star_count(message: &Message) -> u32 {
+    message
+        .reactions
+        .as_ref()
+        .and_then(|reactions| reactions.iter().find(|r| reaction_is_star(&r.emoji)))
+        .map(|r| r.count)
+        .unwrap_or(0)
+}
+
+/// Fetches a message by ID.
+async fn get_message(
+    fluxer: &Context,
+    channel_id: Id<ChannelMarker>,
+    message_id: Id<MessageMarker>,
+) -> Result<Message> {
+    fluxer
+        .get_http_client()
+        .execute(FetchMessage {
+            channel_id,
+            message_id,
+        })
         .await
         .or_raise(|| {
             AppError::new(
-                ErrorKind::Discord,
-                format!("Failed to fetch message {}", reaction.message_id),
+                ErrorKind::Fluxer,
+                format!("Failed to fetch message {message_id}"),
             )
-        })?
-        .model()
-        .await
-        .or_raise(|| AppError::new(ErrorKind::Internal, "Failed to parse message response"))?;
-
-    let stars = message
-        .reactions
-        .iter()
-        .find(|r| match &r.emoji {
-            EmojiReactionType::Unicode { name } => name == "⭐",
-            _ => false,
         })
-        .map(|r| r.count)
-        .unwrap_or(0);
-
-    if stars >= 3 {
-        let entry = ctx.starboard_entries.get(&message.id).map(|v| *v);
-        let content = &message.content;
-        let embed = format_starboard_embed(&message, stars);
-
-        if let Some(entry) = entry {
-            ctx.http
-                .update_message(starboard_channel_id, entry.starboard_message_id)
-                .content(Some(&content))
-                .embeds(Some(&[embed]))
-                .await
-                .or_raise(|| {
-                    AppError::new(ErrorKind::Discord, "Failed to update starboard message")
-                })?;
-        } else {
-            let mut attachments = Vec::new();
-            for (i, attachment) in message.attachments.iter().enumerate() {
-                let bytes = reqwest::get(&attachment.url)
-                    .await
-                    .or_raise(|| {
-                        AppError::new(ErrorKind::Internal, "Failed to download attachment")
-                    })?
-                    .bytes()
-                    .await
-                    .or_raise(|| {
-                        AppError::new(ErrorKind::Internal, "Failed to read attachment bytes")
-                    })?
-                    .to_vec();
-
-                attachments.push(Attachment {
-                    description: attachment.description.clone(),
-                    file: bytes,
-                    filename: attachment.filename.clone(),
-                    id: i as u64,
-                });
-            }
-
-            let starboard_msg: Message = ctx
-                .http
-                .create_message(starboard_channel_id)
-                .content(&content)
-                .embeds(&[embed])
-                .attachments(&attachments)
-                .await
-                .or_raise(|| {
-                    AppError::new(ErrorKind::Discord, "Failed to create starboard message")
-                })?
-                .model()
-                .await
-                .or_raise(|| {
-                    AppError::new(
-                        ErrorKind::Internal,
-                        "Failed to parse starboard message response",
-                    )
-                })?;
-
-            ctx.starboard_entries.insert(
-                message.id,
-                StarboardEntry {
-                    starboard_message_id: starboard_msg.id,
-                },
-            );
-        }
-    }
-
-    Ok(())
 }
 
-/// Handles a reaction being removed from a message.
-pub async fn handle_reaction_remove(ctx: Arc<BotContext>, reaction: ReactionRemove) -> Result<()> {
-    match &reaction.emoji {
-        EmojiReactionType::Unicode { name } if name == "⭐" => {}
-        _ => return Ok(()),
-    }
-
-    let guild_id = reaction
-        .guild_id
-        .ok_or_raise(|| AppError::new(ErrorKind::Discord, "Starboard only works in guilds"))?;
-
-    let entry = ctx.starboard_entries.get(&reaction.message_id).map(|v| *v);
-    let entry = match entry {
-        Some(e) => e,
-        None => return Ok(()),
-    };
-
-    let message: Message = ctx
-        .http
-        .message(reaction.channel_id, reaction.message_id)
-        .await
-        .or_raise(|| {
-            AppError::new(
-                ErrorKind::Discord,
-                format!("Failed to fetch message {}", reaction.message_id),
-            )
-        })?
-        .model()
-        .await
-        .or_raise(|| AppError::new(ErrorKind::Internal, "Failed to parse message response"))?;
-
-    let stars = message
-        .reactions
-        .iter()
-        .find(|r| match &r.emoji {
-            EmojiReactionType::Unicode { name } => name == "⭐",
-            _ => false,
-        })
-        .map(|r| r.count)
-        .unwrap_or(0);
-
-    let starboard_channel_id = find_starboard_channel(&ctx, guild_id)?;
-
-    if stars < 3 {
-        ctx.http
-            .delete_message(starboard_channel_id, entry.starboard_message_id)
-            .await
-            .or_raise(|| AppError::new(ErrorKind::Discord, "Failed to delete starboard message"))?;
-
-        ctx.starboard_entries.remove(&reaction.message_id);
-    } else {
-        let content = &message.content;
-        let embed = format_starboard_embed(&message, stars);
-
-        ctx.http
-            .update_message(starboard_channel_id, entry.starboard_message_id)
-            .content(Some(&content))
-            .embeds(Some(&[embed]))
-            .await
-            .or_raise(|| AppError::new(ErrorKind::Discord, "Failed to update starboard message"))?;
-    }
-
-    Ok(())
-}
-
-/// Finds the ID of a channel named "starboard" in the given guild.
-pub fn find_starboard_channel(
+/// Finds the ID of the channel named "starboard" in the given guild.
+/// Results are cached on the bot context.
+pub async fn find_starboard_channel(
     ctx: &BotContext,
+    fluxer: &Context,
     guild_id: Id<GuildMarker>,
 ) -> Result<Id<ChannelMarker>> {
-    let channels = ctx.cache.guild_channels(guild_id).ok_or_raise(|| {
-        AppError::new(
-            ErrorKind::Discord,
-            format!("Guild {} channels not found in cache", guild_id),
-        )
-    })?;
-
-    for channel_id in channels.iter() {
-        if let Some(channel) = ctx.cache.channel(*channel_id) {
-            if channel.name.as_deref() == Some("starboard") {
-                return Ok(channel.id);
-            }
-        }
+    if let Some(cached) = ctx.starboard_channels.get(&guild_id) {
+        return Ok(*cached);
     }
 
-    exn::bail!(AppError::new(
-        ErrorKind::Discord,
-        format!("No channel named 'starboard' found in guild {}", guild_id)
-    ))
+    let channels = fluxer
+        .get_http_client()
+        .execute(ListGuildChannels { guild_id })
+        .await
+        .or_raise(|| {
+            AppError::new(
+                ErrorKind::Fluxer,
+                format!("Failed to list channels of guild {guild_id}"),
+            )
+        })?;
+
+    let channel = channels
+        .iter()
+        .find(|c| {
+            c.name.as_deref() == Some(STARBOARD_CHANNEL_NAME)
+                && matches!(
+                    c.r#type,
+                    ChannelType::GuildText | ChannelType::GuildAnnouncement
+                )
+        })
+        .ok_or_else(|| {
+            AppError::new(
+                ErrorKind::Fluxer,
+                format!("No channel named '{STARBOARD_CHANNEL_NAME}' found in guild {guild_id}"),
+            )
+        })?;
+
+    ctx.starboard_channels.insert(guild_id, channel.id);
+    Ok(channel.id)
 }
 
 /// Formats the original message into an embed for the starboard.
-pub fn format_starboard_embed(message: &Message, stars: u64) -> Embed {
-    let mut builder = EmbedBuilder::new().color(0xFF_D7_00); // Gold
+fn format_starboard_embed(ctx: &BotContext, message: &Message, stars: u32) -> RichEmbed {
+    let author = &message.author;
 
-    let mut author_builder = EmbedAuthorBuilder::new(message.author.name.clone());
-    if let Some(avatar) = message.author.avatar {
-        let url = format!(
-            "https://cdn.discordapp.com/avatars/{}/{}.png",
-            message.author.id, avatar
-        );
-        if let Ok(src) = ImageSource::url(url) {
-            author_builder = author_builder.icon_url(src);
-        }
+    // NOTE: The `icon_url` setter on bon builders returns a distinct type, so
+    // the avatar-less and avatar-present variants are built separately.
+    let author = match avatar_url(&ctx.instance_root, author) {
+        Some(url) => EmbedAuthorInput::builder()
+            .name(display_name(author))
+            .icon_url(url)
+            .build(),
+        None => EmbedAuthorInput::builder()
+            .name(display_name(author))
+            .build(),
+    };
+
+    // Link to the original message on the Fluxer web app.
+    // NOTE: the exact message URL layout is an assumption — verify against a
+    // real Fluxer instance (see port notes).
+    let link = format!(
+        "{}/channels/{channel_id}/{channel_id}/{message_id}",
+        ctx.instance_root,
+        channel_id = message.channel_id,
+        message_id = message.id
+    );
+
+    RichEmbed::builder()
+        .color(0xFF_D7_00_u32) // Gold
+        .author(author)
+        .title(format!("{STAR} {stars}"))
+        .description(link)
+        .build()
+}
+
+/// Creates or updates the starboard entry for a message that crossed the
+/// star threshold.
+async fn upsert_starboard_entry(
+    ctx: &BotContext,
+    fluxer: &Context,
+    guild_id: Id<GuildMarker>,
+    message: &Message,
+    stars: u32,
+) -> Result<()> {
+    let embed = format_starboard_embed(ctx, message, stars);
+
+    if let Some(entry) = ctx.starboard_entries.get(&message.id) {
+        let entry = *entry;
+        fluxer
+            .get_http_client()
+            .execute(EditMessage {
+                channel_id: entry.channel_id,
+                message_id: entry.message_id,
+                body: EditMessageBody::builder()
+                    .content(message.content.clone())
+                    .embeds(vec![embed])
+                    .build(),
+            })
+            .await
+            .or_raise(|| {
+                AppError::new(ErrorKind::Fluxer, "Failed to update the starboard message")
+            })?;
+        return Ok(());
     }
 
-    let guild_id_str = message
+    let starboard_channel_id = find_starboard_channel(ctx, fluxer, guild_id).await?;
+
+    let sent = fluxer
+        .get_http_client()
+        .execute(CreateMessage {
+            channel_id: starboard_channel_id,
+            message: CreateMessageBody::builder()
+                .content(message.content.clone())
+                .embeds(vec![embed])
+                .build(),
+        })
+        .await
+        .or_raise(|| AppError::new(ErrorKind::Fluxer, "Failed to create the starboard message"))?;
+
+    ctx.starboard_entries.insert(
+        message.id,
+        StarboardEntry {
+            channel_id: starboard_channel_id,
+            message_id: sent.id,
+        },
+    );
+
+    Ok(())
+}
+
+/// Handles a star reaction being added to a message.
+pub async fn handle_reaction_add(
+    ctx: Arc<BotContext>,
+    fluxer: &Context,
+    event: &CachedMessageReactionAdd,
+) -> Result<()> {
+    if !is_star(&event.emoji) {
+        return Ok(());
+    }
+
+    let guild_id = event
         .guild_id
-        .map(|id| id.to_string())
-        .unwrap_or_else(|| "@me".to_string());
+        .ok_or_else(|| AppError::new(ErrorKind::Fluxer, "Starboard only works in guilds"))?;
 
-    builder = builder
-        .author(author_builder.build())
-        .title(format!("⭐ {}", stars))
-        .description(format!(
-            "https://discord.com/channels/{}/{}/{}",
-            guild_id_str, message.channel_id, message.id
-        ));
+    // Prevent starboarding messages in the starboard channel itself.
+    let starboard_channel_id = find_starboard_channel(&ctx, fluxer, guild_id).await?;
+    if event.channel_id == starboard_channel_id {
+        return Ok(());
+    }
 
-    builder.build()
+    let message = get_message(fluxer, event.channel_id, event.message_id).await?;
+
+    let stars = star_count(&message);
+    if stars >= STAR_THRESHOLD {
+        upsert_starboard_entry(&ctx, fluxer, guild_id, &message, stars).await?;
+    }
+
+    Ok(())
+}
+
+/// Handles a star reaction being removed from a message.
+pub async fn handle_reaction_remove(
+    ctx: Arc<BotContext>,
+    fluxer: &Context,
+    event: &CachedMessageReactionRemove,
+) -> Result<()> {
+    if !is_star(&event.emoji) {
+        return Ok(());
+    }
+
+    let Some(entry) = ctx.starboard_entries.get(&event.message_id).map(|v| *v) else {
+        return Ok(());
+    };
+
+    let message = get_message(fluxer, event.channel_id, event.message_id).await?;
+    let stars = star_count(&message);
+
+    if stars < STAR_THRESHOLD {
+        fluxer
+            .get_http_client()
+            .execute(DeleteMessage {
+                channel_id: entry.channel_id,
+                message_id: entry.message_id,
+            })
+            .await
+            .or_raise(|| {
+                AppError::new(ErrorKind::Fluxer, "Failed to delete the starboard message")
+            })?;
+
+        ctx.starboard_entries.remove(&event.message_id);
+    } else {
+        let embed = format_starboard_embed(&ctx, &message, stars);
+        fluxer
+            .get_http_client()
+            .execute(EditMessage {
+                channel_id: entry.channel_id,
+                message_id: entry.message_id,
+                body: EditMessageBody::builder()
+                    .content(message.content.clone())
+                    .embeds(vec![embed])
+                    .build(),
+            })
+            .await
+            .or_raise(|| {
+                AppError::new(ErrorKind::Fluxer, "Failed to update the starboard message")
+            })?;
+    }
+
+    Ok(())
 }
