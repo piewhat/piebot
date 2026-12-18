@@ -1,0 +1,10 @@
+# Keep the Docker build context minimal and reproducible: none of these are
+# needed to build, and copying them into the context would bloat the layers or
+# embed local-machine state / secrets (unlike git, docker COPY does not respect
+# .gitignore).
+.git
+.gitignore
+target
+.build-deps
+.env
+.env.example
