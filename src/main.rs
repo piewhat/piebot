@@ -88,7 +88,21 @@ async fn run() -> Result<()> {
         user_id,
         instance_root,
     };
-    let services = Services::new(db);
+
+    // The music server (NodeLink). Optional: without it the music commands
+    // reply "Music is not configured on this bot."
+    let nodelink = std::env::var("NODELINK_URL").ok().map(|url| {
+        let password = std::env::var("NODELINK_PASSWORD").unwrap_or_default();
+        if password.is_empty() {
+            tracing::warn!("NODELINK_PASSWORD is not set; NodeLink calls will be rejected.");
+        }
+        crate::voice::nodelink::NodeLinkClient::new(url, password)
+    });
+    if nodelink.is_none() {
+        info!("NODELINK_URL is not set; music playback is disabled.");
+    }
+
+    let services = Services::new(db, nodelink);
     let ctx = Arc::new(BotContext::new(config, services));
 
     let handler = commands::Handler {

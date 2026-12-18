@@ -13,9 +13,10 @@ mod wisdom;
 
 use fluxer_neptunium::{
     cached_payload::{
-        CachedMessageCreate, CachedMessageReactionAdd, CachedMessageReactionRemove, CachedReady,
+        CachedGuildCreate, CachedMessageCreate, CachedMessageReactionAdd,
+        CachedMessageReactionRemove, CachedReady,
     },
-    model::id::Id,
+    model::{gateway::payload::incoming::GuildDelete, id::Id},
     prelude::*,
 };
 
@@ -55,6 +56,42 @@ impl EventHandler for Handler {
         // (the supervisor keeps the first context it sees).
         self.ctx.services.voice.capture_context(ctx);
         self.ctx.services.voice.voice_server_update(event);
+        Ok(())
+    }
+
+    async fn on_voice_state_update(
+        &self,
+        _ctx: Context,
+        event: Arc<fluxer_neptunium::model::gateway::payload::incoming::VoiceStateUpdateIncoming>,
+    ) -> std::result::Result<(), EventError> {
+        // Track who is in which voice channel, so `!join` with no target can
+        // resolve the caller's current channel without a REST round-trip.
+        self.ctx.services.voice_states.voice_state_update(&event);
+        Ok(())
+    }
+
+    async fn on_guild_create(
+        &self,
+        _ctx: Context,
+        event: Arc<CachedGuildCreate>,
+    ) -> std::result::Result<(), EventError> {
+        // Seed the guild's voice occupancy from the snapshot so `!join`
+        // resolves users who were already in voice before the bot connected.
+        self.ctx
+            .services
+            .voice_states
+            .guild_snapshot(event.id, &event.voice_states);
+        Ok(())
+    }
+
+    async fn on_guild_delete(
+        &self,
+        _ctx: Context,
+        event: Arc<GuildDelete>,
+    ) -> std::result::Result<(), EventError> {
+        // Drop the guild's tracked voice states so a re-added guild starts
+        // fresh instead of resolving to dead channels.
+        self.ctx.services.voice_states.clear_guild(event.id);
         Ok(())
     }
 
@@ -149,11 +186,22 @@ impl Handler {
                 remove::handle(self.ctx.as_ref(), fluxer, message, guild_id, args).await
             }
             parse::Command::Join(args) => {
-                voice::handle_join(self.ctx.as_ref(), fluxer, message, guild_id, args.target)
-                    .await
+                voice::handle_join(self.ctx.as_ref(), fluxer, message, guild_id, args.target).await
             }
             parse::Command::Leave => {
                 voice::handle_leave(self.ctx.as_ref(), fluxer, message, guild_id).await
+            }
+            parse::Command::Play(args) => {
+                voice::handle_play(self.ctx.as_ref(), fluxer, message, guild_id, args.query).await
+            }
+            parse::Command::Skip => {
+                voice::handle_skip(self.ctx.as_ref(), fluxer, message, guild_id).await
+            }
+            parse::Command::Stop => {
+                voice::handle_stop(self.ctx.as_ref(), fluxer, message, guild_id).await
+            }
+            parse::Command::Queue => {
+                voice::handle_queue(self.ctx.as_ref(), fluxer, message, guild_id).await
             }
             parse::Command::Help(topic) => {
                 help::handle(fluxer, message, &self.ctx.config.prefix, topic.as_deref()).await
