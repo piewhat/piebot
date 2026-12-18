@@ -8,6 +8,7 @@ mod listing;
 mod parse;
 mod ping;
 mod remove;
+mod voice;
 mod wisdom;
 
 use fluxer_neptunium::{
@@ -29,7 +30,7 @@ pub struct Handler {
 impl EventHandler for Handler {
     async fn on_ready(
         &self,
-        _ctx: Context,
+        ctx: Context,
         event: Arc<CachedReady>,
     ) -> std::result::Result<(), EventError> {
         let user = event.user.load();
@@ -39,6 +40,21 @@ impl EventHandler for Handler {
             user.id,
             self.ctx.config.prefix
         );
+        // The voice supervisor needs a gateway context to send op 4; capture
+        // it at the earliest opportunity (the first capture wins).
+        self.ctx.services.voice.capture_context(ctx);
+        Ok(())
+    }
+
+    async fn on_voice_server_update(
+        &self,
+        ctx: Context,
+        event: Arc<fluxer_neptunium::model::gateway::payload::incoming::VoiceServerUpdate>,
+    ) -> std::result::Result<(), EventError> {
+        // Capture too, in case a grant arrives before READY finished wiring
+        // (the supervisor keeps the first context it sees).
+        self.ctx.services.voice.capture_context(ctx);
+        self.ctx.services.voice.voice_server_update(event);
         Ok(())
     }
 
@@ -49,6 +65,10 @@ impl EventHandler for Handler {
     ) -> std::result::Result<(), EventError> {
         let message = event.message.load();
         let author = message.author.load();
+
+        // Keep the voice supervisor's context fresh on every message (the
+        // first capture wins, so this is a cheap no-op after READY).
+        self.ctx.services.voice.capture_context(ctx.clone());
 
         // Ignore bots (including ourselves) to avoid command loops.
         if author.bot || author.id == self.ctx.config.user_id {
@@ -127,6 +147,13 @@ impl Handler {
             }
             parse::Command::Remove(args) => {
                 remove::handle(self.ctx.as_ref(), fluxer, message, guild_id, args).await
+            }
+            parse::Command::Join(args) => {
+                voice::handle_join(self.ctx.as_ref(), fluxer, message, guild_id, args.target)
+                    .await
+            }
+            parse::Command::Leave => {
+                voice::handle_leave(self.ctx.as_ref(), fluxer, message, guild_id).await
             }
             parse::Command::Help(topic) => {
                 help::handle(fluxer, message, &self.ctx.config.prefix, topic.as_deref()).await

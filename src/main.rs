@@ -5,6 +5,7 @@ mod context;
 mod error;
 mod ids;
 mod starboard;
+mod voice;
 
 use std::sync::Arc;
 

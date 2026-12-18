@@ -20,6 +20,10 @@ pub enum Command {
     Add(AddArgs),
     /// `!remove wisdom <phrase>` or `!remove quote <name>`
     Remove(RemoveArgs),
+    /// `!join [voice channel]`
+    Join(JoinArgs),
+    /// `!leave`
+    Leave,
     /// `!help [command]`
     Help(Option<String>),
     /// An unrecognized command.
@@ -76,6 +80,15 @@ pub enum RemoveArgs {
     QuoteByNumber { number: u32 },
     /// An unknown subcommand (e.g. `!remove foobar`).
     Unknown { kind: String },
+}
+
+/// Typed arguments for the `!join` command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JoinArgs {
+    /// What the user asked to join: a channel mention (`<#123>`) or a raw
+    /// channel ID. `None` means no target was given (the handler replies with
+    /// usage help; resolving "my current voice channel" is deferred).
+    pub target: Option<String>,
 }
 
 /// The subcommand kind of `!add` / `!remove`.
@@ -158,6 +171,22 @@ pub const COMMANDS: &[CommandInfo] = &[
                   the current ordered list, so list again if entries changed.",
     },
     CommandInfo {
+        name: "join",
+        description: "Join one of the server's voice channels.",
+        usage: "!join <#voice-channel> or !join <voice-channel-id>",
+        details: "Joins the voice channel given as a channel mention (`!join <#123>`) or a \n\
+                  channel ID (`!join 123456789012345678`). Channel names are not supported \n\
+                  yet; without an argument the bot replies with usage help. The bot joins \n\
+                  and stays connected until `!leave`.\n\
+                  Example: `!join <#1427764813854588940>`",
+    },
+    CommandInfo {
+        name: "leave",
+        description: "Leave the current voice channel.",
+        usage: "!leave",
+        details: "Disconnects the bot from the voice channel it is currently in.",
+    },
+    CommandInfo {
         name: "help",
         description: "Show this help message.",
         usage: "!help [command]",
@@ -185,6 +214,10 @@ pub fn parse(input: &str) -> Command {
         }),
         "add" => Command::Add(parse_add_args(args)),
         "remove" => Command::Remove(parse_remove_args(args)),
+        "join" => Command::Join(JoinArgs {
+            target: args.next().map(str::to_string),
+        }),
+        "leave" => Command::Leave,
         "help" => Command::Help(args.next().map(str::to_string)),
         _ => Command::Unknown(name),
     }
@@ -497,6 +530,35 @@ mod tests {
     }
 
     #[test]
+    fn parses_join() {
+        assert_eq!(parse("join"), Command::Join(JoinArgs { target: None }));
+        assert_eq!(
+            parse("join #music"),
+            Command::Join(JoinArgs {
+                target: Some("#music".to_string())
+            })
+        );
+        assert_eq!(
+            parse("join <#123456789012345678>"),
+            Command::Join(JoinArgs {
+                target: Some("<#123456789012345678>".to_string())
+            })
+        );
+        assert_eq!(
+            parse("join 123456789012345678"),
+            Command::Join(JoinArgs {
+                target: Some("123456789012345678".to_string())
+            })
+        );
+    }
+
+    #[test]
+    fn parses_leave() {
+        assert_eq!(parse("leave"), Command::Leave);
+        assert_eq!(parse("leave now"), Command::Leave);
+    }
+
+    #[test]
     fn registry_has_all_commands() {
         let names: Vec<_> = COMMANDS.iter().map(|c| c.name).collect();
         assert!(names.contains(&"ping"));
@@ -504,6 +566,8 @@ mod tests {
         assert!(names.contains(&"wisdom"));
         assert!(names.contains(&"add"));
         assert!(names.contains(&"remove"));
+        assert!(names.contains(&"join"));
+        assert!(names.contains(&"leave"));
         assert!(names.contains(&"help"));
     }
 }
