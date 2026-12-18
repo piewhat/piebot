@@ -83,6 +83,7 @@ use tracing::{debug, info, warn};
 use crate::{
     error::{AppError, Result},
     voice::{
+        livekit_connect::LiveKitConnectConfig,
         nodelink::{NodeLinkClient, normalize_identifier},
         queue::{GuildQueue, QueuedTrack, decode_load_result, format_duration},
     },
@@ -199,7 +200,7 @@ impl VoiceSessionManager {
     /// `nodelink` is `None` when music is not configured; the music
     /// commands then reply "Music is not configured on this bot."
     #[must_use]
-    pub fn spawn(nodelink: Option<NodeLinkClient>) -> Self {
+    pub fn spawn(nodelink: Option<NodeLinkClient>, livekit: LiveKitConnectConfig) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
         // The loop keeps a clone of the sender so pump tasks can report
         // track-end back through the same channel.
@@ -208,7 +209,7 @@ impl VoiceSessionManager {
             // A panic here only kills music, not the bot: the task boundary
             // catches it. The manager handle degrades gracefully (its sends
             // start failing).
-            supervisor_loop(rx, nodelink, loop_tx).await;
+            supervisor_loop(rx, nodelink, livekit, loop_tx).await;
         });
         Self { tx }
     }
@@ -390,6 +391,9 @@ struct Supervisor {
     ctx: Option<Context>,
     /// The NodeLink client, if music is configured.
     nodelink: Option<NodeLinkClient>,
+    /// How to pick the LiveKit endpoint/credential (grant vs. `LIVEKIT_URL`
+    /// override).
+    livekit: LiveKitConnectConfig,
     /// The sender the pump tasks report track-end through.
     tx: mpsc::UnboundedSender<SupervisorCommand>,
     /// The live session, if any. This increment supports one guild at a time.
@@ -413,11 +417,13 @@ struct Supervisor {
 async fn supervisor_loop(
     mut rx: mpsc::UnboundedReceiver<SupervisorCommand>,
     nodelink: Option<NodeLinkClient>,
+    livekit: LiveKitConnectConfig,
     tx: mpsc::UnboundedSender<SupervisorCommand>,
 ) {
     let mut state = Supervisor {
         ctx: None,
         nodelink,
+        livekit,
         tx,
         session: None,
         guild_id: None,
@@ -586,7 +592,7 @@ async fn handle_voice_server_update(state: &mut Supervisor, event: Arc<VoiceServ
         return;
     }
 
-    match connect_room(&event).await {
+    match connect_room(&event, &state.livekit).await {
         Ok(live) => {
             let channel_id = state.pending.as_ref().map(|p| p.channel_id);
             let reply = state.pending_reply.take();
@@ -907,14 +913,60 @@ struct LiveRoom {
     source: NativeAudioSource,
 }
 
-/// Connects to the LiveKit endpoint from the grant and publishes the audio
-/// track, returning the connected room (the caller spawns the pump).
-async fn connect_room(event: &VoiceServerUpdate) -> std::result::Result<LiveRoom, AppError> {
-    info!(endpoint = %event.endpoint, "Connecting to LiveKit");
+/// Connects to the LiveKit endpoint from the grant (or the operator's
+/// `LIVEKIT_URL` override — see [`LiveKitConnectConfig`]) and publishes the
+/// audio track, returning the connected room (the caller spawns the pump).
+async fn connect_room(
+    event: &VoiceServerUpdate,
+    config: &LiveKitConnectConfig,
+) -> std::result::Result<LiveRoom, AppError> {
+    let resolved = config.resolve(&event.endpoint, &event.token);
 
-    let (room, _events) = Room::connect(&event.endpoint, &event.token, RoomOptions::default())
+    // Token precedence: self-minted (when LIVEKIT_API_KEY/SECRET are set) >
+    // the gateway grant token.
+    let token = match resolved.minted {
+        Some(creds) => {
+            info!(
+                url = resolved.url,
+                "Minting a LiveKit join token from LIVEKIT_API_KEY/SECRET"
+            );
+            livekit_token::AccessToken::with_api_key(&creds.api_key, &creds.api_secret)
+                .with_identity("piebot")
+                .with_grants(livekit_token::VideoGrants {
+                    room_join: true,
+                    room: "*".to_string(),
+                    ..Default::default()
+                })
+                .to_jwt()
+                .map_err(|err| {
+                    AppError::config(format!("Failed to mint a LiveKit join token: {err}"))
+                })?
+        }
+        None => resolved.token.unwrap_or_default().to_string(),
+    };
+
+    info!(
+        endpoint = resolved.url,
+        url_source = resolved.source.as_str(),
+        "Connecting to LiveKit"
+    );
+
+    // Single peer connection is disabled deliberately: the SDK default
+    // (single PC for both publish and subscribe) was implicated in
+    // `wait_pc_connection timed out` against some servers; dual peer
+    // connections are the classic, best-tested negotiation path.
+    let mut room_options = RoomOptions::default();
+    room_options.single_peer_connection = false;
+
+    let (room, _events) = Room::connect(resolved.url, &token, room_options)
         .await
-        .map_err(|err| AppError::internal(format!("LiveKit connect failed: {err}")))?;
+        .map_err(|err| {
+            AppError::internal(format!(
+                "LiveKit connect failed: {err} (endpoint: {}, source: {})",
+                resolved.url,
+                resolved.source.as_str()
+            ))
+        })?;
 
     // Create the audio source and publish it. Every pump (tone or music)
     // captures frames into this source.
