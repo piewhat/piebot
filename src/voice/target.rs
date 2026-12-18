@@ -28,12 +28,18 @@ mod tests {
 
     #[test]
     fn parses_mention() {
-        assert_eq!(parse_channel_target("<#123456789012345678>"), Some(123456789012345678));
+        assert_eq!(
+            parse_channel_target("<#123456789012345678>"),
+            Some(123456789012345678)
+        );
     }
 
     #[test]
     fn parses_bare_id() {
-        assert_eq!(parse_channel_target("123456789012345678"), Some(123456789012345678));
+        assert_eq!(
+            parse_channel_target("123456789012345678"),
+            Some(123456789012345678)
+        );
     }
 
     #[test]

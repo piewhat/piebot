@@ -24,6 +24,14 @@ pub enum Command {
     Join(JoinArgs),
     /// `!leave`
     Leave,
+    /// `!play <query|url>`
+    Play(PlayArgs),
+    /// `!skip`
+    Skip,
+    /// `!stop`
+    Stop,
+    /// `!queue`
+    Queue,
     /// `!help [command]`
     Help(Option<String>),
     /// An unrecognized command.
@@ -85,10 +93,18 @@ pub enum RemoveArgs {
 /// Typed arguments for the `!join` command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JoinArgs {
-    /// What the user asked to join: a channel mention (`<#123>`) or a raw
-    /// channel ID. `None` means no target was given (the handler replies with
-    /// usage help; resolving "my current voice channel" is deferred).
+    /// What the user asked to join: a channel mention (`<#123>`), a raw
+    /// channel ID, or `None` for "join the channel I am in right now" (the
+    /// handler resolves that from the voice-state registry).
     pub target: Option<String>,
+}
+
+/// Typed arguments for the `!play` command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlayArgs {
+    /// The search query or media URL (`ytsearch:`-prefixed by the client
+    /// when it is not a URL).
+    pub query: String,
 }
 
 /// The subcommand kind of `!add` / `!remove`.
@@ -173,11 +189,12 @@ pub const COMMANDS: &[CommandInfo] = &[
     CommandInfo {
         name: "join",
         description: "Join one of the server's voice channels.",
-        usage: "!join <#voice-channel> or !join <voice-channel-id>",
+        usage: "!join [#voice-channel] or !join <voice-channel-id>",
         details: "Joins the voice channel given as a channel mention (`!join <#123>`) or a \n\
                   channel ID (`!join 123456789012345678`). Channel names are not supported \n\
-                  yet; without an argument the bot replies with usage help. The bot joins \n\
-                  and stays connected until `!leave`.\n\
+                  yet. With no argument the bot joins the voice channel you are in right now \n\
+                  (so join one first, then run `!join` again). The bot joins and stays \n\
+                  connected until `!leave`.\n\
                   Example: `!join <#1427764813854588940>`",
     },
     CommandInfo {
@@ -185,6 +202,35 @@ pub const COMMANDS: &[CommandInfo] = &[
         description: "Leave the current voice channel.",
         usage: "!leave",
         details: "Disconnects the bot from the voice channel it is currently in.",
+    },
+    CommandInfo {
+        name: "play",
+        description: "Play a song or playlist from the music server.",
+        usage: "!play <query or URL>",
+        details: "Searches the music server for the query and plays the top result, or plays \n\
+                  a media URL directly (YouTube, SoundCloud, ...). The bot must be in a voice \n\
+                  channel (`!join`). Additional `!play` calls queue behind the current track.\n\
+                  Example: `!play never gonna give you up`",
+    },
+    CommandInfo {
+        name: "skip",
+        description: "Skip the current track.",
+        usage: "!skip",
+        details: "Ends the current track and plays the next one in the queue (or falls back \n\
+                  to the idle tone if the queue is empty).",
+    },
+    CommandInfo {
+        name: "stop",
+        description: "Stop playback and clear the queue.",
+        usage: "!stop",
+        details: "Stops the current track and removes every queued track. The bot stays in \n\
+                  the voice channel (playing the idle tone) until `!leave` or a new `!play`.",
+    },
+    CommandInfo {
+        name: "queue",
+        description: "Show the current track and the queue.",
+        usage: "!queue",
+        details: "Lists what is playing right now and the tracks queued behind it.",
     },
     CommandInfo {
         name: "help",
@@ -218,6 +264,12 @@ pub fn parse(input: &str) -> Command {
             target: args.next().map(str::to_string),
         }),
         "leave" => Command::Leave,
+        "play" => Command::Play(PlayArgs {
+            query: args.rest().to_string(),
+        }),
+        "skip" => Command::Skip,
+        "stop" => Command::Stop,
+        "queue" => Command::Queue,
         "help" => Command::Help(args.next().map(str::to_string)),
         _ => Command::Unknown(name),
     }
@@ -559,6 +611,38 @@ mod tests {
     }
 
     #[test]
+    fn parses_play() {
+        assert_eq!(
+            parse("play never gonna give you up"),
+            Command::Play(PlayArgs {
+                query: "never gonna give you up".to_string()
+            })
+        );
+        assert_eq!(
+            parse("play https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
+            Command::Play(PlayArgs {
+                query: "https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_string()
+            })
+        );
+        // No query: the handler replies with usage help.
+        assert_eq!(
+            parse("play"),
+            Command::Play(PlayArgs {
+                query: String::new()
+            })
+        );
+    }
+
+    #[test]
+    fn parses_skip_stop_queue() {
+        assert_eq!(parse("skip"), Command::Skip);
+        assert_eq!(parse("stop"), Command::Stop);
+        assert_eq!(parse("queue"), Command::Queue);
+        // Trailing junk is ignored (the commands take no arguments).
+        assert_eq!(parse("skip now"), Command::Skip);
+    }
+
+    #[test]
     fn registry_has_all_commands() {
         let names: Vec<_> = COMMANDS.iter().map(|c| c.name).collect();
         assert!(names.contains(&"ping"));
@@ -568,6 +652,10 @@ mod tests {
         assert!(names.contains(&"remove"));
         assert!(names.contains(&"join"));
         assert!(names.contains(&"leave"));
+        assert!(names.contains(&"play"));
+        assert!(names.contains(&"skip"));
+        assert!(names.contains(&"stop"));
+        assert!(names.contains(&"queue"));
         assert!(names.contains(&"help"));
     }
 }

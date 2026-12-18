@@ -16,9 +16,12 @@
 //! 4. Leaving sends op 4 again with `channel_id: None` plus the
 //!    `connection_id`; the LiveKit room is closed independently.
 //!
-//! `!join <voice channel>` in this increment performs steps 1–3 and publishes
-//! a generated test tone, then waits for `!leave` for step 4. Music playback
-//! (NodeLink → PCM pump) builds on the same scaffolding.
+//! `!join <voice channel>` performs steps 1–3; `!play` then streams music
+//! from a NodeLink (Lavalink-compatible) server into the published track.
+//! NodeLink's REST API is stateless for our needs (`loadtracks` resolves a
+//! query or URL into encoded track objects; `loadstream` streams the track's
+//! raw PCM — 48 kHz stereo s16le), so the bot owns the queue: track end is
+//! stream EOF, after which the queue advances or the idle tone takes over.
 //!
 //! # E2EE spike note
 //!
@@ -31,8 +34,11 @@
 //! first thing to revisit: parse the raw gateway payload for the key and pass
 //! it to `RoomOptions::encryption`. Leaving a hook here rather than guessing.
 
+pub mod nodelink;
+pub mod queue;
 mod session;
 pub mod target;
+pub mod voice_states;
 
 pub use session::VoiceSessionManager;
 

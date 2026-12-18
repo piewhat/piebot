@@ -14,7 +14,7 @@ use fluxer_neptunium::{
     prelude::*,
 };
 
-use crate::base_url::BaseUrl;
+use crate::{base_url::BaseUrl, voice::nodelink::NodeLinkClient};
 
 /// Immutable configuration read from the environment at startup.
 #[derive(Debug, Clone)]
@@ -34,8 +34,12 @@ pub struct Services {
     pub db: sqlx::PgPool,
     /// Cached admin-check results, keyed by (guild, user).
     pub admin_cache: dashmap::DashMap<(Id<GuildMarker>, Id<UserMarker>), AdminCheck>,
-    /// The voice session supervisor, driving the LiveKit connection lifecycle.
+    /// The voice session supervisor, driving the LiveKit connection
+    /// lifecycle and music playback.
     pub voice: crate::voice::VoiceSessionManager,
+    /// Gateway voice-state tracking, used to resolve `!join` with no
+    /// target to the caller's current voice channel.
+    pub voice_states: crate::voice::voice_states::VoiceStateRegistry,
 }
 
 impl Services {
@@ -43,12 +47,15 @@ impl Services {
     ///
     /// The voice supervisor is spawned as a tokio task, so this must be
     /// called from a tokio runtime (it is: `main` is `#[tokio::main]`).
+    /// `nodelink` is `None` when the music server is not configured; the
+    /// music commands then reply "Music is not configured on this bot."
     #[must_use]
-    pub fn new(db: sqlx::PgPool) -> Self {
+    pub fn new(db: sqlx::PgPool, nodelink: Option<NodeLinkClient>) -> Self {
         Self {
             db,
             admin_cache: dashmap::DashMap::new(),
-            voice: crate::voice::VoiceSessionManager::spawn(),
+            voice: crate::voice::VoiceSessionManager::spawn(nodelink),
+            voice_states: crate::voice::voice_states::VoiceStateRegistry::new(),
         }
     }
 }
