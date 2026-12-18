@@ -71,7 +71,7 @@ use fluxer_neptunium::{
 };
 use futures_util::StreamExt;
 use livekit::{
-    prelude::{LocalAudioTrack, LocalTrack, Room, RoomOptions, TrackPublishOptions},
+    prelude::{LocalAudioTrack, LocalTrack, Room, RoomOptions, TrackPublishOptions, TrackSource},
     webrtc::{
         audio_frame::AudioFrame,
         audio_source::{AudioSourceOptions, RtcAudioSource, native::NativeAudioSource},
@@ -982,8 +982,15 @@ async fn connect_room(
     );
     let track =
         LocalAudioTrack::create_audio_track("piebot-audio", RtcAudioSource::Native(source.clone()));
+    // Publish explicitly as a microphone source: Fluxer grants voice
+    // permissions per participant channel permissions, and the SDK's
+    // default source can come through as an unspecified kind.
+    let publish_options = TrackPublishOptions {
+        source: TrackSource::Microphone,
+        ..Default::default()
+    };
     room.local_participant()
-        .publish_track(LocalTrack::Audio(track), TrackPublishOptions::default())
+        .publish_track(LocalTrack::Audio(track), publish_options)
         .await
         .map_err(|err| AppError::internal(format!("Failed to publish the audio track: {err}")))?;
 
