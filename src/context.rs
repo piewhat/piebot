@@ -34,15 +34,21 @@ pub struct Services {
     pub db: sqlx::PgPool,
     /// Cached admin-check results, keyed by (guild, user).
     pub admin_cache: dashmap::DashMap<(Id<GuildMarker>, Id<UserMarker>), AdminCheck>,
+    /// The voice session supervisor, driving the LiveKit connection lifecycle.
+    pub voice: crate::voice::VoiceSessionManager,
 }
 
 impl Services {
     /// Creates the service bundle.
+    ///
+    /// The voice supervisor is spawned as a tokio task, so this must be
+    /// called from a tokio runtime (it is: `main` is `#[tokio::main]`).
     #[must_use]
     pub fn new(db: sqlx::PgPool) -> Self {
         Self {
             db,
             admin_cache: dashmap::DashMap::new(),
+            voice: crate::voice::VoiceSessionManager::spawn(),
         }
     }
 }

@@ -36,3 +36,32 @@ serde = { version = "1.0.228", features = ["derive"] }
 
 # TODO(phase-2): voice/music playback returns via a NodeLink -> LiveKit bridge.
 # The former twilight-lavalink implementation has been removed for the Fluxer port.
+
+# Phase 2: LiveKit media transport for voice. Publishing takes PCM (i16,
+# interleaved) via NativeAudioSource; the SDK encodes Opus internally. Raw
+# Opus passthrough is not documented for the Rust SDK and is out of scope.
+#
+# TLS provider note (same story as sqlx above): livekit's signaling stack
+# (livekit-net) depends on reqwest 0.12 / tokio-tungstenite 0.29, whose
+# rustls features are all provider-pinned to *ring* — even the
+# `rustls-tls-webpki-roots` variant hardcodes `__rustls-ring` in reqwest 0.12.
+# Since neptunium's reqwest 0.13 enables *aws-lc-rs* on the same unified
+# rustls crate, any livekit rustls flavor re-creates the two-provider startup
+# panic. So we take livekit's `native-tls` (OpenSSL 3.x, present on Debian 13)
+# for its websocket/HTTP signaling instead: rustls stays single-provider
+# (aws-lc-rs) across the rest of the graph, and `ring` drops out entirely.
+livekit = { version = "0.14", default-features = false, features = [
+    "native",
+    "native-tls",
+] }
+
+# webrtc-sys-build (a build-dependency of libwebrtc) hardcodes
+# reqwest 0.12 with `rustls-tls-native-roots`, which enables rustls' *ring*
+# provider on the same unified rustls crate as the aws-lc-rs provider used by
+# the rest of the graph — build-dependencies share feature unification, so
+# this re-creates the two-provider startup panic even though the runtime graph
+# is ring-free. Patched copy: same crate, but reqwest 0.12 defaults
+# (native-tls/OpenSSL, no rustls at all). Regenerate with:
+#   cargo vendor webrtc-sys-build@0.3.22  (or re-copy from the registry cache)
+[patch.crates-io]
+webrtc-sys-build = { path = "vendor/webrtc-sys-build" }
