@@ -34,6 +34,7 @@
 //! first thing to revisit: parse the raw gateway payload for the key and pass
 //! it to `RoomOptions::encryption`. Leaving a hook here rather than guessing.
 
+pub mod livekit_connect;
 pub mod nodelink;
 pub mod queue;
 mod session;

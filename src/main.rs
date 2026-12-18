@@ -102,7 +102,20 @@ async fn run() -> Result<()> {
         info!("NODELINK_URL is not set; music playback is disabled.");
     }
 
-    let services = Services::new(db, nodelink);
+    // Voice transport override: when set, the bot connects to the operator's
+    // LiveKit server (LIVEKIT_URL) instead of the endpoint from the Fluxer
+    // voice grant; with API credentials it mints its own join tokens.
+    let livekit_config = crate::voice::livekit_connect::LiveKitConnectConfig::from_env()
+        .map_err(AppError::config)?;
+    if let Some(url) = &livekit_config.url {
+        info!(
+            %url,
+            auth = if livekit_config.has_credentials() { "api key/secret" } else { "grant token" },
+            "LIVEKIT_URL is set; voice joins will use it instead of the gateway grant endpoint."
+        );
+    }
+
+    let services = Services::new(db, nodelink, livekit_config);
     let ctx = Arc::new(BotContext::new(config, services));
 
     let handler = commands::Handler {

@@ -14,7 +14,10 @@ use fluxer_neptunium::{
     prelude::*,
 };
 
-use crate::{base_url::BaseUrl, voice::nodelink::NodeLinkClient};
+use crate::{
+    base_url::BaseUrl,
+    voice::{livekit_connect::LiveKitConnectConfig, nodelink::NodeLinkClient},
+};
 
 /// Immutable configuration read from the environment at startup.
 #[derive(Debug, Clone)]
@@ -50,11 +53,15 @@ impl Services {
     /// `nodelink` is `None` when the music server is not configured; the
     /// music commands then reply "Music is not configured on this bot."
     #[must_use]
-    pub fn new(db: sqlx::PgPool, nodelink: Option<NodeLinkClient>) -> Self {
+    pub fn new(
+        db: sqlx::PgPool,
+        nodelink: Option<NodeLinkClient>,
+        livekit: LiveKitConnectConfig,
+    ) -> Self {
         Self {
             db,
             admin_cache: dashmap::DashMap::new(),
-            voice: crate::voice::VoiceSessionManager::spawn(nodelink),
+            voice: crate::voice::VoiceSessionManager::spawn(nodelink, livekit),
             voice_states: crate::voice::voice_states::VoiceStateRegistry::new(),
         }
     }

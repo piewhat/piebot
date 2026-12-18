@@ -64,6 +64,12 @@ livekit = { version = "0.14", default-features = false, features = [
     "native",
     "native-tls",
 ] }
+# JWT issuance for connecting to a *self-hosted* LiveKit server: when
+# LIVEKIT_API_KEY/LIVEKIT_API_SECRET are set, the bot mints its own join
+# token (the Fluxer gateway grant only works against Fluxer's relay).
+# Same crate the livekit SDK's own tests use; version kept in sync with
+# the one livekit 0.14 depends on.
+livekit-token = { version = "0.6", default-features = false }
 
 # webrtc-sys-build (a build-dependency of libwebrtc) hardcodes
 # reqwest 0.12 with `rustls-tls-native-roots`, which enables rustls' *ring*
