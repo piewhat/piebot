@@ -4,25 +4,35 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-# Fluxer API access via neptunium (the fluxer-neptunium project).
-# Default features (rustls + webpki-roots, cache statistics) are kept.
-fluxer-neptunium = "0.10"
+# Fluxer API access via neptunium (the fluxer-neptunium project). Its
+# `webpki-roots` and `cache-statistics` defaults are kept, but its default
+# `rustls` feature is DROPPED in favor of `native-tls`: fluxer-neptunium
+# depends on reqwest 0.13 whose `rustls` feature hard-enables aws-lc-rs
+# (aws-lc-sys compiles C with clang natively — it failed in Docker). With
+# native-tls, neptunium's HTTP (reqwest), gateway websocket
+# (tokio-tungstenite), and cache all use OpenSSL 3.x (present on Debian 13),
+# and no rustls provider feature is enabled anywhere in the graph — so
+# aws-lc-sys leaves the dependency tree entirely.
+fluxer-neptunium = { version = "0.10", default-features = false, features = [
+    "webpki-roots",
+    "cache-statistics",
+    "native-tls",
+] }
 exn = "0.3"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 futures-util = "0.3"
 urlencoding = "2"
-# TLS provider note: `runtime-tokio-rustls` would pull sqlx-core's ring-based
-# rustls connector, while reqwest (0.13 default-tls) and fluxer-neptunium both
-# enable rustls' aws-lc-rs provider. Feature unification then enables TWO
-# crypto providers on the single rustls crate, which panics at startup with
-# "Could not automatically determine the process-level CryptoProvider".
-# `tls-rustls-aws-lc-rs` is sqlx's opt-in provider-matched alternative, so
-# exactly one provider (aws-lc-rs) is enabled across the whole graph.
+# TLS provider note: sqlx uses the ring-based rustls connector
+# (`tls-rustls-ring`); it is the only rustls in the graph (see the
+# neptunium native-tls note above), so ring is the single crypto provider
+# and there is no provider ambiguity. sqlx's alternative `tls-rustls-aws-lc-rs`
+# was tried first; aws-lc-sys's native build then failed in Docker — ring
+# needs no cmake/nasm/perl and builds fine with plain clang.
 sqlx = { version = "0.8", features = [
     "postgres",
     "runtime-tokio",
-    "tls-rustls-aws-lc-rs",
+    "tls-rustls-ring",
     "macros",
     "time",
 ] }
@@ -30,7 +40,11 @@ dotenvy = "0.15"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 serde_json = "1.0"
-reqwest = { version = "0.13", features = ["json", "stream"] }
+reqwest = { version = "0.13", default-features = false, features = [
+    "json",
+    "stream",
+    "native-tls",
+] }
 dashmap = "6.1.0"
 serde = { version = "1.0.228", features = ["derive"] }
 
@@ -41,15 +55,11 @@ serde = { version = "1.0.228", features = ["derive"] }
 # interleaved) via NativeAudioSource; the SDK encodes Opus internally. Raw
 # Opus passthrough is not documented for the Rust SDK and is out of scope.
 #
-# TLS provider note (same story as sqlx above): livekit's signaling stack
-# (livekit-net) depends on reqwest 0.12 / tokio-tungstenite 0.29, whose
-# rustls features are all provider-pinned to *ring* — even the
-# `rustls-tls-webpki-roots` variant hardcodes `__rustls-ring` in reqwest 0.12.
-# Since neptunium's reqwest 0.13 enables *aws-lc-rs* on the same unified
-# rustls crate, any livekit rustls flavor re-creates the two-provider startup
-# panic. So we take livekit's `native-tls` (OpenSSL 3.x, present on Debian 13)
-# for its websocket/HTTP signaling instead: rustls stays single-provider
-# (aws-lc-rs) across the rest of the graph, and `ring` drops out entirely.
+# TLS provider note: livekit's signaling stack (livekit-net) depends on
+# reqwest 0.12 / tokio-tungstenite 0.29, whose rustls features are all
+# provider-pinned to *ring*. livekit's `native-tls` (OpenSSL 3.x) is kept so
+# the whole graph stays provider-neutral: sqlx's ring is the only rustls
+# provider in the build, matching the sqlx note above.
 livekit = { version = "0.14", default-features = false, features = [
     "native",
     "native-tls",
@@ -57,11 +67,11 @@ livekit = { version = "0.14", default-features = false, features = [
 
 # webrtc-sys-build (a build-dependency of libwebrtc) hardcodes
 # reqwest 0.12 with `rustls-tls-native-roots`, which enables rustls' *ring*
-# provider on the same unified rustls crate as the aws-lc-rs provider used by
-# the rest of the graph — build-dependencies share feature unification, so
-# this re-creates the two-provider startup panic even though the runtime graph
-# is ring-free. Patched copy: same crate, but reqwest 0.12 defaults
-# (native-tls/OpenSSL, no rustls at all). Regenerate with:
+# provider in the *build* graph — build-dependencies share feature
+# unification, so this would put ring into the build graph too. Harmless
+# (ring is sqlx's runtime provider anyway), but the patched copy keeps the
+# build graph OpenSSL-only, consistent with the rest of the TLS strategy.
+# Regenerate with:
 #   cargo vendor webrtc-sys-build@0.3.22  (or re-copy from the registry cache)
 [patch.crates-io]
 webrtc-sys-build = { path = "vendor/webrtc-sys-build" }

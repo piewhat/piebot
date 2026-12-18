@@ -2,9 +2,9 @@ FROM rust:latest AS builder
 WORKDIR /usr/src/piebot
 
 # Build toolchain dependencies:
-#  - libssl-dev + pkg-config: `openssl-sys` (pulled in via livekit's
-#    `native-tls`, the TLS path chosen to keep rustls single-provider) builds
-#    OpenSSL from source and needs headers + pkg-config.
+#  - libssl-dev + pkg-config: `openssl-sys` (the graph-wide TLS backend for
+#    reqwest 0.12/0.13 and livekit's `native-tls`) builds OpenSSL from source
+#    and needs headers + pkg-config. Only sqlx uses rustls (ring provider).
 #  - curl/xz-utils: fetch and unpack the pinned LLVM toolchain below.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
@@ -19,15 +19,23 @@ RUN apt-get update \
 # `clang+llvm-<ver>-x86_64-linux-gnu-ubuntu-*` release; the generic
 # `LLVM-<ver>-Linux-X64.tar.xz` CMake-install tarball is the supported form.
 # The extracted clang binaries are statically linked apart from their private
-# libs (RUNPATH $ORIGIN/../lib), so no LD_LIBRARY_PATH is required.
+# libs (RUNPATH $ORIGIN/../lib), so no LD_LIBRARY_PATH is required. The `lib`
+# directory is ALSO required for compilation, not just runtime: clang locates
+# its resource headers (stddef.h etc.) under lib/clang/<ver>/include, and a
+# bin+libexec-only extraction makes every C/C++ build script fail with
+# "fatal error: 'stddef.h' file not found" (that was the aws-lc-sys failure).
 ARG LLVM_VERSION=22.1.0
 RUN curl -fsSL -o /tmp/llvm.tar.xz \
         "https://github.com/llvm/llvm-project/releases/download/llvmorg-${LLVM_VERSION}/LLVM-${LLVM_VERSION}-Linux-X64.tar.xz" \
     && mkdir -p /opt/llvm \
     && tar -xJf /tmp/llvm.tar.xz -C /opt/llvm --strip-components=1 \
         "LLVM-${LLVM_VERSION}-Linux-X64/bin" \
+        "LLVM-${LLVM_VERSION}-Linux-X64/lib" \
         "LLVM-${LLVM_VERSION}-Linux-X64/libexec" \
     && rm /tmp/llvm.tar.xz
+
+# Fail fast with a clear diagnostic if the toolchain extraction is broken.
+RUN /opt/llvm/bin/clang --version && /opt/llvm/bin/clang++ --version
 
 ENV CC=/opt/llvm/bin/clang \
     CXX=/opt/llvm/bin/clang++ \

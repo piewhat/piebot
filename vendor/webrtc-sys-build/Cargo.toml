@@ -41,15 +41,17 @@ version = "1.0"
 version = "0.12"
 features = [
     "blocking",
+    "native-tls",
 ]
 default-features = false
-# PATCHED (piebot): dropped `rustls-tls-native-roots`. reqwest 0.12's rustls
-# features are all provider-pinned to *ring* (even webpki-roots hardcodes
-# `__rustls-ring`), which feature-unifies with the aws-lc-rs provider used by
-# the rest of the piebot graph and re-creates the "Could not automatically
-# determine the process-level CryptoProvider" startup panic. reqwest 0.12's
-# default-tls (OpenSSL via native-tls) is provider-agnostic and is only used
-# here to download the libwebrtc artifact at build time.
+# PATCHED (piebot): the upstream `rustls-tls-native-roots` is dropped in favor
+# of an explicit `native-tls`. Without ANY TLS feature reqwest 0.12 has no
+# HTTPS backend at all (`reqwest::blocking::get` on the https download URL
+# fails with "invalid URL, scheme is not http"). reqwest 0.12's rustls
+# features are all provider-pinned to *ring*, which would leak the ring
+# provider into the build graph (build-deps share feature unification); the
+# OpenSSL backend is provider-agnostic and only used here to download the
+# libwebrtc artifact at build time.
 
 [dependencies.scratch]
 version = "1.0"
