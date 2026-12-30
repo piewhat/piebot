@@ -1,5 +1,12 @@
 //! Per-guild voice session state machine with music playback.
 //!
+//! Every guild the bot is asked to voice in gets its own actor task
+//! ([`GuildActor`]), so the bot can play in several guilds at once and a slow
+//! request in one guild (a Lavalink lookup, a LiveKit connect, a gateway
+//! op 4) never blocks another guild. [`VoiceSessionManager`] routes each
+//! command and each voice event to its guild's actor by guild id; the actor
+//! is spawned lazily on the first `!join`/`!play` for that guild.
+//!
 //! The supervisor connects to a Fluxer voice channel, receives a LiveKit
 //! grant, publishes a microphone-source audio track, and owns the music queue.
 //! Lavalink v4 resolves searches and playlists through `lavalink-rs`; the
@@ -18,7 +25,10 @@
 //! unverified whether Fluxer E2EE-wraps bot media. This assumes plain media
 //! and does not wire the LiveKit `encryption` option.
 
-use std::sync::Arc;
+use std::{
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
 use fluxer_neptunium::{
     events::context::Context,
@@ -54,13 +64,22 @@ use crate::{
     },
 };
 
+/// How long a command handler waits for its guild actor to answer before
+/// replying "timed out" (the actor may be waiting on a grant, a Lavalink
+/// lookup, or a LiveKit connect).
+const REPLY_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// How long one network step (a Lavalink lookup, a media-stream open, a
+/// LiveKit connect, a gateway op 4) may take before it is abandoned. Each
+/// guild has its own actor, so this bounds the actor's own latency without
+/// affecting any other guild.
+const NETWORK_TIMEOUT: Duration = Duration::from_secs(20);
+
 /// A join request from a command handler: join `channel_id` (already
-/// resolved) in `guild_id`, on behalf of `user_id`, and answer through
-/// `reply` once the outcome is known.
+/// resolved) in the guild whose actor receives it, on behalf of `user_id`,
+/// and answer through `reply` once the outcome is known.
 #[derive(Debug)]
 pub struct JoinRequest {
-    /// The guild whose voice channel to join.
-    pub guild_id: Id<GuildMarker>,
     /// The voice channel to join.
     pub channel_id: Id<ChannelMarker>,
     /// The user who asked (kept for future permission checks).
@@ -72,11 +91,10 @@ pub struct JoinRequest {
     pub reply: oneshot::Sender<String>,
 }
 
-/// A leave request from a command handler.
+/// A leave request from a command handler, for the guild whose actor
+/// receives it.
 #[derive(Debug)]
 pub struct LeaveRequest {
-    /// The guild to leave.
-    pub guild_id: Id<GuildMarker>,
     /// Where to send the one-line command reply.
     pub reply: oneshot::Sender<String>,
 }
@@ -84,12 +102,10 @@ pub struct LeaveRequest {
 /// A music request from a command handler (`!play`).
 #[derive(Debug)]
 struct MusicRequest {
-    /// The guild the request came from, validated against the session.
-    guild_id: Id<GuildMarker>,
     /// The raw query or URL the user typed.
     query: String,
-    /// The voice channel the requesting user is in (in `guild_id`), if any:
-    /// used to auto-join when the bot is not connected.
+    /// The voice channel the requesting user is in, if any: used to
+    /// auto-join when the bot is not connected.
     author_channel: Option<Id<ChannelMarker>>,
     /// The configured command prefix, interpolated into user-facing hints.
     prefix: String,
@@ -97,21 +113,21 @@ struct MusicRequest {
     reply: oneshot::Sender<String>,
 }
 
-/// A command from a text handler to the supervisor.
+/// A command from a text handler or a voice event to one guild's actor.
+/// Every command is implicitly scoped to the guild whose actor receives it,
+/// so no command can affect another guild's session.
 #[derive(Debug)]
-enum SupervisorCommand {
-    /// Capture the gateway context (sent by the first event that sees it).
-    CaptureContext(Context),
+enum GuildCommand {
+    /// A `!join` request.
     Join(Box<JoinRequest>),
+    /// A `!leave` request.
     Leave(LeaveRequest),
-    /// A `VOICE_SERVER_UPDATE` arrived; relay it to the supervisor.
+    /// A `VOICE_SERVER_UPDATE` grant arrived for this guild.
     VoiceServerUpdate(Arc<VoiceServerUpdate>),
     /// `!play <query>`: resolve and queue, start if idle.
     Play(MusicRequest),
     /// `!skip`: finish the current track, advance the queue.
     Skip {
-        /// The guild to skip in.
-        guild_id: Id<GuildMarker>,
         /// The configured command prefix, interpolated into user-facing hints.
         prefix: String,
         /// Where to send the reply.
@@ -119,8 +135,6 @@ enum SupervisorCommand {
     },
     /// `!stop`: clear the queue and stop playback.
     Stop {
-        /// The guild to stop in.
-        guild_id: Id<GuildMarker>,
         /// The configured command prefix, interpolated into user-facing hints.
         prefix: String,
         /// Where to send the reply.
@@ -128,8 +142,6 @@ enum SupervisorCommand {
     },
     /// `!queue`: list the current track and the queue.
     Queue {
-        /// The guild to list.
-        guild_id: Id<GuildMarker>,
         /// The configured command prefix, interpolated into user-facing hints.
         prefix: String,
         /// Where to send the reply.
@@ -140,56 +152,111 @@ enum SupervisorCommand {
     /// notifications from pumps that were already replaced (skip/stop/new
     /// track).
     TrackFinished {
-        /// The guild whose track ended.
-        guild_id: Id<GuildMarker>,
         /// The generation of the track that ended.
         generation: u64,
     },
 }
 
 /// Shared handle used by command handlers and the event handler to drive the
-/// supervisor. Cloning is cheap (one `Arc`).
+/// per-guild supervisors. Cloning is cheap (one `Arc`, plus cloned config).
 #[derive(Clone)]
 pub struct VoiceSessionManager {
-    tx: mpsc::UnboundedSender<SupervisorCommand>,
+    /// One actor per guild the bot has been asked to voice in, created
+    /// lazily. Each actor owns that guild's whole session state.
+    guilds: Arc<dashmap::DashMap<Id<GuildMarker>, mpsc::UnboundedSender<GuildCommand>>>,
+    /// The gateway context, captured from the first event that reaches the
+    /// bot. The first capture wins; every guild actor reads it to send
+    /// gateway messages.
+    ctx: Arc<OnceLock<Context>>,
+    /// The Lavalink client, if music is configured.
+    lavalink: Option<LavalinkClient>,
+    /// How to pick the LiveKit endpoint/credential.
+    livekit: LiveKitConnectConfig,
 }
 
 impl VoiceSessionManager {
-    /// Creates the manager and spawns the supervisor task. The supervisor
-    /// lives for the process; a panic in it only kills music, not the bot.
+    /// Creates the manager. No task is spawned until a guild is asked to
+    /// voice: `!join`/`!play` lazily spawns that guild's actor, which then
+    /// lives for the process (a panic in it only kills music for that guild,
+    /// not the bot).
     ///
     /// `Lavalink` is `None` when music is not configured; the music
     /// commands then reply "Music is not configured on this bot."
     #[must_use]
     pub fn spawn(lavalink: Option<LavalinkClient>, livekit: LiveKitConnectConfig) -> Self {
-        let (tx, rx) = mpsc::unbounded_channel();
-        // The loop keeps a clone of the sender so pump tasks can report
-        // track-end back through the same channel.
-        let loop_tx = tx.clone();
-        tokio::spawn(async move {
-            // A panic here only kills music, not the bot: the task boundary
-            // catches it. The manager handle degrades gracefully (its sends
-            // start failing).
-            supervisor_loop(rx, lavalink, livekit, loop_tx).await;
-        });
-        Self { tx }
+        Self {
+            guilds: Arc::new(dashmap::DashMap::new()),
+            ctx: Arc::new(OnceLock::new()),
+            lavalink,
+            livekit,
+        }
     }
 
     /// Captures the gateway context from any event handler. The supervisor
     /// needs it to send gateway messages; the first capture wins.
     pub fn capture_context(&self, ctx: Context) {
-        if self
-            .tx
-            .send(SupervisorCommand::CaptureContext(ctx))
-            .is_err()
-        {
-            warn!("Voice supervisor is gone; dropping a context capture.");
+        let _ = self.ctx.set(ctx);
+    }
+
+    /// The actor sender for `guild_id`, spawning that guild's actor on first
+    /// use.
+    fn sender_for(&self, guild_id: Id<GuildMarker>) -> mpsc::UnboundedSender<GuildCommand> {
+        if let Some(existing) = self.guilds.get(&guild_id) {
+            return existing.value().clone();
+        }
+        match self.guilds.entry(guild_id) {
+            dashmap::mapref::entry::Entry::Occupied(entry) => entry.get().clone(),
+            dashmap::mapref::entry::Entry::Vacant(entry) => {
+                let (tx, rx) = mpsc::unbounded_channel();
+                // Insert before spawning so no shard guard is held across the
+                // spawn, and so a concurrent `sender_for` sees the entry.
+                entry.insert(tx.clone());
+                let actor = GuildActor {
+                    guild_id,
+                    ctx: Arc::clone(&self.ctx),
+                    lavalink: self.lavalink.clone(),
+                    livekit: self.livekit.clone(),
+                    tx: tx.clone(),
+                    state: GuildState::default(),
+                };
+                tokio::spawn(actor.run(rx));
+                tx
+            }
         }
     }
 
-    /// Asks the supervisor to join `channel_id` in `guild_id` on behalf of
-    /// `user_id`, and waits for the command reply (bounded by the caller's
-    /// patience — the supervisor answers as soon as the outcome is known).
+    /// The actor sender for `guild_id`, if that guild has ever been voiced
+    /// in. Commands that cannot start a session (`!leave`, `!skip`, `!stop`,
+    /// `!queue`) use this so a stray command does not spawn an actor.
+    fn existing_sender(
+        &self,
+        guild_id: Id<GuildMarker>,
+    ) -> Option<mpsc::UnboundedSender<GuildCommand>> {
+        self.guilds
+            .get(&guild_id)
+            .map(|entry| entry.value().clone())
+    }
+
+    /// Sends `make(reply)` to the guild's actor and waits for its answer,
+    /// bounded by [`REPLY_TIMEOUT`].
+    async fn request(
+        &self,
+        guild_id: Id<GuildMarker>,
+        make: impl FnOnce(oneshot::Sender<String>) -> GuildCommand,
+    ) -> String {
+        let Some(tx) = self.existing_sender(guild_id) else {
+            return "Not connected to voice in this server.".to_string();
+        };
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if tx.send(make(reply_tx)).is_err() {
+            return "The voice supervisor is not running.".to_string();
+        }
+        await_reply(reply_rx).await
+    }
+
+    /// Asks the guild's actor to join `channel_id` in `guild_id` on behalf
+    /// of `user_id`, and waits for the command reply (bounded by
+    /// [`REPLY_TIMEOUT`] — the actor answers as soon as the outcome is known).
     pub async fn join(
         &self,
         guild_id: Id<GuildMarker>,
@@ -198,10 +265,9 @@ impl VoiceSessionManager {
         prefix: &str,
     ) -> String {
         let (reply_tx, reply_rx) = oneshot::channel();
-        if self
-            .tx
-            .send(SupervisorCommand::Join(Box::new(JoinRequest {
-                guild_id,
+        let tx = self.sender_for(guild_id);
+        if tx
+            .send(GuildCommand::Join(Box::new(JoinRequest {
                 channel_id,
                 user_id,
                 prefix: prefix.to_string(),
@@ -211,37 +277,30 @@ impl VoiceSessionManager {
         {
             return "The voice supervisor is not running.".to_string();
         }
-        reply_rx
-            .await
-            .unwrap_or_else(|_| "The voice supervisor went away.".to_string())
+        await_reply(reply_rx).await
     }
 
     /// Asks the supervisor to leave the current channel in `guild_id`, and
     /// waits for the command reply.
     pub async fn leave(&self, guild_id: Id<GuildMarker>) -> String {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        if self
-            .tx
-            .send(SupervisorCommand::Leave(LeaveRequest {
-                guild_id,
-                reply: reply_tx,
-            }))
-            .is_err()
-        {
-            return "The voice supervisor is not running.".to_string();
-        }
-        reply_rx
-            .await
-            .unwrap_or_else(|_| "The voice supervisor went away.".to_string())
+        self.request(guild_id, |reply| {
+            GuildCommand::Leave(LeaveRequest { reply })
+        })
+        .await
     }
 
-    /// Forwards a `VOICE_SERVER_UPDATE` event to the supervisor.
+    /// Forwards a `VOICE_SERVER_UPDATE` event to the actor of the guild it
+    /// belongs to. A grant for a guild with no actor is ignored.
     pub fn voice_server_update(&self, event: Arc<VoiceServerUpdate>) {
-        if self
-            .tx
-            .send(SupervisorCommand::VoiceServerUpdate(event))
-            .is_err()
-        {
+        let Some(guild_id) = event.guild_id else {
+            debug!("VOICE_SERVER_UPDATE without a guild id; ignoring (DM call?).");
+            return;
+        };
+        let Some(tx) = self.existing_sender(guild_id) else {
+            debug!("VOICE_SERVER_UPDATE for guild {guild_id} with no voice session; ignoring.");
+            return;
+        };
+        if tx.send(GuildCommand::VoiceServerUpdate(event)).is_err() {
             warn!("Voice supervisor is gone; dropping a VOICE_SERVER_UPDATE event.");
         }
     }
@@ -260,10 +319,9 @@ impl VoiceSessionManager {
         prefix: &str,
     ) -> String {
         let (reply_tx, reply_rx) = oneshot::channel();
-        if self
-            .tx
-            .send(SupervisorCommand::Play(MusicRequest {
-                guild_id,
+        let tx = self.sender_for(guild_id);
+        if tx
+            .send(GuildCommand::Play(MusicRequest {
                 query,
                 author_channel,
                 prefix: prefix.to_string(),
@@ -273,66 +331,37 @@ impl VoiceSessionManager {
         {
             return "The voice supervisor is not running.".to_string();
         }
-        reply_rx
-            .await
-            .unwrap_or_else(|_| "The voice supervisor went away.".to_string())
+        await_reply(reply_rx).await
     }
 
     /// Asks the supervisor to skip the current track in `guild_id`.
     pub async fn skip(&self, guild_id: Id<GuildMarker>, prefix: &str) -> String {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        if self
-            .tx
-            .send(SupervisorCommand::Skip {
-                guild_id,
-                prefix: prefix.to_string(),
-                reply: reply_tx,
-            })
-            .is_err()
-        {
-            return "The voice supervisor is not running.".to_string();
-        }
-        reply_rx
+        let prefix = prefix.to_string();
+        self.request(guild_id, move |reply| GuildCommand::Skip { prefix, reply })
             .await
-            .unwrap_or_else(|_| "The voice supervisor went away.".to_string())
     }
 
-    /// Asks the supervisor to stop playback and clear the queue.
+    /// Asks the supervisor to stop playback and clear the queue in `guild_id`.
     pub async fn stop(&self, guild_id: Id<GuildMarker>, prefix: &str) -> String {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        if self
-            .tx
-            .send(SupervisorCommand::Stop {
-                guild_id,
-                prefix: prefix.to_string(),
-                reply: reply_tx,
-            })
-            .is_err()
-        {
-            return "The voice supervisor is not running.".to_string();
-        }
-        reply_rx
+        let prefix = prefix.to_string();
+        self.request(guild_id, move |reply| GuildCommand::Stop { prefix, reply })
             .await
-            .unwrap_or_else(|_| "The voice supervisor went away.".to_string())
     }
 
-    /// Asks the supervisor for the current queue listing.
+    /// Asks the supervisor for the current queue listing in `guild_id`.
     pub async fn queue(&self, guild_id: Id<GuildMarker>, prefix: &str) -> String {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        if self
-            .tx
-            .send(SupervisorCommand::Queue {
-                guild_id,
-                prefix: prefix.to_string(),
-                reply: reply_tx,
-            })
-            .is_err()
-        {
-            return "The voice supervisor is not running.".to_string();
-        }
-        reply_rx
+        let prefix = prefix.to_string();
+        self.request(guild_id, move |reply| GuildCommand::Queue { prefix, reply })
             .await
-            .unwrap_or_else(|_| "The voice supervisor went away.".to_string())
+    }
+}
+
+/// Waits for a command reply, bounded by [`REPLY_TIMEOUT`].
+async fn await_reply(reply_rx: oneshot::Receiver<String>) -> String {
+    match tokio::time::timeout(REPLY_TIMEOUT, reply_rx).await {
+        Ok(Ok(reply)) => reply,
+        Ok(Err(_)) => "The voice supervisor went away.".to_string(),
+        Err(_) => "The voice supervisor timed out; please try again in a moment.".to_string(),
     }
 }
 
@@ -356,8 +385,6 @@ struct ActiveSession {
 /// A join whose op 4 was sent and whose grant has not arrived (or whose
 /// LiveKit connect is still running).
 struct PendingJoin {
-    /// The guild being joined.
-    guild_id: Id<GuildMarker>,
     /// The channel being joined.
     channel_id: Id<ChannelMarker>,
     /// The configured command prefix, interpolated into the join reply.
@@ -367,629 +394,650 @@ struct PendingJoin {
     connecting: bool,
 }
 
-/// The supervisor's state.
-struct Supervisor {
-    /// The gateway context, captured from the first event that reaches the
-    /// bot. `None` until then (the bot is still starting up).
-    ctx: Option<Context>,
-    /// The Lavalink client, if music is configured.
-    lavalink: Option<LavalinkClient>,
-    /// How to pick the LiveKit endpoint/credential (grant vs. `LIVEKIT_URL`
-    /// override).
-    livekit: LiveKitConnectConfig,
-    /// The sender the pump tasks report track-end through.
-    tx: mpsc::UnboundedSender<SupervisorCommand>,
-    /// The live session, if any. This increment supports one guild at a time.
+/// One guild's session state, owned by that guild's actor task (so no lock
+/// is ever held across an `.await`).
+#[derive(Default)]
+struct GuildState {
+    /// The live session, if any.
     session: Option<ActiveSession>,
-    /// The guild the session belongs to (for leave and move).
-    guild_id: Option<Id<GuildMarker>>,
     /// A pending join waiting for its `VOICE_SERVER_UPDATE` grant.
     pending: Option<PendingJoin>,
-    /// The reply for the pending join, kept separate so the supervisor can
-    /// take it while `pending` is still borrowed.
+    /// The reply for the pending join, kept separate so the actor can take it
+    /// while `pending` is still borrowed.
     pending_reply: Option<oneshot::Sender<String>>,
     /// A `!play` request waiting on a pending join (auto-join): run as soon
     /// as the join completes, or answered with an error if it fails.
     pending_play: Option<MusicRequest>,
-    /// The music queue for the session's guild.
+    /// The music queue for this guild.
     queue: GuildQueue,
     /// Incremented every time a track starts; pump tasks carry their
     /// generation so stale track-end notifications are discarded.
     track_generation: u64,
 }
 
-/// The supervisor loop: owns the gateway context and the active session, and
-/// reacts to commands and voice events. Runs until the process exits.
-async fn supervisor_loop(
-    mut rx: mpsc::UnboundedReceiver<SupervisorCommand>,
-    lavalink: Option<LavalinkClient>,
-    livekit: LiveKitConnectConfig,
-    tx: mpsc::UnboundedSender<SupervisorCommand>,
-) {
-    let mut state = Supervisor {
-        ctx: None,
-        lavalink,
-        livekit,
-        tx,
-        session: None,
-        guild_id: None,
-        pending: None,
-        pending_reply: None,
-        pending_play: None,
-        queue: GuildQueue::new(),
-        track_generation: 0,
-    };
+impl GuildState {
+    /// Whether a live voice session exists in this guild.
+    fn is_live(&self) -> bool {
+        self.session.is_some()
+    }
 
-    while let Some(cmd) = rx.recv().await {
-        match cmd {
-            SupervisorCommand::CaptureContext(ctx) => {
-                if state.ctx.is_none() {
-                    state.ctx = Some(ctx);
-                }
-            }
-            SupervisorCommand::Join(req) => handle_join(&mut state, *req).await,
-            SupervisorCommand::Leave(req) => handle_leave(&mut state, req).await,
-            SupervisorCommand::VoiceServerUpdate(event) => {
-                handle_voice_server_update(&mut state, event).await;
-            }
-            SupervisorCommand::Play(req) => handle_play(&mut state, req).await,
-            SupervisorCommand::Skip {
-                guild_id,
-                prefix,
-                reply,
-            } => {
-                let outcome = handle_skip(&mut state, guild_id, &prefix).await;
-                let _ = reply.send(outcome);
-            }
-            SupervisorCommand::Stop {
-                guild_id,
-                prefix,
-                reply,
-            } => {
-                let _ = reply.send(handle_stop(&mut state, guild_id, &prefix));
-            }
-            SupervisorCommand::Queue {
-                guild_id,
-                prefix,
-                reply,
-            } => {
-                let _ = reply.send(handle_queue(&mut state, guild_id, &prefix));
-            }
-            SupervisorCommand::TrackFinished {
-                guild_id,
-                generation,
-            } => {
-                handle_track_finished(&mut state, guild_id, generation).await;
-            }
-        }
+    /// Whether a join is waiting for its grant.
+    fn is_joining(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// Starts a new track generation, invalidating any completion
+    /// notification from the previous pump.
+    fn next_generation(&mut self) -> u64 {
+        self.track_generation += 1;
+        self.track_generation
+    }
+
+    /// Whether `generation` is the current track generation (a notification
+    /// from an older pump is stale and must not advance the queue).
+    fn is_current_generation(&self, generation: u64) -> bool {
+        generation == self.track_generation
+    }
+
+    /// The `!leave` transition: drops the pending join and clears the queue,
+    /// returning the pending join/play replies so the caller can signal that
+    /// the join was cancelled. The live session (if any) is ended by the
+    /// caller, because closing the LiveKit room is async.
+    fn clear_for_leave(&mut self) -> (Option<oneshot::Sender<String>>, Option<MusicRequest>) {
+        // Invalidate any in-flight track before the queue is dropped, so a
+        // `TrackFinished` already queued behind this `!leave` is discarded
+        // rather than advancing a session that no longer exists.
+        self.next_generation();
+        self.pending = None;
+        self.queue = GuildQueue::new();
+        (self.pending_reply.take(), self.pending_play.take())
     }
 }
 
-/// Handles a join: sends op 4 and waits for the grant. The reply goes out
-/// when the session is live, when the join fails, or when a newer join
-/// replaces this one.
-async fn handle_join(state: &mut Supervisor, req: JoinRequest) {
-    let moved = state.guild_id == Some(req.guild_id) && state.session.is_some();
-    match begin_join(state, req.guild_id, req.channel_id, &req.prefix).await {
-        Ok(()) if moved => {
-            let _ = req.reply.send(format!("Moved to <#{}>.", req.channel_id));
-        }
-        Ok(()) => state.pending_reply = Some(req.reply),
-        Err(msg) => {
-            let _ = req.reply.send(msg);
-        }
-    }
-}
-
-/// Starts (or moves to) a voice join through the gateway op 4 path. On
-/// `Ok(())` either a new join is pending (in `state.pending`) — the caller
-/// owns its reply — or a live session in the same guild was moved.
-async fn begin_join(
-    state: &mut Supervisor,
+/// One guild's actor: owns that guild's [`GuildState`], its gateway/Lavalink/
+/// LiveKit dependencies, and its own command loop. Slow network work in one
+/// guild's actor never blocks another guild's actor.
+struct GuildActor {
+    /// The guild this actor serves.
     guild_id: Id<GuildMarker>,
-    channel_id: Id<ChannelMarker>,
-    prefix: &str,
-) -> std::result::Result<(), String> {
-    let ctx = state
-        .ctx
-        .clone()
-        .ok_or_else(|| "Voice is not ready yet — try again in a moment.".to_string())?;
+    /// The shared gateway context (captured once, first wins).
+    ctx: Arc<OnceLock<Context>>,
+    /// The Lavalink client, if music is configured.
+    lavalink: Option<LavalinkClient>,
+    /// How to pick the LiveKit endpoint/credential.
+    livekit: LiveKitConnectConfig,
+    /// The sender this guild's pump tasks report track-end through.
+    tx: mpsc::UnboundedSender<GuildCommand>,
+    /// This guild's session state.
+    state: GuildState,
+}
 
-    // If a session is already live in this guild, just move it.
-    if state.guild_id == Some(guild_id) && state.session.is_some() {
-        return send_op4(&ctx, guild_id, Some(channel_id), None)
-            .await
-            .map_err(|err| format!("Failed to move to the voice channel: {err}"))
-            .map(|()| {
-                if let Some(session) = state.session.as_mut() {
-                    session.channel_id = Some(channel_id);
+impl GuildActor {
+    /// The gateway context, cloned out of the shared slot, if captured yet.
+    fn ctx(&self) -> Option<Context> {
+        self.ctx.get().cloned()
+    }
+
+    /// The actor loop: reacts to commands and voice events for its guild
+    /// until the manager (and every sender) is gone.
+    async fn run(mut self, mut rx: mpsc::UnboundedReceiver<GuildCommand>) {
+        while let Some(cmd) = rx.recv().await {
+            match cmd {
+                GuildCommand::Join(req) => self.handle_join(*req).await,
+                GuildCommand::Leave(req) => self.handle_leave(req).await,
+                GuildCommand::VoiceServerUpdate(event) => {
+                    self.handle_voice_server_update(&event).await;
                 }
-            });
-    }
-
-    // Another guild may hold a session; leave it first.
-    if let Some(old) = state.guild_id.take() {
-        let connection_id = state.session.as_ref().map(|s| s.connection_id.clone());
-        if let Err(err) = send_op4(&ctx, old, None, connection_id.as_deref()).await {
-            warn!(%err, guild = %old, "Failed to leave the old voice channel");
+                GuildCommand::Play(req) => self.handle_play(req).await,
+                GuildCommand::Skip { prefix, reply } => {
+                    let outcome = self.handle_skip(&prefix).await;
+                    let _ = reply.send(outcome);
+                }
+                GuildCommand::Stop { prefix, reply } => {
+                    let _ = reply.send(self.handle_stop(&prefix));
+                }
+                GuildCommand::Queue { prefix, reply } => {
+                    let _ = reply.send(self.handle_queue(&prefix));
+                }
+                GuildCommand::TrackFinished { generation } => {
+                    self.handle_track_finished(generation).await;
+                }
+            }
         }
-        end_session(&mut state.session);
-        state.queue = GuildQueue::new();
     }
 
-    // A previous join may still be pending; drop its reply (it is replaced).
-    if let Some(reply) = state.pending_reply.take() {
-        let _ = reply.send("Superseded by a newer join request.".to_string());
-    }
-    if let Some(play) = state.pending_play.take() {
-        let _ = play
-            .reply
-            .send("Superseded by a newer join request.".to_string());
-    }
-
-    // Send op 4: a channel with no connection ID opens a new connection.
-    send_op4(&ctx, guild_id, Some(channel_id), None)
-        .await
-        .map_err(|err| format!("Failed to join the voice channel: {err}"))?;
-
-    state.guild_id = Some(guild_id);
-    state.pending = Some(PendingJoin {
-        guild_id,
-        channel_id,
-        prefix: prefix.to_string(),
-        connecting: false,
-    });
-    Ok(())
-}
-
-/// Handles a leave: stops playback, sends op 4 with the connection ID, and
-/// closes the room.
-async fn handle_leave(state: &mut Supervisor, req: LeaveRequest) {
-    if state.guild_id != Some(req.guild_id) {
-        let _ = req
-            .reply
-            .send("Not connected to voice in this server.".to_string());
-        return;
-    }
-
-    let connection_id = state.session.as_ref().map(|s| s.connection_id.clone());
-    if let Some(ctx) = state.ctx.clone()
-        && let Err(err) = send_op4(&ctx, req.guild_id, None, connection_id.as_deref()).await
-    {
-        warn!(%err, "Failed to send the voice-state update when leaving");
-    }
-
-    end_session(&mut state.session);
-    state.guild_id = None;
-    state.pending = None;
-    state.queue = GuildQueue::new();
-    if let Some(reply) = state.pending_reply.take() {
-        let _ = reply.send("Join cancelled: left the voice channel.".to_string());
-    }
-    if let Some(play) = state.pending_play.take() {
-        let _ = play
-            .reply
-            .send("Join cancelled: left the voice channel.".to_string());
-    }
-    let _ = req.reply.send("Left the voice channel.".to_string());
-}
-
-/// Handles a `VOICE_SERVER_UPDATE`: if a join is pending for this guild,
-/// connects to LiveKit, starts the silence, and replies to the join.
-async fn handle_voice_server_update(state: &mut Supervisor, event: Arc<VoiceServerUpdate>) {
-    let guild_id = match event.guild_id {
-        Some(id) => id,
-        None => {
-            debug!("VOICE_SERVER_UPDATE without a guild id; ignoring (DM call?).");
-            return;
+    /// Handles a join: sends op 4 and waits for the grant. The reply goes out
+    /// when the session is live, when the join fails, or when a newer join
+    /// replaces this one.
+    async fn handle_join(&mut self, req: JoinRequest) {
+        let moved = self.state.is_live();
+        match self.begin_join(req.channel_id, &req.prefix).await {
+            Ok(()) if moved => {
+                let _ = req.reply.send(format!("Moved to <#{}>.", req.channel_id));
+            }
+            Ok(()) => self.state.pending_reply = Some(req.reply),
+            Err(msg) => {
+                let _ = req.reply.send(msg);
+            }
         }
-    };
-
-    // Only act on grants for the guild we are joining.
-    let Some(pending) = state.pending.as_ref() else {
-        debug!("VOICE_SERVER_UPDATE for guild {guild_id} with no pending join; ignoring.");
-        return;
-    };
-    if pending.guild_id != guild_id {
-        debug!(
-            "VOICE_SERVER_UPDATE for guild {guild_id} does not match the pending join; ignoring."
-        );
-        return;
-    }
-    if pending.connecting {
-        return; // Already connecting.
     }
 
-    // Mark connecting before the await so a duplicate grant is ignored.
-    if let Some(pending) = state.pending.as_mut() {
-        pending.connecting = true;
-    }
+    /// Starts (or moves to) a voice join through the gateway op 4 path. On
+    /// `Ok(())` either a new join is pending (in `state.pending`) — the caller
+    /// owns its reply — or a live session in this guild was moved.
+    async fn begin_join(
+        &mut self,
+        channel_id: Id<ChannelMarker>,
+        prefix: &str,
+    ) -> std::result::Result<(), String> {
+        let ctx = self
+            .ctx()
+            .ok_or_else(|| "Voice is not ready yet — try again in a moment.".to_string())?;
 
-    // A missing context here means the gateway connection is gone; the
-    // LiveKit connect below does not need it (the grant carries everything).
-    if state.ctx.is_none() {
-        if let Some(reply) = state.pending_reply.take() {
-            let _ = reply.send("Voice is not ready yet — try again in a moment.".to_string());
+        // If a session is already live in this guild, just move it.
+        if self.state.is_live() {
+            send_op4(&ctx, self.guild_id, Some(channel_id), None)
+                .await
+                .map_err(|err| format!("Failed to move to the voice channel: {err}"))?;
+            if let Some(session) = self.state.session.as_mut() {
+                session.channel_id = Some(channel_id);
+            }
+            return Ok(());
         }
-        if let Some(play) = state.pending_play.take() {
+
+        // A previous join may still be pending; drop its reply (it is replaced).
+        if let Some(reply) = self.state.pending_reply.take() {
+            let _ = reply.send("Superseded by a newer join request.".to_string());
+        }
+        if let Some(play) = self.state.pending_play.take() {
             let _ = play
                 .reply
-                .send("Voice is not ready yet — try again in a moment.".to_string());
+                .send("Superseded by a newer join request.".to_string());
         }
-        state.pending = None;
-        return;
+
+        // Send op 4: a channel with no connection ID opens a new connection.
+        send_op4(&ctx, self.guild_id, Some(channel_id), None)
+            .await
+            .map_err(|err| format!("Failed to join the voice channel: {err}"))?;
+
+        self.state.pending = Some(PendingJoin {
+            channel_id,
+            prefix: prefix.to_string(),
+            connecting: false,
+        });
+        Ok(())
     }
 
-    match connect_room(&event, &state.livekit).await {
-        Ok(live) => {
-            let pending = state.pending.take();
-            let channel_id = pending.as_ref().map(|p| p.channel_id);
-            let prefix = pending
-                .as_ref()
-                .map(|p| p.prefix.clone())
-                .unwrap_or_default();
-            let reply = state.pending_reply.take();
-            let play = state.pending_play.take();
-
-            // The session is live but nothing is queued: publish silence
-            // until `!play` replaces it with music.
-            let pump = tokio::spawn(silence_pump(live.source.clone()));
-            state.session = Some(ActiveSession {
-                connection_id: live.connection_id,
-                channel_id,
-                room: live.room,
-                source: live.source,
-                pump,
-            });
-
-            if let Some(reply) = reply {
-                let _ = reply.send(match channel_id {
-                    Some(id) => format!(
-                        "Joined <#{id}>. Use `{prefix}play <query>` to start music, `{prefix}leave` to disconnect."
-                    ),
-                    None => {
-                        format!(
-                            "Joined the voice channel. Use `{prefix}play <query>` to start music."
-                        )
-                    }
-                });
-            }
-            // A `!play` that triggered the auto-join runs now; its reply is
-            // the one the user is waiting for.
-            if let Some(play) = play {
-                handle_play(state, play).await;
-            }
+    /// Handles a leave: stops playback, sends op 4 with the connection ID, and
+    /// closes the room. Only this guild's session is affected.
+    async fn handle_leave(&mut self, req: LeaveRequest) {
+        if !self.state.is_live() && !self.state.is_joining() {
+            let _ = req
+                .reply
+                .send("Not connected to voice in this server.".to_string());
+            return;
         }
-        Err(err) => {
-            warn!(%err, guild = %guild_id, "Failed to connect to the voice server");
-            let reply = state.pending_reply.take();
-            let play = state.pending_play.take();
-            state.pending = None;
-            end_session(&mut state.session);
-            state.guild_id = None;
-            if let Some(reply) = reply {
-                let _ = reply.send(format!("Failed to connect to the voice server: {err}"));
+
+        let connection_id = self.state.session.as_ref().map(|s| s.connection_id.clone());
+        if let Some(ctx) = self.ctx()
+            && let Err(err) = send_op4(&ctx, self.guild_id, None, connection_id.as_deref()).await
+        {
+            warn!(
+                %err,
+                guild = %self.guild_id,
+                "Failed to send the voice-state update when leaving"
+            );
+        }
+
+        end_session(&mut self.state.session);
+        let (reply, play) = self.state.clear_for_leave();
+        if let Some(reply) = reply {
+            let _ = reply.send("Join cancelled: left the voice channel.".to_string());
+        }
+        if let Some(play) = play {
+            let _ = play
+                .reply
+                .send("Join cancelled: left the voice channel.".to_string());
+        }
+        let _ = req.reply.send("Left the voice channel.".to_string());
+    }
+
+    /// Handles a `VOICE_SERVER_UPDATE` for this guild: if a join is pending,
+    /// connects to LiveKit, starts the silence, and replies to the join.
+    async fn handle_voice_server_update(&mut self, event: &VoiceServerUpdate) {
+        // Only act on grants for this guild; the manager routes by guild id,
+        // so this is a defensive check.
+        if event.guild_id != Some(self.guild_id) {
+            debug!(
+                guild = %self.guild_id,
+                "VOICE_SERVER_UPDATE for another guild; ignoring."
+            );
+            return;
+        }
+        let Some(pending) = self.state.pending.as_ref() else {
+            debug!(
+                guild = %self.guild_id,
+                "VOICE_SERVER_UPDATE with no pending join; ignoring."
+            );
+            return;
+        };
+        if pending.connecting {
+            return; // Already connecting.
+        }
+
+        // Mark connecting before the await so a duplicate grant is ignored.
+        if let Some(pending) = self.state.pending.as_mut() {
+            pending.connecting = true;
+        }
+
+        // A missing context here means the gateway connection is gone; the
+        // LiveKit connect below does not need it (the grant carries everything).
+        if self.ctx.get().is_none() {
+            if let Some(reply) = self.state.pending_reply.take() {
+                let _ = reply.send("Voice is not ready yet — try again in a moment.".to_string());
             }
-            if let Some(play) = play {
+            if let Some(play) = self.state.pending_play.take() {
                 let _ = play
                     .reply
-                    .send(format!("Failed to connect to the voice server: {err}"));
+                    .send("Voice is not ready yet — try again in a moment.".to_string());
+            }
+            self.state.pending = None;
+            return;
+        }
+
+        match connect_room(event, &self.livekit).await {
+            Ok(live) => {
+                let pending = self.state.pending.take();
+                let channel_id = pending.as_ref().map(|p| p.channel_id);
+                let prefix = pending
+                    .as_ref()
+                    .map(|p| p.prefix.clone())
+                    .unwrap_or_default();
+                let reply = self.state.pending_reply.take();
+                let play = self.state.pending_play.take();
+
+                // The session is live but nothing is queued: publish silence
+                // until `!play` replaces it with music.
+                let pump = tokio::spawn(silence_pump(live.source.clone()));
+                self.state.session = Some(ActiveSession {
+                    connection_id: live.connection_id,
+                    channel_id,
+                    room: live.room,
+                    source: live.source,
+                    pump,
+                });
+
+                if let Some(reply) = reply {
+                    let _ = reply.send(match channel_id {
+                        Some(id) => format!(
+                            "Joined <#{id}>. Use `{prefix}play <query>` to start music, `{prefix}leave` to disconnect."
+                        ),
+                        None => {
+                            format!(
+                                "Joined the voice channel. Use `{prefix}play <query>` to start music."
+                            )
+                        }
+                    });
+                }
+                // A `!play` that triggered the auto-join runs now; its reply is
+                // the one the user is waiting for.
+                if let Some(play) = play {
+                    self.handle_play(play).await;
+                }
+            }
+            Err(err) => {
+                warn!(
+                    %err,
+                    guild = %self.guild_id,
+                    "Failed to connect to the voice server"
+                );
+                let reply = self.state.pending_reply.take();
+                let play = self.state.pending_play.take();
+                self.state.pending = None;
+                end_session(&mut self.state.session);
+                if let Some(reply) = reply {
+                    let _ = reply.send(format!("Failed to connect to the voice server: {err}"));
+                }
+                if let Some(play) = play {
+                    let _ = play
+                        .reply
+                        .send(format!("Failed to connect to the voice server: {err}"));
+                }
             }
         }
     }
-}
 
-/// Handles `!play`: joins the author's voice channel if the bot is not
-/// connected there, then resolves the query through Lavalink, queues the
-/// tracks, and starts playback if nothing is playing.
-async fn handle_play(state: &mut Supervisor, req: MusicRequest) {
-    let connected = state.guild_id == Some(req.guild_id) && state.session.is_some();
-    if connected {
-        do_play(state, req).await;
-        return;
+    /// Handles `!play`: joins the author's voice channel if the bot is not
+    /// connected there, then resolves the query through Lavalink, queues the
+    /// tracks, and starts playback if nothing is playing.
+    async fn handle_play(&mut self, req: MusicRequest) {
+        if self.state.is_live() {
+            self.do_play(req).await;
+            return;
+        }
+
+        // Reuse a join that is already in flight for this guild: the play
+        // request runs as soon as the grant arrives.
+        if !self.state.is_joining() {
+            let Some(channel_id) = req.author_channel else {
+                let _ = req.reply.send(format!(
+                    "Not connected to voice. Join a voice channel first, or name one: \
+                     `{}join <#channel>`.",
+                    req.prefix
+                ));
+                return;
+            };
+            if let Err(msg) = self.begin_join(channel_id, &req.prefix).await {
+                let _ = req.reply.send(msg);
+                return;
+            }
+        }
+        if let Some(previous) = self.state.pending_play.replace(req) {
+            let _ = previous.reply.send(format!(
+                "Superseded by a newer play request; please run `{}play <query>` again in a moment.",
+                previous.prefix
+            ));
+        }
     }
 
-    // Reuse a join that is already in flight for this guild: the play
-    // request runs as soon as the grant arrives.
-    let pending_here = state
-        .pending
-        .as_ref()
-        .is_some_and(|p| p.guild_id == req.guild_id);
-    if !pending_here {
-        let Some(channel_id) = req.author_channel else {
+    /// Resolves `req.query` through Lavalink, queues the tracks, and starts
+    /// playback if nothing is playing. Requires a live session in this guild.
+    async fn do_play(&mut self, req: MusicRequest) {
+        let Some(lavalink) = self.lavalink.clone() else {
+            let _ = req
+                .reply
+                .send("Music is not configured on this bot.".to_string());
+            return;
+        };
+
+        if !self.state.is_live() {
             let _ = req.reply.send(format!(
                 "Not connected to voice. Join a voice channel first, or name one: \
                  `{}join <#channel>`.",
                 req.prefix
             ));
             return;
+        }
+
+        // Resolve the query into tracks (search prefix for non-URLs).
+        let identifier = normalize_identifier(&req.query);
+        let body =
+            match tokio::time::timeout(NETWORK_TIMEOUT, lavalink.load_tracks(&identifier)).await {
+                Ok(Ok(body)) => body,
+                Ok(Err(err)) => {
+                    let _ = req
+                        .reply
+                        .send(format!("Failed to reach the music server: {err}"));
+                    return;
+                }
+                Err(_) => {
+                    let _ = req.reply.send(
+                        "The music server timed out; please try again in a moment.".to_string(),
+                    );
+                    return;
+                }
+            };
+        let mut tracks = match decode_load_result(body) {
+            Ok(tracks) => tracks,
+            Err(msg) => {
+                let _ = req.reply.send(msg);
+                return;
+            }
         };
-        if let Err(msg) = begin_join(state, req.guild_id, channel_id, &req.prefix).await {
-            let _ = req.reply.send(msg);
+        if tracks.is_empty() {
+            let _ = req.reply.send("No results found.".to_string());
             return;
         }
-    }
-    if let Some(previous) = state.pending_play.replace(req) {
-        let _ = previous.reply.send(format!(
-            "Superseded by a newer play request; please run `{}play <query>` again in a moment.",
-            previous.prefix
-        ));
-    }
-}
 
-/// Resolves `req.query` through Lavalink, queues the tracks, and starts
-/// playback if nothing is playing. Requires a live session in `req.guild_id`.
-async fn do_play(state: &mut Supervisor, req: MusicRequest) {
-    let Some(lavalink) = state.lavalink.clone() else {
-        let _ = req
-            .reply
-            .send("Music is not configured on this bot.".to_string());
-        return;
-    };
-
-    if state.guild_id != Some(req.guild_id) || state.session.is_none() {
-        let _ = req.reply.send(format!(
-            "Not connected to voice. Join a voice channel first, or name one: \
-             `{}join <#channel>`.",
-            req.prefix
-        ));
-        return;
-    }
-
-    // Resolve the query into tracks (search prefix for non-URLs).
-    let identifier = normalize_identifier(&req.query);
-    let body = match lavalink.load_tracks(&identifier).await {
-        Ok(body) => body,
-        Err(err) => {
-            let _ = req
-                .reply
-                .send(format!("Failed to reach the music server: {err}"));
-            return;
-        }
-    };
-    let mut tracks = match decode_load_result(body) {
-        Ok(tracks) => tracks,
-        Err(msg) => {
-            let _ = req.reply.send(msg);
-            return;
-        }
-    };
-    if tracks.is_empty() {
-        let _ = req.reply.send("No results found.".to_string());
-        return;
-    }
-
-    // If nothing is playing, start the first track now; otherwise everything
-    // queues behind the current track.
-    let started = state.queue.now_playing().is_none();
-    if started {
-        let first = tracks.remove(0);
-        state.queue.start(first.clone());
-        state.queue.push(tracks);
-        let extra = if state.queue.pending().is_empty() {
-            String::new()
-        } else {
-            format!(" (+{} more queued)", state.queue.pending().len())
-        };
-        let mut reply_msg = format!(
-            "Now playing: **{}** by {} (`{}`){extra}",
-            first.title,
-            first.author,
-            format_duration(first.duration_ms)
-        );
-        if let Err(err) = start_track(state, first.clone()).await {
-            warn!(%err, "Failed to start the first track");
-            // Retain the failed track for a later retry without claiming it
-            // is currently playing.
-            state.queue.retry_front(first);
-            play_idle_silence(state);
-            reply_msg = format!("Failed to start playback: {err}");
-        }
-        let _ = req.reply.send(reply_msg);
-    } else {
-        let first = tracks[0].clone();
-        let extra = tracks.len() - 1;
-        state.queue.push(tracks);
-        let _ = req.reply.send(match extra {
-            0 => format!("Queued: **{}** by {}.", first.title, first.author),
-            n => format!(
-                "Queued **{}** by {} and {n} more track{}.",
+        // If nothing is playing, start the first track now; otherwise everything
+        // queues behind the current track.
+        let started = self.state.queue.now_playing().is_none();
+        if started {
+            let first = tracks.remove(0);
+            self.state.queue.start(first.clone());
+            self.state.queue.push(tracks);
+            let extra = if self.state.queue.pending().is_empty() {
+                String::new()
+            } else {
+                format!(" (+{} more queued)", self.state.queue.pending().len())
+            };
+            let mut reply_msg = format!(
+                "Now playing: **{}** by {} (`{}`){extra}",
                 first.title,
                 first.author,
-                if n == 1 { "" } else { "s" }
-            ),
-        });
-    }
-}
-
-/// Handles `!skip`: aborts the current track and advances the queue,
-/// starting the next track (or the silence when the queue empties).
-async fn handle_skip(state: &mut Supervisor, guild_id: Id<GuildMarker>, prefix: &str) -> String {
-    if state.guild_id != Some(guild_id) {
-        return "Not connected to voice in this server.".to_string();
-    }
-    let Some(skipped) = state.queue.now_playing() else {
-        return format!(
-            "Nothing is playing. Start something with `{prefix}play <query>`, or `{prefix}leave` to disconnect."
-        );
-    };
-    let skipped_title = skipped.title.clone();
-
-    match state.queue.advance() {
-        Some(track) => match start_track(state, track.clone()).await {
-            Ok(()) => format!(
-                "Skipped **{skipped_title}**. Now playing: **{}** by {}.",
-                track.title, track.author
-            ),
-            Err(err) => {
-                warn!(%err, "Failed to start the next track after a skip");
-                state.queue.retry_front(track);
-                play_idle_silence(state);
-                format!("Skipped, but failed to start the next track: {err}")
+                format_duration(first.duration_ms)
+            );
+            if let Err(err) = self.start_track(first.clone()).await {
+                warn!(
+                    %err,
+                    guild = %self.guild_id,
+                    "Failed to start the first track"
+                );
+                // Retain the failed track for a later retry without claiming it
+                // is currently playing.
+                self.state.queue.retry_front(first);
+                self.play_idle_silence();
+                reply_msg = format!("Failed to start playback: {err}");
             }
-        },
-        None => {
-            play_idle_silence(state);
-            format!("Skipped **{skipped_title}**. The queue is empty.")
+            let _ = req.reply.send(reply_msg);
+        } else {
+            let first = tracks[0].clone();
+            let extra = tracks.len() - 1;
+            self.state.queue.push(tracks);
+            let _ = req.reply.send(match extra {
+                0 => format!("Queued: **{}** by {}.", first.title, first.author),
+                n => format!(
+                    "Queued **{}** by {} and {n} more track{}.",
+                    first.title,
+                    first.author,
+                    if n == 1 { "" } else { "s" }
+                ),
+            });
         }
     }
-}
 
-/// Handles `!stop`: stops playback and clears the queue; the session stays
-/// live (in the voice channel) until `!leave`.
-fn handle_stop(state: &mut Supervisor, guild_id: Id<GuildMarker>, prefix: &str) -> String {
-    if state.guild_id != Some(guild_id) {
-        return "Not connected to voice in this server.".to_string();
-    }
-    if !state.queue.is_active() {
-        return format!(
-            "Nothing is playing. Start something with `{prefix}play <query>`, or `{prefix}leave` to disconnect."
-        );
-    }
+    /// Handles `!skip`: aborts the current track and advances the queue,
+    /// starting the next track (or the silence when the queue empties).
+    async fn handle_skip(&mut self, prefix: &str) -> String {
+        if !self.state.is_live() {
+            return "Not connected to voice in this server.".to_string();
+        }
+        let Some(skipped) = self.state.queue.now_playing() else {
+            return format!(
+                "Nothing is playing. Start something with `{prefix}play <query>`, or `{prefix}leave` to disconnect."
+            );
+        };
+        let skipped_title = skipped.title.clone();
 
-    let dropped = state.queue.clear();
-    play_idle_silence(state);
-    let where_is_bot = state
-        .session
-        .as_ref()
-        .and_then(|session| session.channel_id)
-        .map_or_else(
-            || "Still connected".to_string(),
-            |channel_id| format!("Still in <#{channel_id}>"),
-        );
-    format!(
-        "Stopped and cleared {dropped} track{}. {where_is_bot} — `{prefix}leave` to disconnect.",
-        if dropped == 1 { "" } else { "s" }
-    )
-}
-
-/// Handles `!queue`: lists the current track and the queue.
-fn handle_queue(state: &mut Supervisor, guild_id: Id<GuildMarker>, prefix: &str) -> String {
-    if state.guild_id != Some(guild_id) {
-        return "Not connected to voice in this server.".to_string();
-    }
-    if state.queue.is_empty() {
-        return format!("The queue is empty. Use `{prefix}play <query>` to add tracks.");
-    }
-
-    let mut lines = Vec::new();
-    if let Some(now) = state.queue.now_playing() {
-        lines.push(format!(
-            "Now playing: **{}** by {} (`{}`)",
-            now.title,
-            now.author,
-            format_duration(now.duration_ms)
-        ));
-    }
-    for (index, track) in state.queue.pending().iter().enumerate() {
-        lines.push(format!(
-            "{}. {} by {} (`{}`)",
-            index + 1,
-            track.title,
-            track.author,
-            format_duration(track.duration_ms)
-        ));
-    }
-    lines.join("\n")
-}
-
-/// Handles a track ending (stream EOF or an unrecoverable failure): advances
-/// the queue. If the queue is empty, the silence takes over (the session
-/// stays live). Stale generations (the pump was already replaced by a
-/// skip/stop/new track) are discarded.
-async fn handle_track_finished(state: &mut Supervisor, guild_id: Id<GuildMarker>, generation: u64) {
-    if state.guild_id != Some(guild_id) {
-        return; // Session ended or moved; the notification is stale.
-    }
-    if generation != state.track_generation {
-        debug!("Discarding a stale track-end notification (generation {generation}).");
-        return;
-    }
-
-    match state.queue.advance() {
-        Some(track) => {
-            info!(title = %track.title, "Advancing to the next track");
-            if let Err(err) = start_track(state, track.clone()).await {
-                warn!(%err, "Failed to start the next track");
-                state.queue.retry_front(track);
-                play_idle_silence(state);
+        match self.state.queue.advance() {
+            Some(track) => match self.start_track(track.clone()).await {
+                Ok(()) => format!(
+                    "Skipped **{skipped_title}**. Now playing: **{}** by {}.",
+                    track.title, track.author
+                ),
+                Err(err) => {
+                    warn!(
+                        %err,
+                        guild = %self.guild_id,
+                        "Failed to start the next track after a skip"
+                    );
+                    self.state.queue.retry_front(track);
+                    self.play_idle_silence();
+                    format!("Skipped, but failed to start the next track: {err}")
+                }
+            },
+            None => {
+                self.play_idle_silence();
+                format!("Skipped **{skipped_title}**. The queue is empty.")
             }
         }
-        None => {
-            debug!("Queue empty after track end; playing the silence.");
-            play_idle_silence(state);
+    }
+
+    /// Handles `!stop`: stops playback and clears the queue; the session stays
+    /// live (in the voice channel) until `!leave`.
+    fn handle_stop(&mut self, prefix: &str) -> String {
+        if !self.state.is_live() {
+            return "Not connected to voice in this server.".to_string();
+        }
+        if !self.state.queue.is_active() {
+            return format!(
+                "Nothing is playing. Start something with `{prefix}play <query>`, or `{prefix}leave` to disconnect."
+            );
+        }
+
+        let dropped = self.state.queue.clear();
+        self.play_idle_silence();
+        let where_is_bot = self
+            .state
+            .session
+            .as_ref()
+            .and_then(|session| session.channel_id)
+            .map_or_else(
+                || "Still connected".to_string(),
+                |channel_id| format!("Still in <#{channel_id}>"),
+            );
+        format!(
+            "Stopped and cleared {dropped} track{}. {where_is_bot} — `{prefix}leave` to disconnect.",
+            if dropped == 1 { "" } else { "s" }
+        )
+    }
+
+    /// Handles `!queue`: lists the current track and the queue.
+    fn handle_queue(&mut self, prefix: &str) -> String {
+        if !self.state.is_live() {
+            return "Not connected to voice in this server.".to_string();
+        }
+        if self.state.queue.is_empty() {
+            return format!("The queue is empty. Use `{prefix}play <query>` to add tracks.");
+        }
+
+        let mut lines = Vec::new();
+        if let Some(now) = self.state.queue.now_playing() {
+            lines.push(format!(
+                "Now playing: **{}** by {} (`{}`)",
+                now.title,
+                now.author,
+                format_duration(now.duration_ms)
+            ));
+        }
+        for (index, track) in self.state.queue.pending().iter().enumerate() {
+            lines.push(format!(
+                "{}. {} by {} (`{}`)",
+                index + 1,
+                track.title,
+                track.author,
+                format_duration(track.duration_ms)
+            ));
+        }
+        lines.join("\n")
+    }
+
+    /// Handles a track ending (stream EOF or an unrecoverable failure): advances
+    /// the queue. If the queue is empty, the silence takes over (the session
+    /// stays live). Stale generations (the pump was already replaced by a
+    /// skip/stop/new track) are discarded.
+    async fn handle_track_finished(&mut self, generation: u64) {
+        if !self.state.is_current_generation(generation) {
+            debug!(
+                guild = %self.guild_id,
+                "Discarding a stale track-end notification (generation {generation})."
+            );
+            return;
+        }
+
+        match self.state.queue.advance() {
+            Some(track) => {
+                info!(guild = %self.guild_id, title = %track.title, "Advancing to the next track");
+                if let Err(err) = self.start_track(track.clone()).await {
+                    warn!(%err, guild = %self.guild_id, "Failed to start the next track");
+                    self.state.queue.retry_front(track);
+                    self.play_idle_silence();
+                }
+            }
+            None => {
+                debug!(
+                    guild = %self.guild_id,
+                    "Queue empty after track end; playing the silence."
+                );
+                self.play_idle_silence();
+            }
         }
     }
-}
 
-/// Starts a track by opening its source-specific media stream and decoding it
-/// through FFmpeg. The active pump is cancelled before the replacement request
-/// so a previous track cannot continue after a skip or failed transition.
-async fn start_track(state: &mut Supervisor, track: QueuedTrack) -> Result<()> {
-    let lavalink = state.lavalink.clone().ok_or_else(|| {
-        exn::Exn::new(crate::error::AppError::internal("Music is not configured."))
-    })?;
-    let guild_id = state.guild_id.ok_or_else(|| {
-        exn::Exn::new(crate::error::AppError::internal(
-            "No voice session is live.",
-        ))
-    })?;
+    /// Starts a track by opening its source-specific media stream and decoding it
+    /// through FFmpeg. The active pump is cancelled before the replacement request
+    /// so a previous track cannot continue after a skip or failed transition.
+    async fn start_track(&mut self, track: QueuedTrack) -> Result<()> {
+        let lavalink = self.lavalink.clone().ok_or_else(|| {
+            exn::Exn::new(crate::error::AppError::internal("Music is not configured."))
+        })?;
+        let guild_id = self.guild_id;
 
-    if state.session.is_none() {
-        return Err(exn::Exn::new(crate::error::AppError::internal(
-            "No voice session is live.",
-        )));
+        if self.state.session.is_none() {
+            return Err(exn::Exn::new(crate::error::AppError::internal(
+                "No voice session is live.",
+            )));
+        }
+        if !track.source_name.eq_ignore_ascii_case("youtube") {
+            return Err(exn::Exn::new(crate::error::AppError::internal(format!(
+                "The '{}' source is not supported by this playback adapter; only YouTube tracks can currently be streamed.",
+                track.source_name
+            ))));
+        }
+
+        // Cancel the current pump and invalidate its completion notification
+        // before doing network I/O. A late notification from the previous track
+        // must not advance the queue while this track is being prepared.
+        let generation = self.state.next_generation();
+        if let Some(active) = self.state.session.as_mut() {
+            active.pump.abort();
+            active.source.clear_buffer();
+        } else {
+            return Err(exn::Exn::new(crate::error::AppError::internal(
+                "The voice session ended before playback could start.",
+            )));
+        }
+
+        let title = track.title.clone();
+        let identifier = track.identifier.clone();
+        let response =
+            match tokio::time::timeout(NETWORK_TIMEOUT, lavalink.load_youtube_stream(&identifier))
+                .await
+            {
+                Ok(result) => result?,
+                Err(_) => {
+                    return Err(exn::Exn::new(crate::error::AppError::internal(
+                        "Timed out while opening the media stream.",
+                    )));
+                }
+            };
+
+        let active = self.state.session.as_mut().ok_or_else(|| {
+            exn::Exn::new(crate::error::AppError::internal(
+                "The voice session ended before playback could start.",
+            ))
+        })?;
+        active.pump = tokio::spawn(music_pump(
+            guild_id,
+            generation,
+            active.source.clone(),
+            response,
+            lavalink,
+            track,
+            self.tx.clone(),
+        ));
+        info!(guild = %guild_id, title = %title, identifier = %identifier, "Started YouTube track decoding");
+        Ok(())
     }
-    if !track.source_name.eq_ignore_ascii_case("youtube") {
-        return Err(exn::Exn::new(crate::error::AppError::internal(format!(
-            "The '{}' source is not supported by this playback adapter; only YouTube tracks can currently be streamed.",
-            track.source_name
-        ))));
-    }
 
-    // Cancel the current pump and invalidate its completion notification
-    // before doing network I/O. A late notification from the previous track
-    // must not advance the queue while this track is being prepared.
-    state.track_generation += 1;
-    let generation = state.track_generation;
-    if let Some(active) = state.session.as_mut() {
-        active.pump.abort();
-        active.source.clear_buffer();
-    } else {
-        return Err(exn::Exn::new(crate::error::AppError::internal(
-            "The voice session ended before playback could start.",
-        )));
-    }
-
-    let title = track.title.clone();
-    let identifier = track.identifier.clone();
-    let response = lavalink.load_youtube_stream(&identifier).await?;
-
-    let active = state.session.as_mut().ok_or_else(|| {
-        exn::Exn::new(crate::error::AppError::internal(
-            "The voice session ended before playback could start.",
-        ))
-    })?;
-    active.pump = tokio::spawn(music_pump(
-        guild_id,
-        generation,
-        active.source.clone(),
-        response,
-        lavalink,
-        track,
-        state.tx.clone(),
-    ));
-    info!(title = %title, identifier = %identifier, "Started YouTube track decoding");
-    Ok(())
-}
-
-/// Keeps the published microphone track alive with silence while the bot is
-/// connected but has no active music. No audible tone is generated.
-fn play_idle_silence(state: &mut Supervisor) {
-    if let Some(active) = state.session.as_mut() {
-        active.pump.abort();
-        active.source.clear_buffer();
-        active.pump = tokio::spawn(silence_pump(active.source.clone()));
+    /// Keeps the published microphone track alive with silence while the bot is
+    /// connected but has no active music. No audible tone is generated.
+    fn play_idle_silence(&mut self) {
+        if let Some(active) = self.state.session.as_mut() {
+            active.pump.abort();
+            active.source.clear_buffer();
+            active.pump = tokio::spawn(silence_pump(active.source.clone()));
+        }
     }
 }
 
@@ -1017,7 +1065,13 @@ async fn send_op4(
         longitude: None,
         p2p: Some(false),
     });
-    crate::error::fluxer(ctx.send_any_gateway_message(msg).await)
+    let send = ctx.send_any_gateway_message(msg);
+    match tokio::time::timeout(NETWORK_TIMEOUT, send).await {
+        Ok(result) => crate::error::fluxer(result),
+        Err(_) => Err(exn::Exn::new(AppError::internal(
+            "The gateway voice-state update timed out.",
+        ))),
+    }
 }
 
 /// A connected LiveKit room with its published audio source, before any
@@ -1076,15 +1130,25 @@ async fn connect_room(
     let mut room_options = RoomOptions::default();
     room_options.single_peer_connection = false;
 
-    let (room, _events) = Room::connect(resolved.url, &token, room_options)
-        .await
-        .map_err(|err| {
-            AppError::internal(format!(
-                "LiveKit connect failed: {err} (endpoint: {}, source: {})",
-                resolved.url,
-                resolved.source.as_str()
-            ))
-        })?;
+    let connected = tokio::time::timeout(
+        NETWORK_TIMEOUT,
+        Room::connect(resolved.url, &token, room_options),
+    )
+    .await
+    .map_err(|_| {
+        AppError::internal(format!(
+            "LiveKit connect timed out (endpoint: {}, source: {})",
+            resolved.url,
+            resolved.source.as_str()
+        ))
+    })?;
+    let (room, _events) = connected.map_err(|err| {
+        AppError::internal(format!(
+            "LiveKit connect failed: {err} (endpoint: {}, source: {})",
+            resolved.url,
+            resolved.source.as_str()
+        ))
+    })?;
 
     // Create the audio source and publish it. Every pump (silence or music)
     // captures frames into this source.
@@ -1138,7 +1202,7 @@ async fn silence_pump(source: NativeAudioSource) {
     }
 }
 
-/// Decodes one compressed track through FFmpeg and notifies the supervisor
+/// Decodes one compressed track through FFmpeg and notifies the guild's actor
 /// when playback finishes. A mid-stream interruption (a truncated upstream
 /// body, a read timeout, or a decoder stall) is retried once from the start of
 /// the track, because the plugin has no Range support and a retry restarts the
@@ -1152,7 +1216,7 @@ async fn music_pump(
     response: reqwest::Response,
     lavalink: LavalinkClient,
     track: QueuedTrack,
-    tx: mpsc::UnboundedSender<SupervisorCommand>,
+    tx: mpsc::UnboundedSender<GuildCommand>,
 ) {
     let mut pending_response = Some(response);
     let mut retried = false;
@@ -1212,14 +1276,7 @@ async fn music_pump(
         }
     };
 
-    if should_advance
-        && tx
-            .send(SupervisorCommand::TrackFinished {
-                guild_id,
-                generation,
-            })
-            .is_err()
-    {
+    if should_advance && tx.send(GuildCommand::TrackFinished { generation }).is_err() {
         warn!("Voice supervisor is gone; dropping a track-end notification.");
     }
 }
@@ -1237,5 +1294,79 @@ fn end_session(session: &mut Option<ActiveSession>) {
                 debug!(%err, "Failed to close the LiveKit room cleanly");
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn track(title: &str) -> QueuedTrack {
+        QueuedTrack {
+            identifier: title.to_string(),
+            source_name: "youtube".to_string(),
+            title: title.to_string(),
+            author: "author".to_string(),
+            duration_ms: 60_000,
+        }
+    }
+
+    #[test]
+    fn stale_generations_cannot_advance_the_queue() {
+        let mut state = GuildState::default();
+        assert!(state.is_current_generation(0));
+        let first = state.next_generation();
+        assert_eq!(first, 1);
+        assert!(state.is_current_generation(first));
+        let second = state.next_generation();
+        assert_ne!(first, second);
+        assert!(!state.is_current_generation(first));
+        assert!(state.is_current_generation(second));
+    }
+
+    #[test]
+    fn a_fresh_guild_state_is_disconnected_and_idle() {
+        let state = GuildState::default();
+        assert!(!state.is_live());
+        assert!(!state.is_joining());
+        assert!(state.queue.is_empty());
+        assert!(state.pending_reply.is_none());
+        assert!(state.pending_play.is_none());
+    }
+
+    #[test]
+    fn leave_clears_pending_join_and_queue() {
+        let mut state = GuildState::default();
+        state.queue.start(track("a"));
+        state.queue.push([track("b")]);
+        state.pending = Some(PendingJoin {
+            channel_id: Id::new(10),
+            prefix: "!".to_string(),
+            connecting: false,
+        });
+        assert!(state.is_joining());
+
+        let (reply, play) = state.clear_for_leave();
+        assert!(reply.is_none());
+        assert!(play.is_none());
+        assert!(state.queue.is_empty());
+        assert!(!state.is_joining());
+        // The generation counter is monotonic and survives a leave so a late
+        // pump notification cannot look current.
+        let generation = state.next_generation();
+        state.clear_for_leave();
+        assert!(!state.is_current_generation(generation));
+    }
+
+    #[test]
+    fn guild_states_do_not_share_queue_or_generation() {
+        let mut a = GuildState::default();
+        let mut b = GuildState::default();
+        a.queue.start(track("a"));
+        b.queue.start(track("b"));
+        assert_eq!(a.queue.now_playing().map(|t| t.title.as_str()), Some("a"));
+        assert_eq!(b.queue.now_playing().map(|t| t.title.as_str()), Some("b"));
+        assert_eq!(a.next_generation(), 1);
+        assert_eq!(b.track_generation, 0);
     }
 }
