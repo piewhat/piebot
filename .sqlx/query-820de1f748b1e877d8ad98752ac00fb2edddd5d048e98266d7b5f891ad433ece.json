@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT user_id, phrase, \"time\" FROM wisdom WHERE guild_id = $1 AND phrase ILIKE $2 LIMIT 1",
+  "query": "SELECT user_id, phrase, created_at FROM wisdom WHERE guild_id = $1 ORDER BY RANDOM() LIMIT 1",
   "describe": {
     "columns": [
       {
@@ -15,21 +15,20 @@
       },
       {
         "ordinal": 2,
-        "name": "time",
-        "type_info": "Timestamp"
+        "name": "created_at",
+        "type_info": "Timestamptz"
       }
     ],
     "parameters": {
       "Left": [
-        "Int8",
-        "Text"
+        "Int8"
       ]
     },
     "nullable": [
       false,
       false,
-      true
+      false
     ]
   },
-  "hash": "221137485b47a665c45515fe52d9e7213e5db3791ede3b9ff91f6f952858b8f3"
+  "hash": "820de1f748b1e877d8ad98752ac00fb2edddd5d048e98266d7b5f891ad433ece"
 }

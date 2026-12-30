@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT user_id FROM \"quote\" WHERE guild_id = $1 AND name = $2 LIMIT 1",
+  "query": "SELECT user_id FROM quote WHERE guild_id = $1 AND name = $2",
   "describe": {
     "columns": [
       {
@@ -19,5 +19,5 @@
       false
     ]
   },
-  "hash": "187dc3a66067f2e87c0fcb472a3394bed19fd522335d15b5e7fb0535379135e8"
+  "hash": "1be9023d990e81fdbcda892d56f1ed37760fb7ac33b33a14ae7ca64c227e2374"
 }

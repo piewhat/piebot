@@ -2,6 +2,7 @@ mod args;
 mod base_url;
 mod commands;
 mod context;
+mod db;
 mod error;
 mod ids;
 mod starboard;

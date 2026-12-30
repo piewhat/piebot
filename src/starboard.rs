@@ -24,7 +24,9 @@ use fluxer_neptunium::{
 
 use crate::{
     context::{BotContext, StarboardEntry, display_name},
+    db::starboard as starboard_db,
     error::Result,
+    ids::DbId,
 };
 
 /// The star emoji the starboard reacts to.
@@ -142,6 +144,31 @@ fn format_starboard_embed(ctx: &BotContext, message: &Message, stars: u32) -> Ri
         .build()
 }
 
+/// Looks up the starboard entry for `message_id`, consulting the in-memory
+/// cache first and then the database (so entries survive a restart).
+async fn lookup_entry(
+    ctx: &BotContext,
+    message_id: Id<MessageMarker>,
+) -> Result<Option<StarboardEntry>> {
+    if let Some(entry) = ctx.starboard.entries.get(&message_id) {
+        return Ok(Some(*entry));
+    }
+
+    let row = starboard_db::find_starboard_entry(&ctx.services.db, DbId::new(message_id).as_i64())
+        .await?;
+
+    let Some(row) = row else {
+        return Ok(None);
+    };
+
+    let entry = StarboardEntry {
+        channel_id: DbId::channel(row.starboard_channel_id).inner(),
+        message_id: DbId::message(row.starboard_message_id).inner(),
+    };
+    ctx.starboard.entries.insert(message_id, entry);
+    Ok(Some(entry))
+}
+
 /// Creates or updates the starboard entry for a message that crossed the
 /// star threshold.
 async fn upsert_starboard_entry(
@@ -153,8 +180,7 @@ async fn upsert_starboard_entry(
 ) -> Result<()> {
     let embed = format_starboard_embed(ctx, message, stars);
 
-    if let Some(entry) = ctx.starboard.entries.get(&message.id) {
-        let entry = *entry;
+    if let Some(entry) = lookup_entry(ctx, message.id).await? {
         fluxer
             .get_http_client()
             .execute(EditMessage {
@@ -185,6 +211,16 @@ async fn upsert_starboard_entry(
         })
         .await
         .or_raise(|| crate::error::AppError::internal("Failed to create the starboard message"))?;
+
+    starboard_db::save_starboard_entry(
+        &ctx.services.db,
+        DbId::new(message.id).as_i64(),
+        DbId::new(guild_id).as_i64(),
+        DbId::new(message.channel_id).as_i64(),
+        DbId::new(starboard_channel_id).as_i64(),
+        DbId::new(sent.id).as_i64(),
+    )
+    .await?;
 
     ctx.starboard.entries.insert(
         message.id,
@@ -237,7 +273,7 @@ pub async fn handle_reaction_remove(
         return Ok(());
     }
 
-    let Some(entry) = ctx.starboard.entries.get(&event.message_id).map(|v| *v) else {
+    let Some(entry) = lookup_entry(&ctx, event.message_id).await? else {
         return Ok(());
     };
 
@@ -256,6 +292,11 @@ pub async fn handle_reaction_remove(
                 crate::error::AppError::internal("Failed to delete the starboard message")
             })?;
 
+        starboard_db::delete_starboard_entry(
+            &ctx.services.db,
+            DbId::new(event.message_id).as_i64(),
+        )
+        .await?;
         ctx.starboard.entries.remove(&event.message_id);
     } else {
         let embed = format_starboard_embed(&ctx, &message, stars);

@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO starboard_entries (original_message_id, guild_id, original_channel_id, starboard_channel_id, starboard_message_id) VALUES ($1, $2, $3, $4, $5) ON CONFLICT (original_message_id) DO UPDATE SET original_channel_id = EXCLUDED.original_channel_id, starboard_channel_id = EXCLUDED.starboard_channel_id, starboard_message_id = EXCLUDED.starboard_message_id",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8",
+        "Int8",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "7120c207c8468cd61f8ce66cfe75b9aa687ff8c10968f0c85516d393e7972489"
+}

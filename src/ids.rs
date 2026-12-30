@@ -7,7 +7,7 @@
 
 use fluxer_neptunium::model::id::{
     Id,
-    marker::{ChannelMarker, GuildMarker, IdMarker, UserMarker},
+    marker::{ChannelMarker, GuildMarker, IdMarker, MessageMarker, UserMarker},
 };
 
 /// A snowflake ID on its way to or from Postgres (`int8` columns).
@@ -59,15 +59,20 @@ impl DbId<UserMarker> {
 
 impl DbId<ChannelMarker> {
     /// Rebuilds a channel ID from a database value.
-    #[cfg(test)]
     #[must_use]
     pub fn channel(value: i64) -> Self {
         Self(Id::new(value as u64))
     }
 }
 
-// Note: `DbId<MessageMarker>` has no row-reading constructor because the
-// starboard state is in-memory; message IDs never round-trip through Postgres.
+impl DbId<MessageMarker> {
+    /// Rebuilds a message ID from a database value (the starboard persists
+    /// message IDs).
+    #[must_use]
+    pub fn message(value: i64) -> Self {
+        Self(Id::new(value as u64))
+    }
+}
 
 #[cfg(test)]
 mod tests {

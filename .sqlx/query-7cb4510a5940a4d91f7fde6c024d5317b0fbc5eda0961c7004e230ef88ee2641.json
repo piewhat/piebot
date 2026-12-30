@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT user_id FROM wisdom WHERE guild_id = $1 AND phrase = $2 LIMIT 1",
+  "query": "SELECT user_id FROM wisdom WHERE guild_id = $1 AND phrase = $2",
   "describe": {
     "columns": [
       {
@@ -19,5 +19,5 @@
       false
     ]
   },
-  "hash": "f5b4a912cae34fbabe2f68f4c71ab9455f5d206de29fc954fae14147a0062dd1"
+  "hash": "7cb4510a5940a4d91f7fde6c024d5317b0fbc5eda0961c7004e230ef88ee2641"
 }

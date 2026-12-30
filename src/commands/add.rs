@@ -1,14 +1,13 @@
-use exn::ResultExt;
 use fluxer_neptunium::{
     cache::CachedMessage,
     model::id::{Id, marker::GuildMarker},
     prelude::*,
 };
-use sqlx::types::time::{OffsetDateTime, PrimitiveDateTime};
 
 use crate::{
     commands::parse::{AddArgs, Kind},
     context::BotContext,
+    db::{InsertOutcome, quote as quote_db, wisdom as wisdom_db},
     error::Result,
     ids::DbId,
 };
@@ -104,26 +103,21 @@ async fn handle_wisdom(
     guild_id: Id<GuildMarker>,
     phrase: &str,
 ) -> Result<()> {
-    let now = OffsetDateTime::now_utc();
-    let time = PrimitiveDateTime::new(now.date(), now.time());
-
-    sqlx::query!(
-        r#"INSERT INTO wisdom (guild_id, user_id, phrase, "time") VALUES ($1, $2, $3, $4) RETURNING phrase"#,
+    // A wisdom is identified by (guild_id, phrase): a duplicate is the same
+    // phrase already stored in this guild, whoever added it.
+    let outcome = wisdom_db::add_wisdom(
+        &ctx.services.db,
         DbId::new(guild_id).as_i64(),
         DbId::new(message.author.load().id).as_i64(),
         phrase,
-        time
     )
-    .fetch_one(&ctx.services.db)
-    .await
-    .or_raise(|| {
-        // The primary key is (guild_id, user_id, phrase) — a duplicate means
-        // the phrase was already added.
-        // TODO: distinguish duplicate-key from other errors if needed.
-        crate::error::AppError::internal("Database error while adding wisdom")
-    })?;
+    .await?;
 
-    crate::error::fluxer(message.reply(fluxer, "Wisdom added.").await)?;
+    let reply = match outcome {
+        InsertOutcome::Inserted => "Wisdom added.",
+        InsertOutcome::AlreadyExists => "That wisdom already exists in this server.",
+    };
+    crate::error::fluxer(message.reply(fluxer, reply).await)?;
     Ok(())
 }
 
@@ -135,26 +129,22 @@ async fn handle_quote(
     name: &str,
     url: reqwest::Url,
 ) -> Result<()> {
-    let now = OffsetDateTime::now_utc();
-    let time = PrimitiveDateTime::new(now.date(), now.time());
-
-    sqlx::query!(
-        r#"INSERT INTO "quote" (guild_id, name, url, user_id, "time") VALUES ($1, $2, $3, $4, $5) RETURNING name"#,
+    // A quote is identified by (guild_id, name), compared case-sensitively:
+    // a duplicate is the same name already stored in this guild.
+    let outcome = quote_db::add_quote(
+        &ctx.services.db,
         DbId::new(guild_id).as_i64(),
+        DbId::new(message.author.load().id).as_i64(),
         name,
         url.as_str(),
-        DbId::new(message.author.load().id).as_i64(),
-        time
     )
-    .fetch_one(&ctx.services.db)
-    .await
-    .or_raise(|| {
-        // The primary key is (name, guild_id).
-        // TODO: distinguish duplicate-key from other errors if needed.
-        crate::error::AppError::internal("Database error while adding quote")
-    })?;
+    .await?;
 
-    crate::error::fluxer(message.reply(fluxer, "Quote added.").await)?;
+    let reply = match outcome {
+        InsertOutcome::Inserted => "Quote added.",
+        InsertOutcome::AlreadyExists => "That quote already exists in this server.",
+    };
+    crate::error::fluxer(message.reply(fluxer, reply).await)?;
     Ok(())
 }
 

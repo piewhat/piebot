@@ -1,4 +1,3 @@
-use exn::ResultExt;
 use fluxer_neptunium::{
     cache::CachedMessage,
     model::id::{Id, marker::GuildMarker},
@@ -11,6 +10,7 @@ use crate::{
         parse::{Kind, RemoveArgs},
     },
     context::BotContext,
+    db::{quote as quote_db, wisdom as wisdom_db},
     error::Result,
     ids::DbId,
 };
@@ -132,41 +132,10 @@ async fn fetch_own_entries(
     let user_id = DbId::new(user_id).as_i64();
     let guild_id = DbId::new(guild_id).as_i64();
 
-    let rows: Vec<EntryRow> = match kind {
-        Kind::Wisdom => {
-            sqlx::query_as!(
-                EntryRow,
-                r#"SELECT phrase AS "entry!: String" FROM wisdom WHERE guild_id = $1 AND user_id = $2 ORDER BY phrase ASC"#,
-                guild_id,
-                user_id
-            )
-            .fetch_all(&ctx.services.db)
-            .await
-            .or_raise(|| {
-                crate::error::AppError::internal("Database error while listing wisdoms")
-            })?
-        }
-        Kind::Quote => {
-            sqlx::query_as!(
-                EntryRow,
-                r#"SELECT name AS "entry!: String" FROM "quote" WHERE guild_id = $1 AND user_id = $2 ORDER BY name ASC"#,
-                guild_id,
-                user_id
-            )
-            .fetch_all(&ctx.services.db)
-            .await
-            .or_raise(|| {
-                crate::error::AppError::internal("Database error while listing quotes")
-            })?
-        }
-    };
-
-    Ok(rows.into_iter().map(|row| row.entry).collect())
-}
-
-#[derive(sqlx::FromRow)]
-struct EntryRow {
-    entry: String,
+    match kind {
+        Kind::Wisdom => wisdom_db::list_own_wisdom(&ctx.services.db, guild_id, user_id).await,
+        Kind::Quote => quote_db::list_own_quotes(&ctx.services.db, guild_id, user_id).await,
+    }
 }
 
 async fn handle_wisdom(
@@ -178,16 +147,9 @@ async fn handle_wisdom(
 ) -> Result<()> {
     let author_id = DbId::new(message.author.load().id).as_i64();
 
-    let owner = sqlx::query!(
-        r#"SELECT user_id FROM wisdom WHERE guild_id = $1 AND phrase = $2 LIMIT 1"#,
-        DbId::new(guild_id).as_i64(),
-        phrase
-    )
-    .fetch_optional(&ctx.services.db)
-    .await
-    .or_raise(|| {
-        crate::error::AppError::internal("Database error while checking wisdom ownership")
-    })?;
+    let owner =
+        wisdom_db::find_wisdom_owner(&ctx.services.db, DbId::new(guild_id).as_i64(), phrase)
+            .await?;
 
     let Some(owner) = owner else {
         crate::error::fluxer(message.reply(fluxer, "Wisdom not found.").await)?;
@@ -195,7 +157,7 @@ async fn handle_wisdom(
     };
 
     // Owners may remove their own wisdom; administrators may remove anyone's.
-    if owner.user_id != author_id
+    if owner != author_id
         && !ctx
             .is_administrator(fluxer, guild_id, message.author.load().id)
             .await
@@ -211,14 +173,14 @@ async fn handle_wisdom(
         return Ok(());
     }
 
-    sqlx::query!(
-        r#"DELETE FROM wisdom WHERE guild_id = $1 AND phrase = $2"#,
-        DbId::new(guild_id).as_i64(),
-        phrase
-    )
-    .execute(&ctx.services.db)
-    .await
-    .or_raise(|| crate::error::AppError::internal("Database error while removing wisdom"))?;
+    let removed =
+        wisdom_db::remove_wisdom(&ctx.services.db, DbId::new(guild_id).as_i64(), phrase).await?;
+    if !removed {
+        // The row vanished between the ownership check and the delete (a
+        // concurrent `!remove`): report it rather than claiming success.
+        crate::error::fluxer(message.reply(fluxer, "Wisdom not found.").await)?;
+        return Ok(());
+    }
 
     crate::error::fluxer(
         message
@@ -237,16 +199,8 @@ async fn handle_quote(
 ) -> Result<()> {
     let author_id = DbId::new(message.author.load().id).as_i64();
 
-    let owner = sqlx::query!(
-        r#"SELECT user_id FROM "quote" WHERE guild_id = $1 AND name = $2 LIMIT 1"#,
-        DbId::new(guild_id).as_i64(),
-        name
-    )
-    .fetch_optional(&ctx.services.db)
-    .await
-    .or_raise(|| {
-        crate::error::AppError::internal("Database error while checking quote ownership")
-    })?;
+    let owner =
+        quote_db::find_quote_owner(&ctx.services.db, DbId::new(guild_id).as_i64(), name).await?;
 
     let Some(owner) = owner else {
         crate::error::fluxer(message.reply(fluxer, "Quote not found.").await)?;
@@ -254,7 +208,7 @@ async fn handle_quote(
     };
 
     // Owners may remove their own quote; administrators may remove anyone's.
-    if owner.user_id != author_id
+    if owner != author_id
         && !ctx
             .is_administrator(fluxer, guild_id, message.author.load().id)
             .await
@@ -270,14 +224,14 @@ async fn handle_quote(
         return Ok(());
     }
 
-    sqlx::query!(
-        r#"DELETE FROM "quote" WHERE guild_id = $1 AND name = $2"#,
-        DbId::new(guild_id).as_i64(),
-        name
-    )
-    .execute(&ctx.services.db)
-    .await
-    .or_raise(|| crate::error::AppError::internal("Database error while removing quote"))?;
+    let removed =
+        quote_db::remove_quote(&ctx.services.db, DbId::new(guild_id).as_i64(), name).await?;
+    if !removed {
+        // The row vanished between the ownership check and the delete (a
+        // concurrent `!remove`): report it rather than claiming success.
+        crate::error::fluxer(message.reply(fluxer, "Quote not found.").await)?;
+        return Ok(());
+    }
 
     crate::error::fluxer(
         message

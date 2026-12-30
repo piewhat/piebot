@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "DELETE FROM \"quote\" WHERE guild_id = $1 AND name = $2",
+  "query": "DELETE FROM quote WHERE guild_id = $1 AND name = $2",
   "describe": {
     "columns": [],
     "parameters": {
@@ -11,5 +11,5 @@
     },
     "nullable": []
   },
-  "hash": "e3dde38a72c9d4f9afd92a7b2653a257271541536b3148484f6d92187303f6d3"
+  "hash": "f50bfd10b7ae55e5468d789db9ed711db89764291084082d8444c617485d4c38"
 }
