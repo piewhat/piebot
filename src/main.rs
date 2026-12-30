@@ -89,18 +89,32 @@ async fn run() -> Result<()> {
         instance_root,
     };
 
-    // The music server (NodeLink). Optional: without it the music commands
-    // reply "Music is not configured on this bot."
-    let nodelink = std::env::var("NODELINK_URL").ok().map(|url| {
-        let password = std::env::var("NODELINK_PASSWORD").unwrap_or_default();
+    // Lavalink is optional. Its typed client is used for v4 track resolution;
+    // the YouTube Source plugin stream is fetched separately and decoded by
+    // FFmpeg before the samples are sent to LiveKit.
+    let lavalink_url = std::env::var("LAVALINK_URL")
+        .ok()
+        .or_else(|| std::env::var("NODELINK_URL").ok());
+    let lavalink = if let Some(url) = lavalink_url {
+        let password = std::env::var("LAVALINK_PASSWORD")
+            .ok()
+            .or_else(|| std::env::var("NODELINK_PASSWORD").ok())
+            .unwrap_or_default();
         if password.is_empty() {
-            tracing::warn!("NODELINK_PASSWORD is not set; NodeLink calls will be rejected.");
+            tracing::warn!("LAVALINK_PASSWORD is empty; Lavalink requests may be rejected.");
         }
-        crate::voice::nodelink::NodeLinkClient::new(url, password)
-    });
-    if nodelink.is_none() {
-        info!("NODELINK_URL is not set; music playback is disabled.");
-    }
+        Some(
+            crate::voice::lavalink::LavalinkClient::new(
+                url,
+                password,
+                u64::from(user_id),
+            )
+            .await?,
+        )
+    } else {
+        info!("LAVALINK_URL is not set; music playback is disabled.");
+        None
+    };
 
     // Voice transport override: when set, the bot connects to the operator's
     // LiveKit server (LIVEKIT_URL) instead of the endpoint from the Fluxer
@@ -115,7 +129,7 @@ async fn run() -> Result<()> {
         );
     }
 
-    let services = Services::new(db, nodelink, livekit_config);
+    let services = Services::new(db, lavalink, livekit_config);
     let ctx = Arc::new(BotContext::new(config, services));
 
     let handler = commands::Handler {

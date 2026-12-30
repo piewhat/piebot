@@ -59,14 +59,16 @@ COPY . .
 
 # Compile only: `cargo install --path .` refuses to install a package without
 # a version constraint, so the runtime stage copies the binary from here.
-# --locked keeps dependency versions deterministic (Cargo.lock is tracked).
-RUN cargo build --release --locked
+# The lavalink-rs dependency is new to this branch. Cargo resolves it and
+# updates Cargo.lock during the image build; run `cargo check` locally and
+# commit the resulting lockfile after validating the selected dependency graph.
+RUN cargo build --release
 
 FROM debian:trixie-slim AS runtime
 
 # libssl3 is the runtime counterpart of the native-tls (openssl-sys) link.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates libssl3 \
+    && apt-get install -y --no-install-recommends ca-certificates libssl3 ffmpeg \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /build/release/piebot /usr/local/bin/piebot

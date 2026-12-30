@@ -1,20 +1,23 @@
-//! Per-guild music queue state, plus decoding of NodeLink `loadtracks`
-//! responses into it.
+//! Per-guild music queue state, plus conversion of typed Lavalink track
+//! results into queue entries.
 //!
 //! This module is pure logic: no HTTP, no gateway, no I/O. The supervisor
 //! owns one [`GuildQueue`] per guild and mutates it only through these
 //! methods, so the whole queue lifecycle is unit-testable without a live
-//! NodeLink.
+//! Lavalink server.
 
-use serde::Deserialize;
+use lavalink_rs::model::track::{Track, TrackData, TrackLoadData};
 
-/// A track as the bot cares about it: the encoded payload (opaque to us —
-/// it is forwarded back to NodeLink for resolution and for `loadstream`)
-/// plus the display metadata.
+/// A track as the bot cares about it. The source-specific identifier is
+/// used to request media from the YouTube Source plugin; the encoded
+/// Lavalink track is deliberately not retained because Piebot does not use
+/// Lavalink's player endpoint.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueuedTrack {
-    /// The base64-encoded track string, forwarded to NodeLink verbatim.
-    pub encoded: String,
+    /// Source-specific identifier (a YouTube video ID for YouTube tracks).
+    pub identifier: String,
+    /// Lavalink source name, e.g. `youtube`.
+    pub source_name: String,
     /// The track title (for `!queue` and "now playing" messages).
     pub title: String,
     /// The track author/uploader (for `!queue` and "now playing" messages).
@@ -120,6 +123,14 @@ impl GuildQueue {
         self.pending.insert(0, track);
     }
 
+    /// Returns a failed-to-start current track to the front of the pending
+    /// queue so it can be retried later without falsely displaying it as
+    /// currently playing.
+    pub fn retry_front(&mut self, track: QueuedTrack) {
+        self.now_playing = None;
+        self.pending.insert(0, track);
+    }
+
     /// The total number of tracks (current + pending).
     //
     // Only the tests call this today; it is the natural companion to
@@ -131,143 +142,76 @@ impl GuildQueue {
     }
 }
 
-/// The subset of NodeLink's `loadtracks` response the bot needs.
+/// Converts a typed Lavalink v4 load result into the tracks Piebot queues.
 ///
-/// NodeLink returns `{loadType, data}` where `data` varies by load type:
-///
-/// - `track` / `episode`: a single track object
-/// - `search`: an array of track objects
-/// - `playlist` / `album` / `artist` / `station` / `podcast` / `show`:
-///   `{info, tracks: [...]}`
-/// - `empty`: no result
-/// - `error`: `{exception: {message}}`
-#[derive(Debug, Deserialize)]
-pub struct LoadResult {
-    /// The kind of result (see the module docs for the variants).
-    #[serde(rename = "loadType")]
-    pub load_type: String,
-    /// The payload; shape depends on `load_type`.
-    #[serde(default)]
-    pub data: serde_json::Value,
-}
-
-/// One track object inside a `LoadResult`.
-#[derive(Debug, Deserialize)]
-struct TrackJson {
-    /// The base64-encoded track string.
-    encoded: String,
-    /// Track metadata.
-    info: TrackInfoJson,
-}
-
-/// The track metadata the bot displays.
-#[derive(Debug, Deserialize)]
-struct TrackInfoJson {
-    /// The track title.
-    title: String,
-    /// The track author/uploader.
-    author: String,
-    /// The track duration in milliseconds.
-    length: u64,
-}
-
-/// The error payload of an `error` load result: NodeLink nests the
-/// message under `exception`.
-#[derive(Debug, Deserialize)]
-struct LoadErrorJson {
-    /// The exception wrapper from NodeLink.
-    exception: LoadExceptionJson,
-}
-
-/// The exception body of a NodeLink `error` load result.
-#[derive(Debug, Deserialize)]
-struct LoadExceptionJson {
-    /// The human-readable error message from NodeLink.
-    message: String,
-}
-
-/// Decodes a `loadtracks` response body into the tracks to enqueue.
-///
-/// Returns `Err(message)` for `empty` results and NodeLink `error` results;
-/// the message is suitable to show the user verbatim.
-pub fn decode_load_result(body: &serde_json::Value) -> Result<Vec<QueuedTrack>, String> {
-    let result: LoadResult = serde_json::from_value(body.clone())
-        .map_err(|err| format!("Unexpected response from the music server: {err}"))?;
-
-    match result.load_type.as_str() {
-        "track" | "episode" => {
-            let track: TrackJson = serde_json::from_value(result.data)
-                .map_err(|err| format!("Unexpected track in the response: {err}"))?;
-            Ok(vec![QueuedTrack {
-                encoded: track.encoded,
-                title: track.info.title,
-                author: track.info.author,
-                duration_ms: track.info.length,
-            }])
-        }
-        "search" => {
-            let tracks: Vec<TrackJson> = serde_json::from_value(result.data)
-                .map_err(|err| format!("Unexpected search results: {err}"))?;
-            if tracks.is_empty() {
-                return Err("No results found.".to_string());
+/// Lavalink v4 separates the result kind (`load_type`) from its payload.
+/// Track, search, and playlist results are supported; an empty result or
+/// server-side extraction error is returned as a user-facing message.
+pub fn decode_load_result(result: Track) -> Result<Vec<QueuedTrack>, String> {
+    let Some(data) = result.data else {
+        return match result.load_type {
+            lavalink_rs::model::track::TrackLoadType::Empty => {
+                Err("No results found.".to_string())
             }
-            Ok(tracks
-                .into_iter()
-                .map(|track| QueuedTrack {
-                    encoded: track.encoded,
-                    title: track.info.title,
-                    author: track.info.author,
-                    duration_ms: track.info.length,
-                })
-                .collect())
-        }
-        "playlist" | "album" | "artist" | "station" | "podcast" | "show" => {
-            let playlist: PlaylistJson = serde_json::from_value(result.data)
-                .map_err(|err| format!("Unexpected playlist in the response: {err}"))?;
-            Ok(playlist
-                .tracks
-                .into_iter()
-                .map(|track| QueuedTrack {
-                    encoded: track.encoded,
-                    title: track.info.title,
-                    author: track.info.author,
-                    duration_ms: track.info.length,
-                })
-                .collect())
-        }
-        "empty" => Err("No results found.".to_string()),
-        "error" => {
-            let err = serde_json::from_value::<LoadErrorJson>(result.data).ok();
-            match err {
-                Some(err) => Err(err.exception.message),
-                None => Err("The music server returned an error.".to_string()),
-            }
-        }
-        other => Err(format!(
-            "The music server returned an unknown load type: {other}"
-        )),
+            _ => Err("The music server returned no track data.".to_string()),
+        };
+    };
+
+    let tracks = match data {
+        TrackLoadData::Track(track) => vec![track],
+        TrackLoadData::Search(tracks) => tracks,
+        TrackLoadData::Playlist(playlist) => playlist.tracks,
+        TrackLoadData::Error(error) => return Err(error.message),
+    };
+
+    if tracks.is_empty() {
+        return Err("No results found.".to_string());
     }
+
+    Ok(tracks.into_iter().map(queued_track).collect())
 }
 
-/// The playlist-shaped payload of playlist/album/artist/... load results.
-#[derive(Debug, Deserialize)]
-struct PlaylistJson {
-    /// The playlist's tracks, in order.
-    #[serde(default)]
-    tracks: Vec<TrackJson>,
+fn queued_track(track: TrackData) -> QueuedTrack {
+    QueuedTrack {
+        identifier: track.info.identifier,
+        source_name: track.info.source_name,
+        title: track.info.title,
+        author: track.info.author,
+        duration_ms: track.info.length,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn track(title: &str) -> QueuedTrack {
-        QueuedTrack {
-            encoded: format!("enc-{title}"),
-            title: title.to_string(),
-            author: "author".to_string(),
-            duration_ms: 60_000,
-        }
+    fn result(value: serde_json::Value) -> Track {
+        serde_json::from_value(value).expect("valid Lavalink track response")
+    }
+
+    fn track_json(identifier: &str, title: &str, author: &str, length: u64) -> serde_json::Value {
+        serde_json::json!({
+            "encoded": format!("encoded-{identifier}"),
+            "info": {
+                "identifier": identifier,
+                "isSeekable": true,
+                "author": author,
+                "length": length,
+                "isStream": false,
+                "position": 0,
+                "title": title,
+                "uri": format!("https://www.youtube.com/watch?v={identifier}"),
+                "artworkUrl": null,
+                "isrc": null,
+                "sourceName": "youtube"
+            },
+            "pluginInfo": {},
+            "userData": null
+        })
+    }
+
+    fn single_result(track: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({ "loadType": "track", "data": track })
     }
 
     #[test]
@@ -287,34 +231,41 @@ mod tests {
         assert!(queue.is_empty());
         assert!(!queue.is_active());
 
-        queue.start(track("a"));
+        queue.start(queued_track_from_test("a"));
         assert!(!queue.is_empty());
         assert!(queue.is_active());
         assert_eq!(queue.now_playing().map(|t| t.title.as_str()), Some("a"));
         assert!(queue.pending().is_empty());
 
-        queue.push([track("b"), track("c")]);
+        queue.push([queued_track_from_test("b"), queued_track_from_test("c")]);
         assert_eq!(queue.len(), 3);
         assert_eq!(queue.pending().len(), 2);
+    }
+
+    fn queued_track_from_test(title: &str) -> QueuedTrack {
+        QueuedTrack {
+            identifier: title.to_string(),
+            source_name: "youtube".to_string(),
+            title: title.to_string(),
+            author: "author".to_string(),
+            duration_ms: 60_000,
+        }
     }
 
     #[test]
     fn advance_moves_through_the_queue() {
         let mut queue = GuildQueue::new();
-        queue.start(track("a"));
-        queue.push([track("b"), track("c")]);
+        queue.start(queued_track_from_test("a"));
+        queue.push([queued_track_from_test("b"), queued_track_from_test("c")]);
 
         let next = queue.advance();
         assert_eq!(next.map(|t| t.title), Some("b".to_string()));
         assert_eq!(queue.now_playing().map(|t| t.title.as_str()), Some("b"));
-        assert_eq!(queue.len(), 2); // b + c
+        assert_eq!(queue.len(), 2);
 
         queue.advance();
         assert_eq!(queue.now_playing().map(|t| t.title.as_str()), Some("c"));
-
-        // Last track: advance returns None and the queue goes quiet.
         assert!(queue.advance().is_none());
-        assert!(queue.now_playing().is_none());
         assert!(queue.is_empty());
         assert!(!queue.is_active());
     }
@@ -322,114 +273,118 @@ mod tests {
     #[test]
     fn start_replaces_the_current_track() {
         let mut queue = GuildQueue::new();
-        queue.start(track("a"));
-        queue.start(track("b"));
+        queue.start(queued_track_from_test("a"));
+        queue.start(queued_track_from_test("b"));
         assert_eq!(queue.now_playing().map(|t| t.title.as_str()), Some("b"));
-        assert_eq!(queue.len(), 1); // the replaced track is dropped
+        assert_eq!(queue.len(), 1);
     }
 
     #[test]
     fn clear_drops_everything() {
         let mut queue = GuildQueue::new();
-        queue.start(track("a"));
-        queue.push([track("b"), track("c")]);
+        queue.start(queued_track_from_test("a"));
+        queue.push([queued_track_from_test("b"), queued_track_from_test("c")]);
         assert_eq!(queue.clear(), 3);
         assert!(queue.is_empty());
-        assert_eq!(queue.clear(), 0); // idempotent
+        assert_eq!(queue.clear(), 0);
     }
 
     #[test]
     fn requeue_front_inserts_at_the_head() {
         let mut queue = GuildQueue::new();
-        queue.start(track("a"));
-        queue.push([track("c")]);
-        queue.requeue_front(track("b"));
-        // The requeued track goes to the front of pending (after now_playing).
+        queue.start(queued_track_from_test("a"));
+        queue.push([queued_track_from_test("c")]);
+        queue.requeue_front(queued_track_from_test("b"));
         assert_eq!(queue.pending()[0].title, "b");
         assert_eq!(queue.pending()[1].title, "c");
         assert_eq!(queue.len(), 3);
-        // Advancing returns the requeued track first.
-        let next = queue.advance();
-        assert_eq!(next.map(|t| t.title), Some("b".to_string()));
+        assert_eq!(queue.advance().map(|t| t.title), Some("b".to_string()));
+    }
+
+    #[test]
+    fn retry_front_clears_current_and_keeps_pending_order() {
+        let mut queue = GuildQueue::new();
+        queue.start(queued_track_from_test("failed"));
+        queue.push([queued_track_from_test("next")]);
+        queue.retry_front(queued_track_from_test("failed"));
+        assert!(queue.now_playing().is_none());
+        assert_eq!(queue.pending()[0].title, "failed");
+        assert_eq!(queue.pending()[1].title, "next");
     }
 
     #[test]
     fn requeue_front_on_empty_queue_starts_next() {
         let mut queue = GuildQueue::new();
-        queue.requeue_front(track("x"));
+        queue.requeue_front(queued_track_from_test("x"));
         assert!(queue.now_playing().is_none());
         assert_eq!(queue.pending()[0].title, "x");
         assert_eq!(queue.len(), 1);
     }
 
     #[test]
-    fn decode_single_track() {
-        let body = serde_json::json!({
-            "loadType": "track",
-            "data": {
-                "encoded": "abc123",
-                "info": {"title": "Song", "author": "Artist", "length": 210_000}
-            }
-        });
-        let tracks = decode_load_result(&body).expect("decodes");
+    fn decode_single_track_keeps_source_identifier() {
+        let tracks = decode_load_result(result(single_result(track_json(
+            "video123", "Song", "Artist", 210_000,
+        ))))
+        .expect("decodes");
         assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].identifier, "video123");
+        assert_eq!(tracks[0].source_name, "youtube");
         assert_eq!(tracks[0].title, "Song");
         assert_eq!(tracks[0].author, "Artist");
         assert_eq!(tracks[0].duration_ms, 210_000);
-        assert_eq!(tracks[0].encoded, "abc123");
     }
 
     #[test]
-    fn decode_search_results() {
-        let body = serde_json::json!({
+    fn decode_search_results_preserves_order() {
+        let value = serde_json::json!({
             "loadType": "search",
             "data": [
-                {"encoded": "a", "info": {"title": "One", "author": "x", "length": 1}},
-                {"encoded": "b", "info": {"title": "Two", "author": "y", "length": 2}}
+                track_json("a", "One", "x", 1),
+                track_json("b", "Two", "y", 2)
             ]
         });
-        let tracks = decode_load_result(&body).expect("decodes");
+        let tracks = decode_load_result(result(value)).expect("decodes");
         assert_eq!(tracks.len(), 2);
         assert_eq!(tracks[0].title, "One");
         assert_eq!(tracks[1].title, "Two");
     }
 
     #[test]
-    fn decode_playlist() {
-        let body = serde_json::json!({
+    fn decode_playlist_preserves_order() {
+        let value = serde_json::json!({
             "loadType": "playlist",
             "data": {
-                "info": {"name": "Mix"},
+                "info": { "name": "Mix", "selectedTrack": 0 },
                 "tracks": [
-                    {"encoded": "a", "info": {"title": "One", "author": "x", "length": 1}},
-                    {"encoded": "b", "info": {"title": "Two", "author": "y", "length": 2}}
-                ]
+                    track_json("a", "One", "x", 1),
+                    track_json("b", "Two", "y", 2)
+                ],
+                "pluginInfo": {}
             }
         });
-        let tracks = decode_load_result(&body).expect("decodes");
+        let tracks = decode_load_result(result(value)).expect("decodes");
         assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[0].identifier, "a");
+        assert_eq!(tracks[1].identifier, "b");
     }
 
     #[test]
-    fn decode_empty_is_an_error_message() {
-        let body = serde_json::json!({"loadType": "empty", "data": null});
-        let err = decode_load_result(&body).expect_err("empty is an error");
-        assert!(err.contains("No results"));
+    fn decode_empty_is_a_user_facing_error() {
+        let value = serde_json::json!({ "loadType": "empty", "data": null });
+        assert!(decode_load_result(result(value))
+            .expect_err("empty is an error")
+            .contains("No results"));
     }
 
     #[test]
     fn decode_server_error_passes_the_message_through() {
-        let body = serde_json::json!({
+        let value = serde_json::json!({
             "loadType": "error",
-            "data": {"exception": {"message": "Something exploded"}}
+            "data": { "message": "Something exploded", "severity": "fault", "cause": "test" }
         });
-        let err = decode_load_result(&body).expect_err("error is an error");
-        assert!(err.contains("Something exploded"));
-    }
-
-    #[test]
-    fn decode_garbage_is_an_error() {
-        let body = serde_json::json!({"nonsense": true});
-        assert!(decode_load_result(&body).is_err());
+        assert!(decode_load_result(result(value))
+            .expect_err("error is an error")
+            .contains("Something exploded"));
     }
 }

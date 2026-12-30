@@ -16,7 +16,7 @@ use fluxer_neptunium::{
 
 use crate::{
     base_url::BaseUrl,
-    voice::{livekit_connect::LiveKitConnectConfig, nodelink::NodeLinkClient},
+    voice::{lavalink::LavalinkClient, livekit_connect::LiveKitConnectConfig},
 };
 
 /// Immutable configuration read from the environment at startup.
@@ -50,18 +50,18 @@ impl Services {
     ///
     /// The voice supervisor is spawned as a tokio task, so this must be
     /// called from a tokio runtime (it is: `main` is `#[tokio::main]`).
-    /// `nodelink` is `None` when the music server is not configured; the
+    /// `lavalink` is `None` when the music server is not configured; the
     /// music commands then reply "Music is not configured on this bot."
     #[must_use]
     pub fn new(
         db: sqlx::PgPool,
-        nodelink: Option<NodeLinkClient>,
+        lavalink: Option<LavalinkClient>,
         livekit: LiveKitConnectConfig,
     ) -> Self {
         Self {
             db,
             admin_cache: dashmap::DashMap::new(),
-            voice: crate::voice::VoiceSessionManager::spawn(nodelink, livekit),
+            voice: crate::voice::VoiceSessionManager::spawn(lavalink, livekit),
             voice_states: crate::voice::voice_states::VoiceStateRegistry::new(),
         }
     }

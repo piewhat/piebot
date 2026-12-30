@@ -8,7 +8,7 @@
 //! current voice channel is resolved from the voice-state registry (tracked
 //! from `VOICE_STATE_UPDATE` events and the `GUILD_CREATE` snapshot).
 //!
-//! `!play <query|url>` resolves the query through the NodeLink music server
+//! `!play <query|url>` resolves the query through the Lavalink music server
 //! and starts playback (or queues behind the current track); `!skip` and
 //! `!stop` drive the queue; `!queue` lists it. `!leave` asks the supervisor
 //! to disconnect from the guild's voice channel.

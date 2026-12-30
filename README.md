@@ -10,6 +10,7 @@ Commands are prefix-based (default `!`) rather than slash commands.
 ## Prerequisites
 
 - Rust (stable toolchain)
+- FFmpeg (required at runtime for music playback; included in the supplied Docker image)
 - PostgreSQL
 - A Fluxer bot token (from the Fluxer developer portal)
 - A Google Custom Search API key and CX id (only for `!image`)
@@ -26,8 +27,8 @@ Set these in a `.env` file in the repository root:
 | `DATABASE_URL` | PostgreSQL connection string, e.g. `postgres://USER:PASSWORD@HOST/DB` |
 | `GOOGLE_API_KEY` | Google Cloud API key for Custom Search |
 | `GOOGLE_SEARCH_CX` | Programmable Search Engine id |
-| `NODELINK_URL` | Music server base URL, e.g. `http://localhost:2333`. When unset, the music commands (`!play`/`!skip`/`!stop`/`!queue`) reply "Music is not configured" |
-| `NODELINK_PASSWORD` | NodeLink server password (plain Authorization header) |
+| `LAVALINK_URL` | Lavalink v4 base URL, e.g. `http://localhost:2333`. When unset, music commands are disabled. |
+| `LAVALINK_PASSWORD` | Lavalink server password (plain Authorization header) |
 | `LIVEKIT_URL` | Optional override: connect to your own LiveKit server (`wss://…`) instead of the endpoint from the Fluxer voice grant. See [Voice](#voice) |
 | `LIVEKIT_API_KEY` | API key for minting join tokens on your LiveKit server; must be set together with `LIVEKIT_API_SECRET` |
 | `LIVEKIT_API_SECRET` | API secret for minting join tokens on your LiveKit server |
@@ -48,15 +49,28 @@ Star reactions automatically feed the starboard.
 ## Building
 
 The repository ships a committed `.sqlx` offline query cache, so
-`cargo build` works without a live database (`SQLX_OFFLINE=true`).
-Migrations run with `sqlx-cli` against your `DATABASE_URL`.
+`cargo build` works without a live database (`SQLX_OFFLINE=true`). This music
+adapter adds `lavalink-rs`; run `cargo check` or `cargo build` once to resolve
+and update `Cargo.lock` before using `--locked` builds. Migrations run with
+`sqlx-cli` against your `DATABASE_URL`.
 
 ## Music
 
-Playback is provided by a Lavalink-compatible server (NodeLink v4 or
-Lavalink v4) configured via `NODELINK_URL`/`NODELINK_PASSWORD`. The music
-server must run with `enableLoadStreamEndpoint: true`, otherwise `/v4/loadstream`
-404s and playback fails while searches still work.
+Music playback uses standard Lavalink v4 configured through
+`LAVALINK_URL`/`LAVALINK_PASSWORD`. Install and enable the official
+[YouTube Source plugin](https://github.com/lavalink-devs/youtube-source) on the
+Lavalink server. Piebot uses `lavalink-rs` for typed track and playlist
+resolution, requests compressed YouTube media from the plugin's
+`/youtube/stream/{videoId}` endpoint with Reqwest, and decodes it through FFmpeg
+before publishing 48 kHz stereo s16le PCM into LiveKit. FFmpeg must be present
+in the runtime image (it is installed by the supplied Dockerfile).
+
+Piebot owns its queue and LiveKit playback lifecycle; it does not create
+Lavalink players or depend on NodeLink's `/v4/loadstream` extension. The current
+stream adapter supports YouTube tracks only. The Lavalink client also opens a
+Lavalink v4 WebSocket connection using the bot's Fluxer user ID; no Lavalink
+player or Discord voice-state integration is used. Other Lavalink sources can be
+resolved, but playback will report that their source is unsupported.
 
 ## Voice
 

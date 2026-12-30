@@ -48,8 +48,12 @@ reqwest = { version = "0.13", default-features = false, features = [
 dashmap = "6.1.0"
 serde = { version = "1.0.228", features = ["derive"] }
 
-# TODO(phase-2): voice/music playback returns via a NodeLink -> LiveKit bridge.
-# The former twilight-lavalink implementation has been removed for the Fluxer port.
+# Typed Lavalink v4 REST/track models. Disable defaults so this crate does not
+# re-enable Rustls/AWS-LC; keep its WebSocket transport on OpenSSL/native-tls,
+# consistent with the existing Fluxer and LiveKit TLS configuration.
+lavalink-rs = { version = "0.15", default-features = false, features = [
+    "tungstenite-native-tls",
+] }
 
 # Phase 2: LiveKit media transport for voice. Publishing takes PCM (i16,
 # interleaved) via NativeAudioSource; the SDK encodes Opus internally. Raw

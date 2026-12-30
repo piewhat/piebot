@@ -207,24 +207,25 @@ pub const COMMANDS: &[CommandInfo] = &[
         name: "play",
         description: "Play a song or playlist from the music server.",
         usage: "!play <query or URL>",
-        details: "Searches the music server for the query and plays the top result, or plays \n\
-                  a media URL directly (YouTube, SoundCloud, ...). The bot must be in a voice \n\
-                  channel (`!join`). Additional `!play` calls queue behind the current track.\n\
+        details: "Searches Lavalink for the query and plays the top YouTube result, or plays \
+                  a YouTube URL directly. Other media sources can be resolved but are not yet \
+                  supported by the stream adapter. The bot must be in a voice channel (`!join`). \
+                  Additional `!play` calls queue behind the current track.\n\
                   Example: `!play never gonna give you up`",
     },
     CommandInfo {
         name: "skip",
         description: "Skip the current track.",
         usage: "!skip",
-        details: "Ends the current track and plays the next one in the queue (or falls back \n\
-                  to the idle tone if the queue is empty).",
+        details: "Ends the current track and plays the next one in the queue. When the queue \
+                  is empty, the bot stays connected and publishes silence.",
     },
     CommandInfo {
         name: "stop",
         description: "Stop playback and clear the queue.",
         usage: "!stop",
-        details: "Stops the current track and removes every queued track. The bot stays in \n\
-                  the voice channel (playing the idle tone) until `!leave` or a new `!play`.",
+        details: "Stops the current track and removes every queued track. The bot stays in \
+                  the voice channel and publishes silence until `!leave` or a new `!play`.",
     },
     CommandInfo {
         name: "queue",

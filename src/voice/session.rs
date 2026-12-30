@@ -1,57 +1,22 @@
 //! Per-guild voice session state machine with music playback.
 //!
-//! Phase 2, increment 2: NodeLink PCM playback on top of the increment-1
-//! handshake scaffolding. The supervisor connects to a voice channel
-//! (gateway op 4), waits for the `VOICE_SERVER_UPDATE` LiveKit grant,
-//! connects to LiveKit, and plays music by streaming raw PCM from a
-//! NodeLink server into the published audio track.
+//! The supervisor connects to a Fluxer voice channel, receives a LiveKit
+//! grant, publishes a microphone-source audio track, and owns the music queue.
+//! Lavalink v4 resolves searches and playlists through `lavalink-rs`; the
+//! official YouTube Source plugin supplies compressed media, which FFmpeg
+//! decodes to 48 kHz stereo s16le PCM for LiveKit.
 //!
-//! # Shape
-//!
-//! One supervisor task owns all voice and music state. Text handlers and
-//! the gateway event handlers talk to it exclusively through
-//! [`VoiceSessionManager`]:
-//!
-//! - The gateway `Context` is captured lazily by any event handler (the
-//!   first capture wins); the supervisor needs it to send op 4.
-//! - `!join` / `!leave` drive the connection lifecycle (op 4 → grant →
-//!   LiveKit connect → close).
-//! - `!play <query|url>` resolves the query through NodeLink's
-//!   `loadtracks`, queues the tracks, and starts playback when idle.
-//! - `!skip` finishes the current track and advances; `!stop` clears the
-//!   queue; `!queue` lists what is playing and what is next.
-//! - Playback is a raw PCM pump: NodeLink's `loadstream` endpoint streams
-//!   s16le stereo 48 kHz bytes, and the pump feeds 20 ms frames into the
-//!   LiveKit audio source. `capture_frame` blocks until webrtc consumes
-//!   each chunk, so the pump is paced by the media pipeline for free —
-//!   no ticker needed.
-//! - Track end = stream EOF. The pump notifies the supervisor (with a
-//!   generation counter to discard stale notifications), which advances
-//!   the queue or falls back to the idle tone while the session is live.
-//!
-//! # NodeLink
-//!
-//! The music server is configured with `NODELINK_URL` (and optionally
-//! `NODELINK_PASSWORD`). When the URL is absent, the music commands reply
-//! "Music is not configured on this bot." The server must have
-//! `enableLoadStreamEndpoint: true` for PCM streaming (documented in
-//! `.env.example`).
-//!
-//! The client is deliberately REST-only: NodeLink's `/v4/loadstream` is
-//! stateless (no WebSocket session needed), so playback and track-end
-//! detection never touch the player endpoints — the queue is owned by
-//! this bot, not by a NodeLink player.
+//! Piebot owns queueing and playback lifecycle. It does not create Lavalink
+//! players or use Lavalink's Discord voice integration. The LiveKit source
+//! remains published while idle, but idle frames are silence rather than an
+//! audible test tone.
 //!
 //! # E2EE spike note
 //!
 //! The design research mentions an optional `e2ee_key` on `VOICE_SERVER_UPDATE`.
 //! neptunium's modeled `VoiceServerUpdate` does not include it, and it is
-//! unverified whether Fluxer E2EE-wraps *bot* media (browsers may negotiate
-//! per-user keys, but bots publish through the LiveKit grant path). This
-//! assumes plain (non-E2EE) media and does not wire the livekit
-//! `encryption` option. If audio comes out as unusable garbage, that is the
-//! first thing to revisit: parse the raw gateway payload for the key and pass
-//! it to `RoomOptions::encryption`. Leaving a hook here rather than guessing.
+//! unverified whether Fluxer E2EE-wraps bot media. This assumes plain media
+//! and does not wire the LiveKit `encryption` option.
 
 use std::sync::Arc;
 
@@ -69,7 +34,6 @@ use fluxer_neptunium::{
         misc::MissingOrNull,
     },
 };
-use futures_util::StreamExt;
 use livekit::{
     prelude::{LocalAudioTrack, LocalTrack, Room, RoomOptions, TrackPublishOptions, TrackSource},
     webrtc::{
@@ -84,28 +48,11 @@ use crate::{
     error::{AppError, Result},
     voice::{
         livekit_connect::LiveKitConnectConfig,
-        nodelink::{NodeLinkClient, normalize_identifier},
+        ffmpeg::{self, NUM_CHANNELS, SAMPLE_RATE, PumpOutcome},
+        lavalink::{LavalinkClient, normalize_identifier},
         queue::{GuildQueue, QueuedTrack, decode_load_result, format_duration},
     },
 };
-
-/// Sample rate required by the LiveKit audio pipeline (and by NodeLink's
-/// raw PCM output — verified in its `loadStream.ts`:
-/// `PCM_SAMPLE_RATE = 48000`, `PCM_CHANNELS = 2`, `PCM_BITS_PER_SAMPLE = 16`).
-const SAMPLE_RATE: u32 = 48_000;
-/// Channel count of the published track: NodeLink streams stereo.
-const NUM_CHANNELS: u32 = 2;
-/// Samples per channel per frame: 20 ms at 48 kHz (the Opus frame size).
-const FRAME_SAMPLES: usize = (SAMPLE_RATE as usize / 1000) * 20;
-/// Bytes of one frame (stereo s16le, 20 ms): 960 samples × 2 ch × 2 B.
-const FRAME_BYTES: usize = FRAME_SAMPLES * NUM_CHANNELS as usize * 2;
-/// Bytes read from the HTTP stream per `next()` call before slicing frames
-/// (10 frames — generous but bounded).
-const READ_AHEAD: usize = FRAME_BYTES * 10;
-/// Sine frequency in Hz — the classic tuning pitch (idle tone).
-const TONE_FREQ_HZ: f64 = 440.0;
-/// Tone amplitude as a fraction of full scale; low enough to be pleasant.
-const TONE_AMPLITUDE: f32 = 0.2;
 
 /// A join request from a command handler: join `channel_id` (already
 /// resolved) in `guild_id`, on behalf of `user_id`, and answer through
@@ -197,10 +144,10 @@ impl VoiceSessionManager {
     /// Creates the manager and spawns the supervisor task. The supervisor
     /// lives for the process; a panic in it only kills music, not the bot.
     ///
-    /// `nodelink` is `None` when music is not configured; the music
+    /// `Lavalink` is `None` when music is not configured; the music
     /// commands then reply "Music is not configured on this bot."
     #[must_use]
-    pub fn spawn(nodelink: Option<NodeLinkClient>, livekit: LiveKitConnectConfig) -> Self {
+    pub fn spawn(lavalink: Option<LavalinkClient>, livekit: LiveKitConnectConfig) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
         // The loop keeps a clone of the sender so pump tasks can report
         // track-end back through the same channel.
@@ -209,7 +156,7 @@ impl VoiceSessionManager {
             // A panic here only kills music, not the bot: the task boundary
             // catches it. The manager handle degrades gracefully (its sends
             // start failing).
-            supervisor_loop(rx, nodelink, livekit, loop_tx).await;
+            supervisor_loop(rx, lavalink, livekit, loop_tx).await;
         });
         Self { tx }
     }
@@ -367,7 +314,7 @@ struct ActiveSession {
     room: Room,
     /// The published native audio source; pumps capture frames into it.
     source: NativeAudioSource,
-    /// Handle to the running pump (tone or music); aborted when replaced
+    /// Handle to the running pump (silence or music); aborted when replaced
     /// or when the session ends.
     pump: tokio::task::JoinHandle<()>,
 }
@@ -389,8 +336,8 @@ struct Supervisor {
     /// The gateway context, captured from the first event that reaches the
     /// bot. `None` until then (the bot is still starting up).
     ctx: Option<Context>,
-    /// The NodeLink client, if music is configured.
-    nodelink: Option<NodeLinkClient>,
+    /// The Lavalink client, if music is configured.
+    lavalink: Option<LavalinkClient>,
     /// How to pick the LiveKit endpoint/credential (grant vs. `LIVEKIT_URL`
     /// override).
     livekit: LiveKitConnectConfig,
@@ -416,13 +363,13 @@ struct Supervisor {
 /// reacts to commands and voice events. Runs until the process exits.
 async fn supervisor_loop(
     mut rx: mpsc::UnboundedReceiver<SupervisorCommand>,
-    nodelink: Option<NodeLinkClient>,
+    lavalink: Option<LavalinkClient>,
     livekit: LiveKitConnectConfig,
     tx: mpsc::UnboundedSender<SupervisorCommand>,
 ) {
     let mut state = Supervisor {
         ctx: None,
-        nodelink,
+        lavalink,
         livekit,
         tx,
         session: None,
@@ -552,7 +499,7 @@ async fn handle_leave(state: &mut Supervisor, req: LeaveRequest) {
 }
 
 /// Handles a `VOICE_SERVER_UPDATE`: if a join is pending for this guild,
-/// connects to LiveKit, starts the idle tone, and replies to the join.
+/// connects to LiveKit, starts the silence, and replies to the join.
 async fn handle_voice_server_update(state: &mut Supervisor, event: Arc<VoiceServerUpdate>) {
     let guild_id = match event.guild_id {
         Some(id) => id,
@@ -598,9 +545,9 @@ async fn handle_voice_server_update(state: &mut Supervisor, event: Arc<VoiceServ
             let reply = state.pending_reply.take();
             state.pending = None;
 
-            // The session is live but nothing is queued: play the idle tone
+            // The session is live but nothing is queued: publish silence
             // until `!play` replaces it with music.
-            let pump = tokio::spawn(tone_pump(live.source.clone()));
+            let pump = tokio::spawn(silence_pump(live.source.clone()));
             state.session = Some(ActiveSession {
                 connection_id: live.connection_id,
                 room: live.room,
@@ -632,7 +579,7 @@ async fn handle_voice_server_update(state: &mut Supervisor, event: Arc<VoiceServ
     }
 }
 
-/// Handles `!play`: resolves the query through NodeLink, queues the tracks,
+/// Handles `!play`: resolves the query through Lavalink, queues the tracks,
 /// and starts playback if nothing is playing.
 async fn handle_play(state: &mut Supervisor, req: MusicRequest) {
     if state.guild_id != Some(req.guild_id) {
@@ -642,7 +589,7 @@ async fn handle_play(state: &mut Supervisor, req: MusicRequest) {
         return;
     }
 
-    let Some(nodelink) = state.nodelink.clone() else {
+    let Some(lavalink) = state.lavalink.clone() else {
         let _ = req
             .reply
             .send("Music is not configured on this bot.".to_string());
@@ -658,7 +605,7 @@ async fn handle_play(state: &mut Supervisor, req: MusicRequest) {
 
     // Resolve the query into tracks (search prefix for non-URLs).
     let identifier = normalize_identifier(&req.query);
-    let body = match nodelink.load_tracks(&identifier).await {
+    let body = match lavalink.load_tracks(&identifier).await {
         Ok(body) => body,
         Err(err) => {
             let _ = req
@@ -667,7 +614,7 @@ async fn handle_play(state: &mut Supervisor, req: MusicRequest) {
             return;
         }
     };
-    let mut tracks = match decode_load_result(&body) {
+    let mut tracks = match decode_load_result(body) {
         Ok(tracks) => tracks,
         Err(msg) => {
             let _ = req.reply.send(msg);
@@ -699,9 +646,10 @@ async fn handle_play(state: &mut Supervisor, req: MusicRequest) {
         );
         if let Err(err) = start_track(state, first.clone()).await {
             warn!(%err, "Failed to start the first track");
-            // Put the track back at the front and fall back to the tone.
-            state.queue.requeue_front(first);
-            play_idle_tone(state);
+            // Retain the failed track for a later retry without claiming it
+            // is currently playing.
+            state.queue.retry_front(first);
+            play_idle_silence(state);
             reply_msg = format!("Failed to start playback: {err}");
         }
         let _ = req.reply.send(reply_msg);
@@ -722,7 +670,7 @@ async fn handle_play(state: &mut Supervisor, req: MusicRequest) {
 }
 
 /// Handles `!skip`: aborts the current track and advances the queue,
-/// starting the next track (or the idle tone when the queue empties).
+/// starting the next track (or the silence when the queue empties).
 async fn handle_skip(state: &mut Supervisor, guild_id: Id<GuildMarker>) -> String {
     if state.guild_id != Some(guild_id) {
         return "Not connected to voice in this server.".to_string();
@@ -740,20 +688,20 @@ async fn handle_skip(state: &mut Supervisor, guild_id: Id<GuildMarker>) -> Strin
             ),
             Err(err) => {
                 warn!(%err, "Failed to start the next track after a skip");
-                state.queue.requeue_front(track);
-                play_idle_tone(state);
+                state.queue.retry_front(track);
+                play_idle_silence(state);
                 format!("Skipped, but failed to start the next track: {err}")
             }
         },
         None => {
-            play_idle_tone(state);
+            play_idle_silence(state);
             format!("Skipped **{skipped_title}**. The queue is empty.")
         }
     }
 }
 
 /// Handles `!stop`: stops playback, clears the queue, and falls back to the
-/// idle tone (the session stays live until `!leave`).
+/// silence (the session stays live until `!leave`).
 fn handle_stop(state: &mut Supervisor, guild_id: Id<GuildMarker>) -> String {
     if state.guild_id != Some(guild_id) {
         return "Not connected to voice in this server.".to_string();
@@ -763,7 +711,7 @@ fn handle_stop(state: &mut Supervisor, guild_id: Id<GuildMarker>) -> String {
     }
 
     let dropped = state.queue.clear();
-    play_idle_tone(state);
+    play_idle_silence(state);
     format!(
         "Stopped. Removed {dropped} track{} from the queue.",
         if dropped == 1 { "" } else { "s" }
@@ -801,7 +749,7 @@ fn handle_queue(state: &mut Supervisor, guild_id: Id<GuildMarker>) -> String {
 }
 
 /// Handles a track ending (stream EOF or mid-stream error): advances the
-/// queue. If the queue is empty, the idle tone takes over (the session
+/// queue. If the queue is empty, the silence takes over (the session
 /// stays live). Stale generations (the pump was already replaced by a
 /// skip/stop/new track) are discarded.
 async fn handle_track_finished(state: &mut Supervisor, guild_id: Id<GuildMarker>, generation: u64) {
@@ -818,23 +766,22 @@ async fn handle_track_finished(state: &mut Supervisor, guild_id: Id<GuildMarker>
             info!(title = %track.title, "Advancing to the next track");
             if let Err(err) = start_track(state, track.clone()).await {
                 warn!(%err, "Failed to start the next track");
-                state.queue.requeue_front(track);
-                play_idle_tone(state);
+                state.queue.retry_front(track);
+                play_idle_silence(state);
             }
         }
         None => {
-            debug!("Queue empty after track end; playing the idle tone.");
-            play_idle_tone(state);
+            debug!("Queue empty after track end; playing the silence.");
+            play_idle_silence(state);
         }
     }
 }
 
-/// Starts a track: opens the NodeLink PCM stream and spawns the pump,
-/// replacing whatever pump is running (tone or previous track). The old
-/// pump is aborted and the source buffer cleared so no stale audio leaks
-/// into the new track.
+/// Starts a track by opening its source-specific media stream and decoding it
+/// through FFmpeg. The active pump is cancelled before the replacement request
+/// so a previous track cannot continue after a skip or failed transition.
 async fn start_track(state: &mut Supervisor, track: QueuedTrack) -> Result<()> {
-    let nodelink = state.nodelink.clone().ok_or_else(|| {
+    let lavalink = state.lavalink.clone().ok_or_else(|| {
         exn::Exn::new(crate::error::AppError::internal("Music is not configured."))
     })?;
     let guild_id = state.guild_id.ok_or_else(|| {
@@ -842,20 +789,40 @@ async fn start_track(state: &mut Supervisor, track: QueuedTrack) -> Result<()> {
             "No voice session is live.",
         ))
     })?;
-    let Some(active) = state.session.as_mut() else {
+
+    if state.session.is_none() {
         return Err(exn::Exn::new(crate::error::AppError::internal(
             "No voice session is live.",
         )));
-    };
+    }
+    if !track.source_name.eq_ignore_ascii_case("youtube") {
+        return Err(exn::Exn::new(crate::error::AppError::internal(format!(
+            "The '{}' source is not supported by this playback adapter; only YouTube tracks can currently be streamed.",
+            track.source_name
+        ))));
+    }
 
-    let response = nodelink.load_stream(&track.encoded).await?;
-
-    // Replace the pump: abort the old one and clear any buffered frames.
-    active.pump.abort();
-    active.source.clear_buffer();
-
+    // Cancel the current pump and invalidate its completion notification
+    // before doing network I/O. A late notification from the previous track
+    // must not advance the queue while this track is being prepared.
     state.track_generation += 1;
     let generation = state.track_generation;
+    if let Some(active) = state.session.as_mut() {
+        active.pump.abort();
+        active.source.clear_buffer();
+    } else {
+        return Err(exn::Exn::new(crate::error::AppError::internal(
+            "The voice session ended before playback could start.",
+        )));
+    }
+
+    let response = lavalink.load_youtube_stream(&track.identifier).await?;
+
+    let active = state.session.as_mut().ok_or_else(|| {
+        exn::Exn::new(crate::error::AppError::internal(
+            "The voice session ended before playback could start.",
+        ))
+    })?;
     active.pump = tokio::spawn(music_pump(
         guild_id,
         generation,
@@ -863,15 +830,17 @@ async fn start_track(state: &mut Supervisor, track: QueuedTrack) -> Result<()> {
         response,
         state.tx.clone(),
     ));
+    info!(title = %track.title, identifier = %track.identifier, "Started YouTube track decoding");
     Ok(())
 }
 
-/// Plays the idle tone on the live session (queue empty, session alive).
-fn play_idle_tone(state: &mut Supervisor) {
+/// Keeps the published microphone track alive with silence while the bot is
+/// connected but has no active music. No audible tone is generated.
+fn play_idle_silence(state: &mut Supervisor) {
     if let Some(active) = state.session.as_mut() {
         active.pump.abort();
         active.source.clear_buffer();
-        active.pump = tokio::spawn(tone_pump(active.source.clone()));
+        active.pump = tokio::spawn(silence_pump(active.source.clone()));
     }
 }
 
@@ -903,7 +872,7 @@ async fn send_op4(
 }
 
 /// A connected LiveKit room with its published audio source, before any
-/// pump is spawned (the caller decides: tone or music).
+/// pump is spawned (the caller chooses silence or music).
 struct LiveRoom {
     /// The gateway voice state's connection ID.
     connection_id: String,
@@ -968,7 +937,7 @@ async fn connect_room(
             ))
         })?;
 
-    // Create the audio source and publish it. Every pump (tone or music)
+    // Create the audio source and publish it. Every pump (silence or music)
     // captures frames into this source.
     let source = NativeAudioSource::new(
         AudioSourceOptions {
@@ -1001,50 +970,28 @@ async fn connect_room(
     })
 }
 
-/// Pumps a 440 Hz sine wave into the audio source (the idle tone). Each
-/// `capture_frame` blocks until webrtc consumes the frame, so the pump is
-/// paced by the media pipeline. Runs until the task is aborted or the
-/// source is gone.
-async fn tone_pump(source: NativeAudioSource) {
-    let mut phase = 0.0f64;
-    let phase_step = 2.0 * std::f64::consts::PI * TONE_FREQ_HZ / SAMPLE_RATE as f64;
-    let amplitude = i16::MAX as f64 * TONE_AMPLITUDE as f64;
-    // One frame of interleaved stereo samples.
-    let mut samples = vec![0i16; FRAME_SAMPLES * NUM_CHANNELS as usize];
+/// Captures silence frames while the session is idle. The same 20 ms frame
+/// cadence is paced by LiveKit's `capture_frame` implementation.
+async fn silence_pump(source: NativeAudioSource) {
+    let samples = vec![0i16; ffmpeg::FRAME_SAMPLES * NUM_CHANNELS as usize];
+    let frame = AudioFrame {
+        data: samples.into(),
+        sample_rate: SAMPLE_RATE,
+        num_channels: NUM_CHANNELS,
+        samples_per_channel: ffmpeg::FRAME_SAMPLES as u32,
+    };
 
     loop {
-        for [pair0, pair1] in samples.as_chunks_mut::<2>().0 {
-            let value = (phase.sin() * amplitude) as i16;
-            *pair0 = value;
-            *pair1 = value;
-            phase += phase_step;
-            if phase >= 2.0 * std::f64::consts::PI {
-                phase -= 2.0 * std::f64::consts::PI;
-            }
-        }
-
-        let frame = AudioFrame {
-            data: samples.clone().into(),
-            sample_rate: SAMPLE_RATE,
-            num_channels: NUM_CHANNELS,
-            samples_per_channel: FRAME_SAMPLES as u32,
-        };
         if source.capture_frame(&frame).await.is_err() {
-            debug!("Tone pump: capture failed; stopping.");
+            debug!("Idle silence pump: capture failed; stopping.");
             break;
         }
     }
 }
 
-/// Pumps a track's raw PCM (s16le stereo 48 kHz) from the NodeLink stream
-/// into the audio source, in 20 ms frames. `capture_frame` blocks until
-/// webrtc consumes each chunk, so consumption paces the pump.
-///
-/// When the stream ends (EOF or mid-stream error), the supervisor is
-/// notified through `tx` with the track's generation, and the task exits;
-/// the supervisor advances the queue. A capture failure (session gone)
-/// ends the pump silently — no notification, because the session that
-/// would receive it is already torn down.
+/// Decodes one compressed track through FFmpeg and notifies the supervisor
+/// when playback finishes. Cancellation by skip/stop/leave aborts this task;
+/// the FFmpeg module also kills its child and cancels the HTTP feeder.
 async fn music_pump(
     guild_id: Id<GuildMarker>,
     generation: u64,
@@ -1052,74 +999,25 @@ async fn music_pump(
     response: reqwest::Response,
     tx: mpsc::UnboundedSender<SupervisorCommand>,
 ) {
-    let mut stream = response.bytes_stream();
-    // Leftover bytes from the last read that did not fill a whole frame.
-    let mut leftover: Vec<u8> = Vec::with_capacity(READ_AHEAD);
-    let mut finished = false;
-
-    while !finished {
-        match stream.next().await {
-            Some(Ok(chunk)) => {
-                leftover.extend_from_slice(&chunk);
-                // Slice whole frames out of the buffer as they fill.
-                while leftover.len() >= FRAME_BYTES {
-                    let (frame_bytes, rest) = leftover.split_at(FRAME_BYTES);
-                    if !capture_pcm(&source, frame_bytes).await {
-                        return; // Session gone; exit silently.
-                    }
-                    leftover = rest.to_vec();
-                }
-            }
-            Some(Err(err)) => {
-                warn!(%err, guild = %guild_id, "Music stream failed mid-track");
-                finished = true;
-            }
-            None => finished = true, // EOF: the track ended.
+    let should_advance = match ffmpeg::pump_response(response, source).await {
+        Ok(PumpOutcome::TrackFinished) => true,
+        Ok(PumpOutcome::SourceClosed) => false,
+        Err(err) => {
+            warn!(%err, guild = %guild_id, "FFmpeg music playback failed");
+            true
         }
-    }
+    };
 
-    // Flush a short tail (the last partial frame) so the very end of the
-    // track is not clipped; webrtc/Opus tolerate the zero padding.
-    if !leftover.is_empty() {
-        let mut padded = vec![0u8; FRAME_BYTES];
-        padded[..leftover.len()].copy_from_slice(&leftover);
-        if !capture_pcm(&source, &padded).await {
-            return;
-        }
-    }
-
-    if tx
-        .send(SupervisorCommand::TrackFinished {
-            guild_id,
-            generation,
-        })
-        .is_err()
+    if should_advance
+        && tx
+            .send(SupervisorCommand::TrackFinished {
+                guild_id,
+                generation,
+            })
+            .is_err()
     {
         warn!("Voice supervisor is gone; dropping a track-end notification.");
     }
-}
-
-/// Captures one frame of raw PCM bytes (s16le, stereo) into the source.
-/// Returns `false` when the source rejected the frame (session gone), so
-/// the caller can stop.
-async fn capture_pcm(source: &NativeAudioSource, frame_bytes: &[u8]) -> bool {
-    let samples: Vec<i16> = frame_bytes
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
-        .collect();
-    let frame = AudioFrame {
-        data: samples.into(),
-        sample_rate: SAMPLE_RATE,
-        num_channels: NUM_CHANNELS,
-        samples_per_channel: FRAME_SAMPLES as u32,
-    };
-    if source.capture_frame(&frame).await.is_err() {
-        debug!("Music pump: capture failed; stopping.");
-        return false;
-    }
-    true
 }
 
 /// Ends a session: aborts the pump and closes the LiveKit room.
