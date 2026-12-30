@@ -96,8 +96,8 @@ async fn run() -> Result<()> {
     };
 
     // Lavalink is optional. Its typed client is used for v4 track resolution;
-    // the YouTube Source plugin stream is fetched separately and decoded by
-    // FFmpeg before the samples are sent to LiveKit.
+    // the media stream URL is resolved with yt-dlp, fetched with Reqwest, and
+    // decoded by FFmpeg before the samples are sent to LiveKit.
     let lavalink_url = std::env::var("LAVALINK_URL")
         .ok()
         .or_else(|| std::env::var("NODELINK_URL").ok());
@@ -118,6 +118,15 @@ async fn run() -> Result<()> {
     // Voice transport override: when set, the bot connects to the operator's
     // LiveKit server (LIVEKIT_URL) instead of the endpoint from the Fluxer
     // voice grant; with API credentials it mints its own join tokens.
+    let ytdlp = crate::voice::ytdlp::YtdlpResolver::from_env()
+        .map_err(|err| AppError::config(err.to_string()))?;
+    if lavalink.is_some() {
+        info!(
+            ytdlp = %ytdlp.path().display(),
+            "Music media will be resolved with yt-dlp"
+        );
+    }
+
     let livekit_config = crate::voice::livekit_connect::LiveKitConnectConfig::from_env()
         .map_err(AppError::config)?;
     if let Some(url) = &livekit_config.url {
@@ -128,7 +137,7 @@ async fn run() -> Result<()> {
         );
     }
 
-    let services = Services::new(db, lavalink, livekit_config);
+    let services = Services::new(db, lavalink, ytdlp, livekit_config);
     let ctx = Arc::new(BotContext::new(config, services));
 
     let handler = commands::Handler {

@@ -17,7 +17,9 @@ use fluxer_neptunium::{
 
 use crate::{
     base_url::BaseUrl,
-    voice::{lavalink::LavalinkClient, livekit_connect::LiveKitConnectConfig},
+    voice::{
+        lavalink::LavalinkClient, livekit_connect::LiveKitConnectConfig, ytdlp::YtdlpResolver,
+    },
 };
 
 /// Immutable configuration read from the environment at startup.
@@ -53,16 +55,19 @@ impl Services {
     /// called from a tokio runtime (it is: `main` is `#[tokio::main]`).
     /// `lavalink` is `None` when the music server is not configured; the
     /// music commands then reply "Music is not configured on this bot."
+    /// `ytdlp` resolves the direct media stream URLs (it is only used when
+    /// `lavalink` is present).
     #[must_use]
     pub fn new(
         db: sqlx::PgPool,
         lavalink: Option<LavalinkClient>,
+        ytdlp: YtdlpResolver,
         livekit: LiveKitConnectConfig,
     ) -> Self {
         Self {
             db,
             admin_cache: dashmap::DashMap::new(),
-            voice: crate::voice::VoiceSessionManager::spawn(lavalink, livekit),
+            voice: crate::voice::VoiceSessionManager::spawn(lavalink, ytdlp, livekit),
             voice_states: crate::voice::voice_states::VoiceStateRegistry::new(),
         }
     }

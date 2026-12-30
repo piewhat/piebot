@@ -1,9 +1,9 @@
 //! Fluxer voice support and music playback.
 //!
 //! Piebot owns the voice session and queue. `lavalink-rs` resolves tracks
-//! through Lavalink v4; the YouTube Source plugin exposes compressed media;
-//! FFmpeg decodes it into PCM for the LiveKit audio source. No Lavalink player
-//! or Discord voice-state integration is used.
+//! through Lavalink v4; yt-dlp resolves the direct audio stream URL, which
+//! Reqwest fetches; FFmpeg decodes it into PCM for the LiveKit audio source.
+//! No Lavalink player or Discord voice-state integration is used.
 
 pub mod ffmpeg;
 pub mod lavalink;
@@ -12,6 +12,7 @@ pub mod queue;
 mod session;
 pub mod target;
 pub mod voice_states;
+pub mod ytdlp;
 
 pub use session::VoiceSessionManager;
 

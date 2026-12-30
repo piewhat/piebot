@@ -6,9 +6,10 @@ WORKDIR /usr/src/piebot
 #    reqwest 0.12/0.13 and livekit's `native-tls`) builds OpenSSL from source
 #    and needs headers + pkg-config. Only sqlx uses rustls (ring provider).
 #  - curl/xz-utils: fetch and unpack the pinned LLVM toolchain below.
+#  - unzip: unpack the pinned deno release below.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        ca-certificates curl xz-utils libssl-dev pkg-config \
+        ca-certificates curl xz-utils unzip libssl-dev pkg-config \
     && rm -rf /var/lib/apt/lists/*
 
 # webrtc-sys (LiveKit) requires a modern clang: its build.rs compiles the C++
@@ -36,6 +37,25 @@ RUN curl -fsSL -o /tmp/llvm.tar.xz \
 
 # Fail fast with a clear diagnostic if the toolchain extraction is broken.
 RUN /opt/llvm/bin/clang --version && /opt/llvm/bin/clang++ --version
+
+# Media resolution tools, fetched here (the builder has curl) and copied into
+# the runtime stage:
+#  - yt-dlp standalone binary: resolves the direct googlevideo audio URL for a
+#    YouTube video id (piebot runs `yt-dlp ... -g` per track).
+#  - deno: the JavaScript runtime yt-dlp needs to solve YouTube's player
+#    challenges. The official yt-dlp binary bundles the ejs challenge solver
+#    scripts, so no extra npm/GitHub remote components are required.
+ARG YTDLP_VERSION=2026.12.12
+ARG DENO_VERSION=2.9.10
+RUN curl -fsSL -o /opt/yt-dlp \
+        "https://github.com/yt-dlp/yt-dlp/releases/download/${YTDLP_VERSION}/yt-dlp_linux" \
+    && chmod 0755 /opt/yt-dlp \
+    && curl -fsSL -o /tmp/deno.zip \
+        "https://github.com/denoland/deno/releases/download/v${DENO_VERSION}/deno-x86_64-unknown-linux-gnu.zip" \
+    && unzip -q /tmp/deno.zip -d /opt/deno \
+    && chmod 0755 /opt/deno/deno \
+    && rm /tmp/deno.zip \
+    && /opt/yt-dlp --version && /opt/deno/deno --version
 
 ENV CC=/opt/llvm/bin/clang \
     CXX=/opt/llvm/bin/clang++ \
@@ -66,10 +86,14 @@ RUN cargo build --release
 
 FROM debian:trixie-slim AS runtime
 
-# libssl3 is the runtime counterpart of the native-tls (openssl-sys) link.
+# libssl3 is the runtime counterpart of the native-tls (openssl-sys) link;
+# ffmpeg decodes the compressed media; yt-dlp + deno resolve the stream URL.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates libssl3 ffmpeg \
     && rm -rf /var/lib/apt/lists/*
+
+COPY --from=builder /opt/yt-dlp /usr/local/bin/yt-dlp
+COPY --from=builder /opt/deno/deno /usr/local/bin/deno
 
 COPY --from=builder /build/release/piebot /usr/local/bin/piebot
 CMD ["piebot"]

@@ -10,8 +10,9 @@
 //! The supervisor connects to a Fluxer voice channel, receives a LiveKit
 //! grant, publishes a microphone-source audio track, and owns the music queue.
 //! Lavalink v4 resolves searches and playlists through `lavalink-rs`; the
-//! official YouTube Source plugin supplies compressed media, which FFmpeg
-//! decodes to 48 kHz stereo s16le PCM for LiveKit.
+//! direct audio stream URL is resolved with yt-dlp and fetched with Reqwest,
+//! and FFmpeg decodes the compressed media to 48 kHz stereo s16le PCM for
+//! LiveKit.
 //!
 //! Piebot owns queueing and playback lifecycle. It does not create Lavalink
 //! players or use Lavalink's Discord voice integration. The LiveKit source
@@ -61,6 +62,7 @@ use crate::{
         lavalink::{LavalinkClient, normalize_identifier},
         livekit_connect::LiveKitConnectConfig,
         queue::{GuildQueue, QueuedTrack, decode_load_result, format_duration},
+        ytdlp::YtdlpResolver,
     },
 };
 
@@ -170,6 +172,8 @@ pub struct VoiceSessionManager {
     ctx: Arc<OnceLock<Context>>,
     /// The Lavalink client, if music is configured.
     lavalink: Option<LavalinkClient>,
+    /// Resolves direct media stream URLs with yt-dlp.
+    ytdlp: YtdlpResolver,
     /// How to pick the LiveKit endpoint/credential.
     livekit: LiveKitConnectConfig,
 }
@@ -183,11 +187,16 @@ impl VoiceSessionManager {
     /// `Lavalink` is `None` when music is not configured; the music
     /// commands then reply "Music is not configured on this bot."
     #[must_use]
-    pub fn spawn(lavalink: Option<LavalinkClient>, livekit: LiveKitConnectConfig) -> Self {
+    pub fn spawn(
+        lavalink: Option<LavalinkClient>,
+        ytdlp: YtdlpResolver,
+        livekit: LiveKitConnectConfig,
+    ) -> Self {
         Self {
             guilds: Arc::new(dashmap::DashMap::new()),
             ctx: Arc::new(OnceLock::new()),
             lavalink,
+            ytdlp,
             livekit,
         }
     }
@@ -215,6 +224,7 @@ impl VoiceSessionManager {
                     guild_id,
                     ctx: Arc::clone(&self.ctx),
                     lavalink: self.lavalink.clone(),
+                    ytdlp: self.ytdlp.clone(),
                     livekit: self.livekit.clone(),
                     tx: tx.clone(),
                     state: GuildState::default(),
@@ -464,6 +474,8 @@ struct GuildActor {
     ctx: Arc<OnceLock<Context>>,
     /// The Lavalink client, if music is configured.
     lavalink: Option<LavalinkClient>,
+    /// Resolves direct media stream URLs with yt-dlp.
+    ytdlp: YtdlpResolver,
     /// How to pick the LiveKit endpoint/credential.
     livekit: LiveKitConnectConfig,
     /// The sender this guild's pump tasks report track-end through.
@@ -964,13 +976,12 @@ impl GuildActor {
         }
     }
 
-    /// Starts a track by opening its source-specific media stream and decoding it
-    /// through FFmpeg. The active pump is cancelled before the replacement request
-    /// so a previous track cannot continue after a skip or failed transition.
+    /// Starts a track by resolving its media stream URL with yt-dlp, opening
+    /// it, and decoding it through FFmpeg. The active pump is cancelled before
+    /// the replacement request so a previous track cannot continue after a
+    /// skip or failed transition.
     async fn start_track(&mut self, track: QueuedTrack) -> Result<()> {
-        let lavalink = self.lavalink.clone().ok_or_else(|| {
-            exn::Exn::new(crate::error::AppError::internal("Music is not configured."))
-        })?;
+        let ytdlp = self.ytdlp.clone();
         let guild_id = self.guild_id;
 
         if self.state.session.is_none() {
@@ -1001,8 +1012,7 @@ impl GuildActor {
         let title = track.title.clone();
         let identifier = track.identifier.clone();
         let response =
-            match tokio::time::timeout(NETWORK_TIMEOUT, lavalink.load_youtube_stream(&identifier))
-                .await
+            match tokio::time::timeout(NETWORK_TIMEOUT, ytdlp.open_audio_stream(&identifier)).await
             {
                 Ok(result) => result?,
                 Err(_) => {
@@ -1022,7 +1032,7 @@ impl GuildActor {
             generation,
             active.source.clone(),
             response,
-            lavalink,
+            ytdlp,
             track,
             self.tx.clone(),
         ));
@@ -1205,16 +1215,16 @@ async fn silence_pump(source: NativeAudioSource) {
 /// Decodes one compressed track through FFmpeg and notifies the guild's actor
 /// when playback finishes. A mid-stream interruption (a truncated upstream
 /// body, a read timeout, or a decoder stall) is retried once from the start of
-/// the track, because the plugin has no Range support and a retry restarts the
-/// track; only a second failure advances the queue, so the queue can never
-/// wedge. Cancellation by skip/stop/leave aborts this task; the FFmpeg module
-/// also kills its child and cancels the HTTP feeder.
+/// the track; the stream URL is resolved again with yt-dlp because googlevideo
+/// URLs expire. Only a second failure advances the queue, so the queue can
+/// never wedge. Cancellation by skip/stop/leave aborts this task; the FFmpeg
+/// module also kills its child and cancels the HTTP feeder.
 async fn music_pump(
     guild_id: Id<GuildMarker>,
     generation: u64,
     source: NativeAudioSource,
     response: reqwest::Response,
-    lavalink: LavalinkClient,
+    ytdlp: YtdlpResolver,
     track: QueuedTrack,
     tx: mpsc::UnboundedSender<GuildCommand>,
 ) {
@@ -1223,7 +1233,7 @@ async fn music_pump(
     let should_advance = loop {
         let current = match pending_response.take() {
             Some(current) => current,
-            None => match lavalink.load_youtube_stream(&track.identifier).await {
+            None => match ytdlp.open_audio_stream(&track.identifier).await {
                 Ok(current) => current,
                 Err(err) => {
                     warn!(

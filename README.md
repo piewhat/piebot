@@ -59,17 +59,22 @@ and update `Cargo.lock` before using `--locked` builds. Migrations run with
 Music playback uses standard Lavalink v4 configured through
 `LAVALINK_URL`/`LAVALINK_PASSWORD`. Install and enable the official
 [YouTube Source plugin](https://github.com/lavalink-devs/youtube-source) on the
-Lavalink server. Piebot uses `lavalink-rs` for typed track and playlist
-resolution, requests compressed YouTube media from the plugin's
-`/youtube/stream/{videoId}` endpoint with Reqwest, and decodes it through FFmpeg
-before publishing 48 kHz stereo s16le PCM into LiveKit. The stream request asks
-for an explicit format in order — audio-only `?itag=140`, then `?itag=251`, then
-the muxed `?itag=18` — and falls back to the plugin's default format selection
-when the plugin answers HTTP 400 for every candidate. If the media stream is cut
-short mid-track (an upstream truncation, a read timeout, or a decoder stall),
-Piebot retries the track once from the beginning before advancing the queue —
-the plugin has no byte-range support, so a retry restarts the track. FFmpeg must
-be present in the runtime image (it is installed by the supplied Dockerfile).
+Lavalink server (with `lavasrc` if you want Spotify links translated to YouTube).
+Lavalink resolves searches and playlists only: Piebot uses `lavalink-rs` for
+typed track resolution, then resolves the direct audio stream URL for the
+YouTube video id with [yt-dlp](https://github.com/yt-dlp/yt-dlp)
+(`yt-dlp -q --no-warnings --no-playlist --js-runtimes deno -f
+"bestaudio[ext=m4a]/bestaudio" -g https://www.youtube.com/watch?v=<id>`),
+fetches that `googlevideo.com` URL with Reqwest, and decodes it through FFmpeg
+before publishing 48 kHz stereo s16le PCM into LiveKit. yt-dlp resolves an
+audio-only format, so the media has a real `Content-Length` and byte-range
+support, and no video body is downloaded. If the media stream is cut short
+mid-track (an upstream truncation, a read timeout, or a decoder stall), Piebot
+resolves a fresh URL and retries the track once from the beginning before
+advancing the queue. FFmpeg, yt-dlp and deno (yt-dlp's JavaScript runtime,
+used to solve YouTube's player challenges) must be present in the runtime
+image - the supplied Dockerfile installs all three. Set `YTDLP_PATH` if the
+yt-dlp binary is not `yt-dlp` on `PATH`.
 
 Piebot owns its queue and LiveKit playback lifecycle; it does not create
 Lavalink players or depend on NodeLink's `/v4/loadstream` extension. The current
