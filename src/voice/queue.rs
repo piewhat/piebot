@@ -8,10 +8,22 @@
 
 use lavalink_rs::model::track::{Track, TrackData, TrackLoadData};
 
-/// A track as the bot cares about it. The source-specific identifier is
-/// used to request media from the YouTube Source plugin; the encoded
-/// Lavalink track is deliberately not retained because Piebot does not use
-/// Lavalink's player endpoint.
+/// The most tracks a guild queue may hold behind the current track. A
+/// playlist load returns an unbounded list, so the queue caps what it accepts
+/// instead of trusting the upstream result size.
+pub const MAX_PENDING: usize = 500;
+/// The most tracks taken from one playlist load result; the rest are dropped
+/// rather than silently ballooning a single `!play` into hundreds of tracks.
+pub const MAX_PLAYLIST_TRACKS: usize = 100;
+/// The only source this playback adapter can stream: the YouTube video id is
+/// resolved to a direct media URL with yt-dlp. Other Lavalink sources are
+/// rejected when the load result is decoded, not left to fail at playback.
+pub const SUPPORTED_SOURCE: &str = "youtube";
+
+/// A track as the bot cares about it. The source-specific identifier (a
+/// YouTube video id) is resolved to a direct media URL with yt-dlp; the
+/// encoded Lavalink track is deliberately not retained because Piebot does
+/// not use Lavalink's player endpoint.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueuedTrack {
     /// Source-specific identifier (a YouTube video ID for YouTube tracks).
@@ -89,22 +101,52 @@ impl GuildQueue {
         self.now_playing = Some(track);
     }
 
-    /// Appends tracks to the end of the queue.
-    pub fn push(&mut self, tracks: impl IntoIterator<Item = QueuedTrack>) {
-        self.pending.extend(tracks);
+    /// Appends tracks to the end of the queue, up to [`MAX_PENDING`].
+    /// Returns how many tracks were accepted and how many were dropped by
+    /// the cap.
+    pub fn push(&mut self, tracks: impl IntoIterator<Item = QueuedTrack>) -> PushOutcome {
+        let mut accepted = 0;
+        let mut dropped = 0;
+        for track in tracks {
+            if self.pending.len() >= MAX_PENDING {
+                dropped += 1;
+            } else {
+                self.pending.push(track);
+                accepted += 1;
+            }
+        }
+        PushOutcome { accepted, dropped }
+    }
+
+    /// Clears the current track without touching the pending queue (the
+    /// current track ended or failed to start).
+    pub fn clear_current(&mut self) {
+        self.now_playing = None;
+    }
+
+    /// Removes and returns the front pending track without marking it as
+    /// currently playing, so a caller that must do async work before the track
+    /// actually plays does not display (or pin) a track it has not started.
+    pub fn take_next(&mut self) -> Option<QueuedTrack> {
+        if self.pending.is_empty() {
+            None
+        } else {
+            Some(self.pending.remove(0))
+        }
     }
 
     /// Finishes the current track and returns the next one, if any (the
     /// "track end → advance" transition).
+    //
+    // The supervisor starts tracks asynchronously, so it uses `take_next`,
+    // `start` and `clear_current` instead of marking a track current before it
+    // actually plays; only the tests use this composite.
+    #[cfg(test)]
     pub fn advance(&mut self) -> Option<QueuedTrack> {
-        self.now_playing = None;
-        if self.pending.is_empty() {
-            None
-        } else {
-            let next = self.pending.remove(0);
-            self.now_playing = Some(next.clone());
-            Some(next)
-        }
+        self.clear_current();
+        let next = self.take_next()?;
+        self.now_playing = Some(next.clone());
+        Some(next)
     }
 
     /// Drops the current track and all queued tracks (the `!stop` action).
@@ -114,14 +156,6 @@ impl GuildQueue {
         self.now_playing = None;
         self.pending.clear();
         dropped
-    }
-
-    /// Returns a failed-to-start current track to the front of the pending
-    /// queue so it can be retried later without falsely displaying it as
-    /// currently playing.
-    pub fn retry_front(&mut self, track: QueuedTrack) {
-        self.now_playing = None;
-        self.pending.insert(0, track);
     }
 
     /// The total number of tracks (current + pending).
@@ -135,6 +169,14 @@ impl GuildQueue {
     }
 }
 
+/// How many tracks a [`GuildQueue::push`] accepted and how many it dropped
+/// because the queue was at [`MAX_PENDING`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PushOutcome {
+    pub accepted: usize,
+    pub dropped: usize,
+}
+
 /// Converts a typed Lavalink v4 load result into the tracks Piebot queues.
 ///
 /// Lavalink v4 separates the result kind (`load_type`) from its payload.
@@ -142,8 +184,14 @@ impl GuildQueue {
 /// server-side extraction error is returned as a user-facing message.
 ///
 /// A search only queues its top match: `!play <text>` is a request for one
-/// song, not for the whole search result list. A playlist still queues every
-/// track it contains.
+/// song, not for the whole search result list. A playlist queues at most
+/// [`MAX_PLAYLIST_TRACKS`] tracks, since a single `!play` should not enqueue
+/// an arbitrarily large list.
+///
+/// Only YouTube tracks can be streamed (their video id is resolved with
+/// yt-dlp), so other sources are filtered out here. A result containing only
+/// unsupported sources is an error rather than a queue entry that fails at
+/// playback time.
 pub fn decode_load_result(result: Track) -> Result<Vec<QueuedTrack>, String> {
     let Some(data) = result.data else {
         return match result.load_type {
@@ -155,7 +203,11 @@ pub fn decode_load_result(result: Track) -> Result<Vec<QueuedTrack>, String> {
     let tracks = match data {
         TrackLoadData::Track(track) => vec![track],
         TrackLoadData::Search(tracks) => tracks.into_iter().take(1).collect(),
-        TrackLoadData::Playlist(playlist) => playlist.tracks,
+        TrackLoadData::Playlist(playlist) => playlist
+            .tracks
+            .into_iter()
+            .take(MAX_PLAYLIST_TRACKS)
+            .collect(),
         TrackLoadData::Error(error) => return Err(error.message),
     };
 
@@ -163,7 +215,35 @@ pub fn decode_load_result(result: Track) -> Result<Vec<QueuedTrack>, String> {
         return Err("No results found.".to_string());
     }
 
-    Ok(tracks.into_iter().map(queued_track).collect())
+    let (supported, unsupported): (Vec<_>, Vec<_>) = tracks
+        .into_iter()
+        .partition(|track| is_supported_source(&track.info.source_name));
+    if supported.is_empty() {
+        return Err(unsupported_source_message(&unsupported));
+    }
+
+    Ok(supported.into_iter().map(queued_track).collect())
+}
+
+/// Whether this playback adapter can stream a track from `source_name`.
+#[must_use]
+pub fn is_supported_source(source_name: &str) -> bool {
+    source_name.eq_ignore_ascii_case(SUPPORTED_SOURCE)
+}
+
+fn unsupported_source_message(tracks: &[TrackData]) -> String {
+    let sources: Vec<&str> = tracks
+        .iter()
+        .map(|track| track.info.source_name.as_str())
+        .collect();
+    format!(
+        "Only YouTube tracks can be played; the result came from {}.",
+        match sources.as_slice() {
+            [] => "an unsupported source".to_string(),
+            [source] => format!("the `{source}` source"),
+            sources => format!("{sources:?}"),
+        }
+    )
 }
 
 fn queued_track(track: TrackData) -> QueuedTrack {
@@ -185,6 +265,16 @@ mod tests {
     }
 
     fn track_json(identifier: &str, title: &str, author: &str, length: u64) -> serde_json::Value {
+        source_track_json("youtube", identifier, title, author, length)
+    }
+
+    fn source_track_json(
+        source: &str,
+        identifier: &str,
+        title: &str,
+        author: &str,
+        length: u64,
+    ) -> serde_json::Value {
         serde_json::json!({
             "encoded": format!("encoded-{identifier}"),
             "info": {
@@ -195,10 +285,10 @@ mod tests {
                 "isStream": false,
                 "position": 0,
                 "title": title,
-                "uri": format!("https://www.youtube.com/watch?v={identifier}"),
+                "uri": format!("https://example.invalid/{identifier}"),
                 "artworkUrl": null,
                 "isrc": null,
-                "sourceName": "youtube"
+                "sourceName": source
             },
             "pluginInfo": {},
             "userData": null
@@ -232,9 +322,43 @@ mod tests {
         assert_eq!(queue.now_playing().map(|t| t.title.as_str()), Some("a"));
         assert!(queue.pending().is_empty());
 
-        queue.push([queued_track_from_test("b"), queued_track_from_test("c")]);
+        let outcome = queue.push([queued_track_from_test("b"), queued_track_from_test("c")]);
+        assert_eq!(
+            outcome,
+            PushOutcome {
+                accepted: 2,
+                dropped: 0
+            }
+        );
         assert_eq!(queue.len(), 3);
         assert_eq!(queue.pending().len(), 2);
+    }
+
+    #[test]
+    fn push_caps_pending_and_reports_dropped_tracks() {
+        let mut queue = GuildQueue::new();
+        queue.push([queued_track_from_test("first")]);
+        // One slot is already taken, so the cap accepts one fewer track.
+        let mut tracks: Vec<QueuedTrack> = (1..MAX_PENDING)
+            .map(|i| queued_track_from_test(&format!("t{i}")))
+            .collect();
+        // One more than the remaining capacity.
+        tracks.push(queued_track_from_test("overflow"));
+
+        let outcome = queue.push(tracks);
+        assert_eq!(outcome.accepted, MAX_PENDING - 1);
+        assert_eq!(outcome.dropped, 1);
+        assert_eq!(queue.pending().len(), MAX_PENDING);
+
+        // A full queue accepts nothing.
+        let outcome = queue.push([queued_track_from_test("full")]);
+        assert_eq!(
+            outcome,
+            PushOutcome {
+                accepted: 0,
+                dropped: 1
+            }
+        );
     }
 
     fn queued_track_from_test(title: &str) -> QueuedTrack {
@@ -285,24 +409,29 @@ mod tests {
     }
 
     #[test]
-    fn retry_front_clears_current_and_keeps_pending_order() {
+    fn take_next_does_not_mark_the_track_as_playing() {
         let mut queue = GuildQueue::new();
-        queue.start(queued_track_from_test("failed"));
-        queue.push([queued_track_from_test("next")]);
-        queue.retry_front(queued_track_from_test("failed"));
-        assert!(queue.now_playing().is_none());
-        assert_eq!(queue.pending()[0].title, "failed");
-        assert_eq!(queue.pending()[1].title, "next");
-        assert_eq!(queue.advance().map(|t| t.title), Some("failed".to_string()));
+        queue.start(queued_track_from_test("playing"));
+        queue.push([queued_track_from_test("a"), queued_track_from_test("b")]);
+        assert_eq!(queue.take_next().map(|t| t.title), Some("a".to_string()));
+        assert_eq!(
+            queue.now_playing().map(|t| t.title.as_str()),
+            Some("playing")
+        );
+        assert_eq!(queue.pending().len(), 1);
+        assert_eq!(queue.take_next().map(|t| t.title), Some("b".to_string()));
+        assert!(queue.take_next().is_none());
     }
 
     #[test]
-    fn retry_front_on_empty_queue_queues_the_track() {
+    fn clear_current_keeps_pending_tracks() {
         let mut queue = GuildQueue::new();
-        queue.retry_front(queued_track_from_test("x"));
+        queue.start(queued_track_from_test("a"));
+        queue.push([queued_track_from_test("b")]);
+        queue.clear_current();
         assert!(queue.now_playing().is_none());
-        assert_eq!(queue.pending()[0].title, "x");
-        assert_eq!(queue.len(), 1);
+        assert_eq!(queue.pending()[0].title, "b");
+        assert!(queue.is_active());
     }
 
     #[test]
@@ -350,6 +479,52 @@ mod tests {
         assert_eq!(tracks.len(), 2);
         assert_eq!(tracks[0].identifier, "a");
         assert_eq!(tracks[1].identifier, "b");
+    }
+
+    #[test]
+    fn decode_filters_non_youtube_tracks_from_a_playlist() {
+        let value = serde_json::json!({
+            "loadType": "playlist",
+            "data": {
+                "info": { "name": "Mix", "selectedTrack": 0 },
+                "tracks": [
+                    track_json("a", "One", "x", 1),
+                    source_track_json("soundcloud", "sc1", "Two", "y", 2),
+                    track_json("b", "Three", "z", 3)
+                ],
+                "pluginInfo": {}
+            }
+        });
+        let tracks = decode_load_result(result(value)).expect("decodes");
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[0].identifier, "a");
+        assert_eq!(tracks[1].identifier, "b");
+    }
+
+    #[test]
+    fn decode_only_non_youtube_is_an_actionable_error() {
+        let value = single_result(source_track_json("soundcloud", "sc1", "Song", "A", 1));
+        let message =
+            decode_load_result(result(value)).expect_err("unsupported source is an error");
+        assert!(message.contains("soundcloud"), "message was: {message}");
+        assert!(message.contains("YouTube"), "message was: {message}");
+    }
+
+    #[test]
+    fn decode_playlist_is_capped_at_max_playlist_tracks() {
+        let tracks: Vec<_> = (0..MAX_PLAYLIST_TRACKS + 5)
+            .map(|i| track_json(&format!("t{i}"), "Song", "Artist", 1))
+            .collect();
+        let value = serde_json::json!({
+            "loadType": "playlist",
+            "data": {
+                "info": { "name": "Big", "selectedTrack": 0 },
+                "tracks": tracks,
+                "pluginInfo": {}
+            }
+        });
+        let tracks = decode_load_result(result(value)).expect("decodes");
+        assert_eq!(tracks.len(), MAX_PLAYLIST_TRACKS);
     }
 
     #[test]

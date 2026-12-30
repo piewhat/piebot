@@ -1,19 +1,19 @@
-//! Streaming FFmpeg decoder for compressed media returned by Lavalink's
-//! YouTube Source plugin.
+//! Streaming FFmpeg decoder for the compressed media fetched from the
+//! googlevideo stream URL that yt-dlp resolves for a YouTube video.
 //!
-//! The response body is piped to FFmpeg stdin while decoded s16le PCM is read
-//! concurrently from stdout. Complete 20 ms stereo frames are handed to the
-//! LiveKit native source; neither the source stream nor decoded track is
+//! The HTTP response body is piped to FFmpeg stdin while decoded s16le PCM is
+//! read concurrently from stdout. Complete 20 ms stereo frames are handed to
+//! the LiveKit native source; neither the source stream nor decoded track is
 //! buffered in full memory.
 
-use std::{process::Stdio, time::Duration};
+use std::{collections::VecDeque, process::Stdio, time::Duration};
 
 use futures_util::StreamExt;
 use livekit::webrtc::{audio_frame::AudioFrame, audio_source::native::NativeAudioSource};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    process::{Child, Command},
-    task::{JoinError, JoinHandle},
+    process::{Child, ChildStderr, Command},
+    task::JoinHandle,
 };
 use tracing::{debug, warn};
 
@@ -23,6 +23,15 @@ pub(crate) const FRAME_SAMPLES: usize = 960;
 pub(crate) const FRAME_BYTES: usize = FRAME_SAMPLES * NUM_CHANNELS as usize * 2;
 const READ_BUFFER_BYTES: usize = FRAME_BYTES * 4;
 const READ_INACTIVITY_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long the HTTP feeder and FFmpeg get to finish after FFmpeg closed its
+/// stdout. Without this bound a body that trickles without ever reaching EOF
+/// keeps the pump alive forever after stdout EOF, so the track never reports
+/// finished and the queue freezes.
+const SETTLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How many trailing bytes of FFmpeg stderr are kept for error messages.
+const STDERR_TAIL_BYTES: usize = 4096;
+/// How long the stderr drain gets to finish after FFmpeg was reaped.
+const STDERR_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Why a PCM pump stopped. `SourceClosed` means the LiveKit source rejected
 /// a frame and the session is already unusable; it must not advance the queue.
@@ -60,28 +69,139 @@ impl<T> AbortOnDrop<T> {
         }
     }
 
-    async fn join(mut self) -> Result<T, JoinError> {
-        self.handle
-            .take()
-            .expect("feeder join handle is present")
-            .await
+    /// The feeder's join handle for a bounded wait. The wrapper keeps owning
+    /// the handle so a timed-out wait can still abort the task.
+    fn handle(&mut self) -> &mut JoinHandle<T> {
+        self.handle.as_mut().expect("feeder join handle is present")
     }
-}
 
-impl<T> Drop for AbortOnDrop<T> {
-    fn drop(&mut self) {
+    /// Aborts the feeder task; its FFmpeg stdin pipe is dropped, so FFmpeg
+    /// sees EOF on stdin.
+    fn abort(&mut self) {
         if let Some(handle) = self.handle.take() {
             handle.abort();
         }
     }
 }
 
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.abort();
+    }
+}
+
+/// Why the stdout read loop stopped.
+enum DecodeStop {
+    /// FFmpeg closed its stdout (the normal end of the stream).
+    Eof,
+    /// The pump is already finished with this outcome (`SourceClosed`, or an
+    /// interrupted stream from a decoder stall).
+    Outcome(PumpOutcome),
+    /// Reading the decoded audio pipe failed.
+    Error(String),
+}
+
+/// Drains FFmpeg's stderr in the background so the pipe can never fill and
+/// block the decoder, keeping only the trailing bytes for error messages.
+struct StderrTail {
+    handle: JoinHandle<Vec<u8>>,
+}
+
+impl StderrTail {
+    fn spawn(mut stderr: ChildStderr) -> Self {
+        let handle = tokio::spawn(async move {
+            let mut tail: VecDeque<u8> = VecDeque::with_capacity(STDERR_TAIL_BYTES);
+            let mut buffer = [0u8; 512];
+            loop {
+                match stderr.read(&mut buffer).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => push_tail(&mut tail, &buffer[..read]),
+                }
+            }
+            tail.into_iter().collect()
+        });
+        Self { handle }
+    }
+
+    /// Returns the trimmed tail once FFmpeg exited. The pipe reaches EOF as
+    /// soon as the child is reaped; the timeout only guards against a
+    /// descendant holding the pipe open.
+    async fn finish(mut self) -> String {
+        let bytes = match tokio::time::timeout(STDERR_DRAIN_TIMEOUT, &mut self.handle).await {
+            Ok(Ok(bytes)) => bytes,
+            _ => return String::new(),
+        };
+        String::from_utf8_lossy(&bytes).trim().to_string()
+    }
+}
+
+impl Drop for StderrTail {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
+/// Appends `bytes` to a bounded stderr ring buffer, dropping the oldest bytes
+/// beyond [`STDERR_TAIL_BYTES`].
+fn push_tail(tail: &mut VecDeque<u8>, bytes: &[u8]) {
+    tail.extend(bytes);
+    while tail.len() > STDERR_TAIL_BYTES {
+        tail.pop_front();
+    }
+}
+
+/// Attaches the captured FFmpeg stderr tail to a failure message.
+fn with_stderr_tail(err: String, tail: &str) -> String {
+    if tail.is_empty() {
+        err
+    } else {
+        format!("{err}; FFmpeg stderr: {tail}")
+    }
+}
+
 /// Decodes one compressed HTTP response to LiveKit PCM frames.
+///
+/// Every wait on the FFmpeg side process is bounded: the stdout read loop by
+/// `READ_INACTIVITY_TIMEOUT`, the post-EOF feeder/exit-status settlement by
+/// `SETTLE_TIMEOUT`. The child is unconditionally killed and reaped when the
+/// pump returns without having reaped it itself, so no `ffmpeg` outlives the
+/// pump or lingers in tokio's orphan queue.
 pub(crate) async fn pump_response(
     response: reqwest::Response,
     source: NativeAudioSource,
 ) -> Result<PumpOutcome, String> {
     let mut child = spawn_ffmpeg()?;
+    let stderr = child
+        .stderr
+        .take()
+        .map(StderrTail::spawn)
+        .ok_or_else(|| "FFmpeg stderr pipe was not created".to_string())?;
+
+    let result = run_pump(&mut child, response, &source).await;
+
+    // Deterministic teardown on every path: the happy path already reaped the
+    // child in `run_pump`, everything else (a timeout, an error, a closed
+    // LiveKit source) kills and waits here instead of relying on
+    // `kill_on_drop` alone.
+    if !matches!(child.try_wait(), Ok(Some(_))) {
+        let _ = child.kill().await;
+    }
+
+    // The stderr pipe reaches EOF now that the child is gone; use the tail to
+    // explain a failure.
+    let tail = stderr.finish().await;
+    match result {
+        Ok(outcome) => Ok(outcome),
+        Err(err) => Err(with_stderr_tail(err, &tail)),
+    }
+}
+
+/// The pump proper; [`pump_response`] owns FFmpeg's lifetime around it.
+async fn run_pump(
+    child: &mut Child,
+    response: reqwest::Response,
+    source: &NativeAudioSource,
+) -> Result<PumpOutcome, String> {
     let mut ffmpeg_stdin = child
         .stdin
         .take()
@@ -91,10 +211,11 @@ pub(crate) async fn pump_response(
         .take()
         .ok_or_else(|| "FFmpeg stdout pipe was not created".to_string())?;
 
-    // The plugin sets `Content-Length` from the format's claimed size, so a
-    // body that ends before this many bytes was truncated upstream even when
-    // reqwest reported a clean end of stream (an upstream short read aborts
-    // the response and hyper surfaces it only sometimes as an error).
+    // yt-dlp's googlevideo response sets `Content-Length` from the format's
+    // claimed size, so a body that ends before this many bytes was truncated
+    // upstream even when reqwest reported a clean end of stream (an upstream
+    // short read aborts the response and hyper surfaces it only sometimes as
+    // an error).
     let expected_len = known_content_length(&response);
 
     // Feed compressed bytes independently so FFmpeg stdout is drained at the
@@ -122,11 +243,11 @@ pub(crate) async fn pump_response(
             .map_err(|err| format!("Failed to close FFmpeg stdin: {err}"))?;
         Ok::<FeedOutcome, String>(FeedOutcome::Complete)
     });
-    let feeder = AbortOnDrop::new(feeder);
+    let mut feeder = AbortOnDrop::new(feeder);
 
     let mut read_buffer = [0u8; READ_BUFFER_BYTES];
     let mut pending = Vec::with_capacity(FRAME_BYTES * 2);
-    loop {
+    let stop = loop {
         let read = match tokio::time::timeout(
             READ_INACTIVITY_TIMEOUT,
             ffmpeg_stdout.read(&mut read_buffer),
@@ -134,11 +255,13 @@ pub(crate) async fn pump_response(
         .await
         {
             Ok(Ok(read)) => read,
-            Ok(Err(err)) => return Err(format!("Failed to read decoded FFmpeg audio: {err}")),
+            Ok(Err(err)) => {
+                break DecodeStop::Error(format!("Failed to read decoded FFmpeg audio: {err}"));
+            }
             // A stalled decoder is an interruption, not the end of the track:
             // reporting a stall as a finished track would cut the track short.
             Err(_) => {
-                return Ok(PumpOutcome::Interrupted(format!(
+                break DecodeStop::Outcome(PumpOutcome::Interrupted(format!(
                     "FFmpeg produced no decoded audio for {} seconds",
                     READ_INACTIVITY_TIMEOUT.as_secs()
                 )));
@@ -146,44 +269,73 @@ pub(crate) async fn pump_response(
         };
 
         if read == 0 {
-            break;
+            break DecodeStop::Eof;
         }
 
         pending.extend_from_slice(&read_buffer[..read]);
         let mut consumed = 0;
+        let mut source_closed = false;
         while pending.len() - consumed >= FRAME_BYTES {
             let frame = &pending[consumed..consumed + FRAME_BYTES];
-            if !capture_pcm(&source, frame).await {
-                return Ok(PumpOutcome::SourceClosed);
+            if !capture_pcm(source, frame).await {
+                source_closed = true;
+                break;
             }
             consumed += FRAME_BYTES;
         }
         if consumed > 0 {
             pending.drain(..consumed);
         }
-    }
-
-    // The final packet may not fill a complete 20 ms frame. Zero-pad it so
-    // the final decoded samples are still sent to LiveKit.
-    if !pending.is_empty() {
-        let mut final_frame = vec![0u8; FRAME_BYTES];
-        final_frame[..pending.len()].copy_from_slice(&pending);
-        if !capture_pcm(&source, &final_frame).await {
-            return Ok(PumpOutcome::SourceClosed);
+        if source_closed {
+            break DecodeStop::Outcome(PumpOutcome::SourceClosed);
         }
-    }
+    };
 
-    let feeder_result = feeder
-        .join()
-        .await
-        .map_err(|err| format!("HTTP media feeder task failed: {err}"))?;
+    // The final packet may not fill a complete 20 ms frame; hold it back and
+    // zero-pad it only once the feeder and exit status settled, so a failed
+    // or interrupted stream is not followed by a fragment of audio.
+    let tail_frame = match stop {
+        DecodeStop::Eof => {
+            if pending.is_empty() {
+                None
+            } else {
+                let mut final_frame = vec![0u8; FRAME_BYTES];
+                final_frame[..pending.len()].copy_from_slice(&pending);
+                Some(final_frame)
+            }
+        }
+        DecodeStop::Outcome(outcome) => return Ok(outcome),
+        DecodeStop::Error(err) => return Err(err),
+    };
 
-    // stdout has reached EOF, so FFmpeg has closed its output. Now collect
-    // its exit status and surface either source-download or decode failures.
-    let status = child
-        .wait()
-        .await
-        .map_err(|err| format!("Failed to wait for FFmpeg: {err}"))?;
+    // stdout has reached EOF, so FFmpeg has closed its output. The HTTP body
+    // (or the process) may still be unfinished: a slowly trickling body with
+    // no total timeout would otherwise keep this wait unbounded, so the pump
+    // would never report the track as finished and the queue would freeze.
+    let feeder_result = match tokio::time::timeout(SETTLE_TIMEOUT, feeder.handle()).await {
+        Ok(joined) => joined.map_err(|err| format!("HTTP media feeder task failed: {err}"))?,
+        Err(_) => {
+            feeder.abort();
+            return Ok(PumpOutcome::Interrupted(format!(
+                "HTTP media stream did not finish within {} seconds of FFmpeg closing its output",
+                SETTLE_TIMEOUT.as_secs()
+            )));
+        }
+    };
+
+    // Now collect FFmpeg's exit status and surface either source-download or
+    // decode failures.
+    let status = match tokio::time::timeout(SETTLE_TIMEOUT, child.wait()).await {
+        Ok(Ok(status)) => status,
+        Ok(Err(err)) => return Err(format!("Failed to wait for FFmpeg: {err}")),
+        Err(_) => {
+            let _ = child.kill().await;
+            return Err(format!(
+                "FFmpeg did not exit within {} seconds of closing its output",
+                SETTLE_TIMEOUT.as_secs()
+            ));
+        }
+    };
 
     // An interrupted download takes precedence over FFmpeg's exit status:
     // when stdin closes early FFmpeg logs "partial file" and still exits 0,
@@ -195,14 +347,22 @@ pub(crate) async fn pump_response(
         return Err(format!("FFmpeg exited with status {status}"));
     }
 
+    // The stream finished cleanly: flush the zero-padded final frame so the
+    // final decoded samples still reach LiveKit.
+    if let Some(final_frame) = tail_frame
+        && !capture_pcm(source, &final_frame).await
+    {
+        return Ok(PumpOutcome::SourceClosed);
+    }
+
     debug!("FFmpeg stream reached EOF");
     Ok(PumpOutcome::TrackFinished)
 }
 
 /// A `Content-Length` at or above this is an "unknown length" sentinel rather
-/// than a real body size. The youtube-source plugin reports `i64::MAX`
-/// (`Long.MAX_VALUE`) for muxed itag 18 streams, so treating it as a real size
-/// would classify every clean EOF as a truncation.
+/// than a real body size. googlevideo reports `i64::MAX` (`Long.MAX_VALUE`)
+/// for muxed itag 18 streams, so treating it as a real size would classify
+/// every clean EOF as a truncation.
 const UNKNOWN_LENGTH_THRESHOLD: u64 = 1 << 40;
 
 /// Returns the response's declared body length when it is plausible. Sentinel
@@ -278,7 +438,7 @@ fn spawn_ffmpeg() -> Result<Child, String> {
         ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
+        .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
         .map_err(|err| format!("Failed to start FFmpeg (is it installed?): {err}"))
@@ -308,11 +468,11 @@ async fn capture_pcm(source: &NativeAudioSource, frame_bytes: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::{error::Error, fmt};
+    use std::{collections::VecDeque, error::Error, fmt};
 
     use super::{
-        FRAME_BYTES, FRAME_SAMPLES, NUM_CHANNELS, SAMPLE_RATE, describe_error, known_length,
-        truncation_reason,
+        FRAME_BYTES, FRAME_SAMPLES, NUM_CHANNELS, SAMPLE_RATE, STDERR_TAIL_BYTES, describe_error,
+        known_length, push_tail, truncation_reason, with_stderr_tail,
     };
 
     #[test]
@@ -340,7 +500,7 @@ mod tests {
 
     #[test]
     fn sentinel_content_length_is_treated_as_unknown() {
-        // The youtube-source plugin sends i64::MAX for muxed itag 18 bodies.
+        // googlevideo sends i64::MAX for muxed itag 18 bodies.
         assert_eq!(known_length(Some(i64::MAX as u64)), None);
         assert_eq!(
             truncation_reason(known_length(Some(i64::MAX as u64)), 7_872_264),
@@ -380,6 +540,27 @@ mod tests {
         assert_eq!(
             describe_error(&Outer(Cause)),
             "error decoding response body: IncompleteBody"
+        );
+    }
+
+    #[test]
+    fn stderr_tail_keeps_only_the_last_bytes() {
+        let mut tail = VecDeque::new();
+        push_tail(&mut tail, b"first");
+        push_tail(&mut tail, &vec![b'x'; STDERR_TAIL_BYTES]);
+        push_tail(&mut tail, b"last");
+        assert_eq!(tail.len(), STDERR_TAIL_BYTES);
+        let text: Vec<u8> = tail.into_iter().collect();
+        assert!(text.ends_with(b"last"));
+        assert!(!text.starts_with(b"first"));
+    }
+
+    #[test]
+    fn stderr_tail_is_attached_to_failures_only_when_present() {
+        assert_eq!(with_stderr_tail("boom".to_string(), ""), "boom");
+        assert_eq!(
+            with_stderr_tail("boom".to_string(), "Invalid data"),
+            "boom; FFmpeg stderr: Invalid data"
         );
     }
 }

@@ -61,7 +61,9 @@ use crate::{
         ffmpeg::{self, NUM_CHANNELS, PumpOutcome, SAMPLE_RATE},
         lavalink::{LavalinkClient, normalize_identifier},
         livekit_connect::LiveKitConnectConfig,
-        queue::{GuildQueue, QueuedTrack, decode_load_result, format_duration},
+        queue::{
+            GuildQueue, QueuedTrack, decode_load_result, format_duration, is_supported_source,
+        },
         ytdlp::YtdlpResolver,
     },
 };
@@ -76,6 +78,11 @@ const REPLY_TIMEOUT: Duration = Duration::from_secs(15);
 /// guild has its own actor, so this bounds the actor's own latency without
 /// affecting any other guild.
 const NETWORK_TIMEOUT: Duration = Duration::from_secs(20);
+/// How many queued tracks may fail to start in a row before the actor stops
+/// trying and leaves the rest pending. One bad track must not stall the queue,
+/// but a broken media path must not hammer yt-dlp for every queued track
+/// either.
+const MAX_CONSECUTIVE_START_FAILURES: usize = 3;
 
 /// A join request from a command handler: join `channel_id` (already
 /// resolved) in the guild whose actor receives it, on behalf of `user_id`,
@@ -789,7 +796,7 @@ impl GuildActor {
                     return;
                 }
             };
-        let mut tracks = match decode_load_result(body) {
+        let tracks = match decode_load_result(body) {
             Ok(tracks) => tracks,
             Err(msg) => {
                 let _ = req.reply.send(msg);
@@ -805,82 +812,98 @@ impl GuildActor {
         // queues behind the current track.
         let started = self.state.queue.now_playing().is_none();
         if started {
-            let first = tracks.remove(0);
-            self.state.queue.start(first.clone());
-            self.state.queue.push(tracks);
-            let extra = if self.state.queue.pending().is_empty() {
-                String::new()
-            } else {
-                format!(" (+{} more queued)", self.state.queue.pending().len())
+            let dropped = self.state.queue.push(tracks).dropped;
+            let (started_track, failures) = self.start_next_pending().await;
+            let reply_msg = match started_track {
+                Some(track) => {
+                    let extra = if self.state.queue.pending().is_empty() {
+                        String::new()
+                    } else {
+                        format!(" (+{} more queued)", self.state.queue.pending().len())
+                    };
+                    format!(
+                        "Now playing: **{}** by {} (`{}`){extra}{}{}",
+                        track.title,
+                        track.author,
+                        format_duration(track.duration_ms),
+                        failed_tracks_note(&failures),
+                        full_queue_note(dropped)
+                    )
+                }
+                None => {
+                    self.play_idle_silence();
+                    let reason = if failures.is_empty() {
+                        "no playable tracks".to_string()
+                    } else {
+                        failures.join("; ")
+                    };
+                    format!(
+                        "Failed to start playback: {reason}{}",
+                        full_queue_note(dropped)
+                    )
+                }
             };
-            let mut reply_msg = format!(
-                "Now playing: **{}** by {} (`{}`){extra}",
-                first.title,
-                first.author,
-                format_duration(first.duration_ms)
-            );
-            if let Err(err) = self.start_track(first.clone()).await {
-                warn!(
-                    %err,
-                    guild = %self.guild_id,
-                    "Failed to start the first track"
-                );
-                // Retain the failed track for a later retry without claiming it
-                // is currently playing.
-                self.state.queue.retry_front(first);
-                self.play_idle_silence();
-                reply_msg = format!("Failed to start playback: {err}");
-            }
             let _ = req.reply.send(reply_msg);
         } else {
             let first = tracks[0].clone();
             let extra = tracks.len() - 1;
-            self.state.queue.push(tracks);
-            let _ = req.reply.send(match extra {
-                0 => format!("Queued: **{}** by {}.", first.title, first.author),
-                n => format!(
-                    "Queued **{}** by {} and {n} more track{}.",
-                    first.title,
-                    first.author,
-                    if n == 1 { "" } else { "s" }
-                ),
+            let outcome = self.state.queue.push(tracks);
+            let _ = req.reply.send(if outcome.accepted == 0 {
+                format!(
+                    "The queue is full ({} tracks); nothing was added.",
+                    self.state.queue.pending().len()
+                )
+            } else {
+                format!(
+                    "{}{}",
+                    match extra {
+                        0 => format!("Queued: **{}** by {}.", first.title, first.author),
+                        n => format!(
+                            "Queued **{}** by {} and {n} more track{}.",
+                            first.title,
+                            first.author,
+                            if n == 1 { "" } else { "s" }
+                        ),
+                    },
+                    full_queue_note(outcome.dropped)
+                )
             });
         }
     }
 
     /// Handles `!skip`: aborts the current track and advances the queue,
-    /// starting the next track (or the silence when the queue empties).
+    /// starting the next track (or the silence when the queue empties). When
+    /// nothing is marked as playing but tracks are pending (a failed start no
+    /// longer pins a track as current), it starts the front of the queue.
     async fn handle_skip(&mut self, prefix: &str) -> String {
         if !self.state.is_live() {
             return "Not connected to voice in this server.".to_string();
         }
-        let Some(skipped) = self.state.queue.now_playing() else {
+        let skipped_title = self.state.queue.now_playing().map(|now| now.title.clone());
+        if skipped_title.is_none() && self.state.queue.pending().is_empty() {
             return format!(
                 "Nothing is playing. Start something with `{prefix}play <query>`, or `{prefix}leave` to disconnect."
             );
         };
-        let skipped_title = skipped.title.clone();
 
-        match self.state.queue.advance() {
-            Some(track) => match self.start_track(track.clone()).await {
-                Ok(()) => format!(
-                    "Skipped **{skipped_title}**. Now playing: **{}** by {}.",
-                    track.title, track.author
-                ),
-                Err(err) => {
-                    warn!(
-                        %err,
-                        guild = %self.guild_id,
-                        "Failed to start the next track after a skip"
-                    );
-                    self.state.queue.retry_front(track);
-                    self.play_idle_silence();
-                    format!("Skipped, but failed to start the next track: {err}")
-                }
-            },
-            None => {
+        let (started, failures) = self.start_next_pending().await;
+        let note = failed_tracks_note(&failures);
+        match (skipped_title, started) {
+            (Some(skipped), Some(track)) => format!(
+                "Skipped **{skipped}**. Now playing: **{}** by {}.{note}",
+                track.title, track.author
+            ),
+            (Some(skipped), None) => {
                 self.play_idle_silence();
-                format!("Skipped **{skipped_title}**. The queue is empty.")
+                format!("Skipped **{skipped}**. The queue is empty.{note}")
+            }
+            (None, Some(track)) => format!(
+                "Now playing: **{}** by {}.{note}",
+                track.title, track.author
+            ),
+            (None, None) => {
+                self.play_idle_silence();
+                format!("Failed to start the next track: {}", failures.join("; "))
             }
         }
     }
@@ -957,13 +980,12 @@ impl GuildActor {
             return;
         }
 
-        match self.state.queue.advance() {
+        let (started, failures) = self.start_next_pending().await;
+        match started {
             Some(track) => {
                 info!(guild = %self.guild_id, title = %track.title, "Advancing to the next track");
-                if let Err(err) = self.start_track(track.clone()).await {
-                    warn!(%err, guild = %self.guild_id, "Failed to start the next track");
-                    self.state.queue.retry_front(track);
-                    self.play_idle_silence();
+                for failure in &failures {
+                    warn!(guild = %self.guild_id, %failure, "Dropped a track that failed to start");
                 }
             }
             None => {
@@ -972,6 +994,41 @@ impl GuildActor {
                     "Queue empty after track end; playing the silence."
                 );
                 self.play_idle_silence();
+            }
+        }
+    }
+
+    /// Starts the next queued track, dropping any track that fails to start
+    /// and continuing to the next one so the queue cannot stall on a track
+    /// that can never be played. Gives up after `MAX_CONSECUTIVE_START_FAILURES`
+    /// so a broken media path does not hammer yt-dlp, leaving the remaining
+    /// tracks pending for a later `!skip`/track end to retry. Returns the
+    /// started track and one user-facing message per dropped track.
+    async fn start_next_pending(&mut self) -> (Option<QueuedTrack>, Vec<String>) {
+        let mut failures = Vec::new();
+        loop {
+            let Some(track) = self.state.queue.take_next() else {
+                self.state.queue.clear_current();
+                return (None, failures);
+            };
+            match self.start_track(track.clone()).await {
+                Ok(()) => {
+                    self.state.queue.start(track.clone());
+                    return (Some(track), failures);
+                }
+                Err(err) => {
+                    self.state.queue.clear_current();
+                    warn!(
+                        %err,
+                        guild = %self.guild_id,
+                        title = %track.title,
+                        "Failed to start a track; dropping it and trying the next one"
+                    );
+                    failures.push(format!("{}: {err}", track.title));
+                    if failures.len() >= MAX_CONSECUTIVE_START_FAILURES {
+                        return (None, failures);
+                    }
+                }
             }
         }
     }
@@ -989,7 +1046,7 @@ impl GuildActor {
                 "No voice session is live.",
             )));
         }
-        if !track.source_name.eq_ignore_ascii_case("youtube") {
+        if !is_supported_source(&track.source_name) {
             return Err(exn::Exn::new(crate::error::AppError::internal(format!(
                 "The '{}' source is not supported by this playback adapter; only YouTube tracks can currently be streamed.",
                 track.source_name
@@ -1049,6 +1106,41 @@ impl GuildActor {
             active.pump = tokio::spawn(silence_pump(active.source.clone()));
         }
     }
+}
+
+/// Formats the note appended to a reply when some queued tracks were dropped
+/// because the queue reached its cap.
+fn full_queue_note(dropped: usize) -> String {
+    if dropped == 0 {
+        String::new()
+    } else {
+        format!(
+            " ({dropped} track{} dropped: queue is full)",
+            plural_s(dropped)
+        )
+    }
+}
+
+/// Formats the note appended when tracks were dropped because they failed to
+/// start.
+fn failed_tracks_note(failures: &[String]) -> String {
+    if failures.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " (dropped {} that failed to start: {})",
+            if failures.len() == 1 {
+                "1 track".to_string()
+            } else {
+                format!("{} tracks", failures.len())
+            },
+            failures.join("; ")
+        )
+    }
+}
+
+fn plural_s(count: usize) -> &'static str {
+    if count == 1 { "" } else { "s" }
 }
 
 /// Sends gateway op 4 (`VoiceStateUpdateOutgoing`).
@@ -1366,6 +1458,27 @@ mod tests {
         let generation = state.next_generation();
         state.clear_for_leave();
         assert!(!state.is_current_generation(generation));
+    }
+
+    #[test]
+    fn full_queue_note_is_silent_without_drops_and_pluralized_with_them() {
+        assert_eq!(full_queue_note(0), "");
+        assert_eq!(full_queue_note(1), " (1 track dropped: queue is full)");
+        assert_eq!(full_queue_note(3), " (3 tracks dropped: queue is full)");
+    }
+
+    #[test]
+    fn failed_tracks_note_lists_each_dropped_track() {
+        assert_eq!(failed_tracks_note(&[]), "");
+        assert_eq!(
+            failed_tracks_note(&["A: boom".to_string()]),
+            " (dropped 1 track that failed to start: A: boom)"
+        );
+        let two = vec!["A: boom".to_string(), "B: bang".to_string()];
+        assert_eq!(
+            failed_tracks_note(&two),
+            " (dropped 2 tracks that failed to start: A: boom; B: bang)"
+        );
     }
 
     #[test]
