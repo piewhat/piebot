@@ -31,6 +31,13 @@ pub enum AppError {
     #[error("http error: {0}")]
     Http(#[from] reqwest::Error),
 
+    /// A media stream could not be resolved or fetched (see
+    /// [`crate::voice::ytdlp::MediaError`]). Typed so the voice session can
+    /// tell a broken media path from an unplayable track without matching on
+    /// error text.
+    #[error("{0}")]
+    Media(#[from] crate::voice::ytdlp::MediaError),
+
     /// An internal error with context.
     #[error("{0}")]
     Internal(String),

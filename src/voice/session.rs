@@ -74,7 +74,7 @@ use crate::{
             DecodedTracks, GuildQueue, MAX_PLAYLIST_TRACKS, QueuedTrack, TrackHistory,
             decode_load_result, format_duration, is_supported_source,
         },
-        ytdlp::{MediaFile, YtdlpResolver},
+        ytdlp::{MediaError, MediaFile, YtdlpResolver},
     },
 };
 
@@ -99,7 +99,11 @@ const LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a pending join waits for its `VOICE_SERVER_UPDATE` grant before it
 /// is expired. Without this a lost grant leaves the guild wedged: every later
 /// `!play` only replaces the pending play and never sends op 4 again.
-const JOIN_TIMEOUT: Duration = Duration::from_secs(20);
+///
+/// Kept well below [`REPLY_TIMEOUT`] so the join-failure reply (sent when this
+/// expires) reaches the command handler before it gives up with the generic
+/// "timed out" message.
+const JOIN_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long posting a system note may take. The post runs in its own task, so
 /// this only bounds that task.
 const NOTE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -805,14 +809,31 @@ struct PendingJoin {
 struct Preparing {
     /// The generation this prepare was spawned for.
     generation: u64,
-    /// The track being prepared (taken out of `GuildQueue::pending`; it is not
-    /// marked as playing until the media is actually ready).
+    /// The track being prepared. When [`current`](Self::current) is false this
+    /// track came out of `GuildQueue::pending` and is not marked as playing
+    /// yet; when it is true the track is already the queue's `now_playing`
+    /// (a resume, restart, or volume change re-preparing it), so the prepare
+    /// must not `start` it a second time.
     track: QueuedTrack,
     /// Where in the track the decode starts and how loud it plays. A resumed,
     /// restarted, or volume-adjusted track carries its own offset/volume here.
     spec: PlaybackSpec,
+    /// Whether this prepare is for the track that is already `now_playing`.
+    /// Set for a re-prepare (resume, restart, volume change); false for a
+    /// fresh start taken from `pending`.
+    current: bool,
     /// Aborted by `!skip`, `!stop`, `!leave`, or a newer start.
     abort: AbortHandle,
+}
+
+/// A cancelled prepare: the track it was fetching, and whether that track was
+/// already the queue's `now_playing` (a re-prepare) rather than a pending
+/// track taken out of the queue.
+struct CancelledPrepare {
+    /// The track the cancelled prepare was fetching.
+    track: QueuedTrack,
+    /// Whether the track is still `now_playing` (it is not in `pending`).
+    current: bool,
 }
 
 /// A track paused mid-playback: the pump was aborted (which deletes the
@@ -918,6 +939,11 @@ struct GuildState {
     /// tasks and prepare results carry their generation so stale notifications
     /// are discarded.
     track_generation: u64,
+    /// How many tracks in a row have failed to start at the track level
+    /// (a prepare error that says the track itself cannot play). Reset when a
+    /// track starts successfully. Bounds how far a queue of broken tracks can
+    /// burn before the actor stops trying.
+    consecutive_start_failures: usize,
     /// Incremented for every pending join, so an old join timer cannot expire
     /// a newer join.
     join_generation: u64,
@@ -972,6 +998,41 @@ impl GuildState {
         self.pending.is_some()
     }
 
+    /// Whether a fresh grant should resume the queue: nothing is playing or
+    /// being prepared, but tracks are waiting (the queue kept across a
+    /// room-side disconnect, or a track suspended by a channel move).
+    fn can_resume_queue(&self) -> bool {
+        !self.is_preparing()
+            && self.queue.now_playing().is_none()
+            && !self.queue.pending().is_empty()
+    }
+
+    /// The track-finish transition: records the finished (current) track in
+    /// the history for `!prev` and clears it from `now_playing`, so the queue
+    /// never shows a finished track as current while the next one prepares.
+    /// Returns the finished track, if there was one.
+    fn record_finished_track(&mut self) -> Option<QueuedTrack> {
+        let finished = self.queue.now_playing().cloned()?;
+        self.history.record(finished.clone());
+        self.queue.clear_current();
+        Some(finished)
+    }
+
+    /// Records one track-level start failure and reports whether the actor may
+    /// try another track: false once
+    /// [`MAX_CONSECUTIVE_START_FAILURES`] tracks in a row have failed, so a
+    /// queue of broken tracks cannot burn through the whole queue.
+    fn record_start_failure(&mut self) -> bool {
+        self.consecutive_start_failures += 1;
+        self.consecutive_start_failures < MAX_CONSECUTIVE_START_FAILURES
+    }
+
+    /// Resets the consecutive start-failure count (a track started
+    /// successfully).
+    fn reset_start_failures(&mut self) {
+        self.consecutive_start_failures = 0;
+    }
+
     /// Whether a track is being prepared off the actor.
     fn is_preparing(&self) -> bool {
         self.preparing.is_some()
@@ -991,13 +1052,45 @@ impl GuildState {
     }
 
     /// Aborts the in-flight prepare (if any) and returns the track it was
-    /// fetching, so the caller can re-queue it. The generation is bumped so a
+    /// fetching (plus whether that track is already `now_playing`), so the
+    /// caller can re-queue it exactly once. The generation is bumped so a
     /// prepare result already queued for delivery is discarded.
-    fn cancel_prepare(&mut self) -> Option<QueuedTrack> {
+    fn cancel_prepare(&mut self) -> Option<CancelledPrepare> {
         let preparing = self.preparing.take()?;
         preparing.abort.abort();
         self.next_generation();
-        Some(preparing.track)
+        Some(CancelledPrepare {
+            track: preparing.track,
+            current: preparing.current,
+        })
+    }
+
+    /// Puts the playing and/or preparing track back at the front of the queue,
+    /// each exactly once, with the preparing track ahead of the displaced
+    /// current one (it was next). Returns whether anything was put back.
+    ///
+    /// A re-prepare of the current track (resume/volume/restart) is the same
+    /// track in both `now_playing` and `preparing`: it is requeued once, not
+    /// twice. This is the shared core of `!prev` and of a room-side
+    /// disconnect/move.
+    fn displace_playback(&mut self) -> bool {
+        let current = self.queue.now_playing().cloned();
+        let cancelled = self.cancel_prepare();
+        self.queue.clear_current();
+        let mut displaced = false;
+        if let Some(current) = current {
+            self.queue.requeue_front(current);
+            displaced = true;
+        }
+        if let Some(cancelled) = cancelled {
+            // The cancelled prepare's track is the same track as `current`
+            // when it was a re-prepare; it was already requeued above.
+            if !(cancelled.current && displaced) {
+                self.queue.requeue_front(cancelled.track);
+            }
+            displaced = true;
+        }
+        displaced
     }
 
     /// Puts any playing or preparing track back at the front of the queue (a
@@ -1005,16 +1098,7 @@ impl GuildState {
     /// restarted on the next/current room. Returns whether anything was put
     /// back.
     fn suspend_playback(&mut self) -> bool {
-        let mut resumed = false;
-        if let Some(now) = self.queue.now_playing().cloned() {
-            self.queue.clear_current();
-            self.queue.requeue_front(now);
-            resumed = true;
-        }
-        if let Some(track) = self.cancel_prepare() {
-            self.queue.requeue_front(track);
-            resumed = true;
-        }
+        let resumed = self.displace_playback();
         // A track interrupted by a room change restarts from its beginning on
         // the new room; the pause position (if any) belongs to the old room.
         self.paused = None;
@@ -1486,52 +1570,73 @@ impl GuildActor {
                 let Some(embed) = wanted.embed(&prefix) else {
                     return;
                 };
-                match self.state.now_playing_message {
-                    Some(message) => {
-                        if let Err(err) = tokio::time::timeout(
-                            NOTE_TIMEOUT,
-                            now_playing::edit_now_playing(
-                                &ctx,
-                                message.channel_id,
-                                message.message_id,
-                                embed,
-                            ),
-                        )
-                        .await
-                        {
-                            debug!(guild = %self.guild_id, %err, "Timed out editing the now-playing message");
+                let mut rendered = false;
+                if let Some(message) = self.state.now_playing_message {
+                    match tokio::time::timeout(
+                        NOTE_TIMEOUT,
+                        now_playing::edit_now_playing(
+                            &ctx,
+                            message.channel_id,
+                            message.message_id,
+                            embed.clone(),
+                        ),
+                    )
+                    .await
+                    {
+                        Ok(Ok(())) => rendered = true,
+                        Ok(Err(err)) => {
+                            // The edit definitely failed (the message was
+                            // deleted, or the bot lost access): forget it so
+                            // the fresh post below brings the card back.
+                            debug!(
+                                guild = %self.guild_id,
+                                %err,
+                                "Failed to edit the now-playing message; reposting it"
+                            );
+                            self.state.now_playing_message = None;
+                        }
+                        Err(_) => {
+                            // A timeout is ambiguous (the edit may still have
+                            // landed): keep the stored message and let the next
+                            // sync retry the edit rather than risk a duplicate.
+                            debug!(guild = %self.guild_id, "Timed out editing the now-playing message");
                             return;
                         }
                     }
-                    None => {
-                        // Post once; the controls' reactions are added by the
-                        // helper (best effort). A timeout leaves no message.
-                        match tokio::time::timeout(
-                            NOTE_TIMEOUT,
-                            now_playing::post_now_playing(&ctx, channel_id, embed),
-                        )
-                        .await
-                        {
-                            Ok(Ok(message_id)) => {
-                                self.state.now_playing_message = Some(NowPlayingMessage {
-                                    channel_id,
-                                    message_id,
-                                });
-                                self.add_control_reactions(&ctx, channel_id, message_id)
-                                    .await;
-                            }
-                            Ok(Err(err)) => {
-                                debug!(guild = %self.guild_id, %err, "Failed to post the now-playing message");
-                                return;
-                            }
-                            Err(_) => {
-                                debug!(guild = %self.guild_id, "Timed out posting the now-playing message");
-                                return;
-                            }
+                }
+                if !rendered && self.state.now_playing_message.is_none() {
+                    // Post once; the controls' reactions are added by the
+                    // helper (best effort). A timeout leaves no message and
+                    // the next sync posts again.
+                    match tokio::time::timeout(
+                        NOTE_TIMEOUT,
+                        now_playing::post_now_playing(&ctx, channel_id, embed),
+                    )
+                    .await
+                    {
+                        Ok(Ok(message_id)) => {
+                            self.state.now_playing_message = Some(NowPlayingMessage {
+                                channel_id,
+                                message_id,
+                            });
+                            rendered = true;
+                            self.add_control_reactions(&ctx, channel_id, message_id);
+                        }
+                        Ok(Err(err)) => {
+                            debug!(guild = %self.guild_id, %err, "Failed to post the now-playing message");
+                            return;
+                        }
+                        Err(_) => {
+                            debug!(guild = %self.guild_id, "Timed out posting the now-playing message");
+                            return;
                         }
                     }
                 }
-                self.state.now_playing_rendered = wanted;
+                // Only a call that actually succeeded counts as rendered: a
+                // failed post or edit must be retried by the next sync.
+                if rendered {
+                    self.state.now_playing_rendered = wanted;
+                }
             }
         }
     }
@@ -1585,22 +1690,40 @@ impl GuildActor {
     }
 
     /// Adds the control reactions to a freshly posted now-playing message,
-    /// each bounded by [`NOTE_TIMEOUT`] and best effort: a failed add only
-    /// means one control is missing. The message id is already stored, so a
-    /// failure here never orphans the message.
-    async fn add_control_reactions(
+    /// best effort: a failed add only means one control is missing. The
+    /// message id is already stored, so a failure here never orphans the
+    /// message.
+    ///
+    /// The adds run concurrently in a detached task under one overall
+    /// [`NOTE_TIMEOUT`] budget, so posting the now-playing card never holds
+    /// the guild actor for five serial round-trips.
+    fn add_control_reactions(
         &self,
         ctx: &Context,
         channel_id: Id<ChannelMarker>,
         message_id: Id<MessageMarker>,
     ) {
-        for emoji in now_playing::CONTROL_EMOJIS {
-            let _ = tokio::time::timeout(
-                NOTE_TIMEOUT,
-                now_playing::add_control_reaction(ctx, channel_id, message_id, emoji),
-            )
-            .await;
-        }
+        let guild_id = self.guild_id;
+        let ctx = ctx.clone();
+        tokio::spawn(async move {
+            let mut set = tokio::task::JoinSet::new();
+            for emoji in now_playing::CONTROL_EMOJIS {
+                let ctx = ctx.clone();
+                set.spawn(async move {
+                    now_playing::add_control_reaction(&ctx, channel_id, message_id, emoji).await;
+                });
+            }
+            // One overall budget: dropping the set on timeout aborts any add
+            // still in flight, so a stuck HTTP call cannot leak tasks.
+            if tokio::time::timeout(NOTE_TIMEOUT, async {
+                while set.join_next().await.is_some() {}
+            })
+            .await
+            .is_err()
+            {
+                debug!(guild = %guild_id, "Timed out adding the now-playing control reactions");
+            }
+        });
     }
 
     /// Deletes the guild's now-playing message, if one is posted, and forgets
@@ -1723,7 +1846,12 @@ impl GuildActor {
                     if !held.is_empty() {
                         self.state.queue.push(held);
                     }
-                } else if suspended {
+                } else if suspended || self.state.can_resume_queue() {
+                    // Resume playback: a track that a move interrupted (it was
+                    // suspended above), or a queue kept across a room-side
+                    // disconnect that a fresh grant (`!join` after the drop)
+                    // should continue. `kick_start` is a no-op with an empty
+                    // queue, so this only ever restarts pending work.
                     let _ = self.kick_start();
                 }
             }
@@ -2038,17 +2166,17 @@ impl GuildActor {
         // Abort the in-flight prepare (its track is the one being skipped) and
         // the current pump, and bump the generation so a prepare result already
         // queued behind this `!skip` is discarded.
-        let was_preparing = self.state.is_preparing();
         self.abort_prepare();
         if let Some(session) = self.state.session.as_mut() {
             session.pump.abort();
             session.source.clear_buffer();
         }
         // A skipped track was played (partly), so remember it for `!prev`.
-        // When a prepare was in flight, `now_playing` still holds the track
-        // that finished before it (already recorded by `handle_track_finished`),
-        // so nothing new is recorded then.
-        if !was_preparing && let Some(now) = self.state.queue.now_playing().cloned() {
+        // `now_playing` is only set for a track that actually started (a
+        // finished track is cleared by `handle_track_finished`), so a skip
+        // during a fresh prepare records nothing and a skip during a
+        // re-prepare records the track that was playing.
+        if let Some(now) = self.state.queue.now_playing().cloned() {
             self.state.history.record(now);
         }
         // Pausing does not survive a skip: the skipped track is gone.
@@ -2218,6 +2346,8 @@ impl GuildActor {
         };
         self.state.paused = None;
         let spec = self.state.current_spec(paused.position_ms);
+        // The track is still `now_playing`: `launch_prepare` sees the
+        // re-prepare and does not start it a second time.
         self.launch_prepare(track.clone(), spec);
         format!(
             "Resuming **{}** from `{}` ({}% volume).",
@@ -2271,16 +2401,13 @@ impl GuildActor {
         // Abort the in-flight prepare and current pump, then keep the
         // interrupted tracks behind the replayed one: the track that was being
         // prepared was next, so it comes first, then the displaced current.
-        let preparing = self.abort_prepare();
-        if let Some(current) = self.state.queue.now_playing().cloned() {
-            self.state.queue.requeue_front(current);
-        }
-        if let Some(preparing) = preparing {
-            self.state.queue.requeue_front(preparing);
-        }
-        self.state.queue.clear_current();
+        // Each interrupted track is requeued exactly once (a re-prepare of the
+        // current track is the same track as `now_playing`).
+        self.state.displace_playback();
         self.state.paused = None;
         let spec = self.state.current_spec(0);
+        // `!prev` starts a track that is not the queue's `now_playing` (the
+        // previous one comes from history), so this is a fresh start.
         self.launch_prepare(previous.clone(), spec);
         format!(
             "Replaying: **{}** by {} (`{}`).",
@@ -2374,10 +2501,9 @@ impl GuildActor {
         }
 
         // The track that just finished is what `!prev` replays: record it
-        // before advancing, while `now_playing` still names it.
-        if let Some(finished) = self.state.queue.now_playing().cloned() {
-            self.state.history.record(finished);
-        }
+        // before advancing, then clear it so it is not left as `now_playing`
+        // while the next track prepares.
+        self.state.record_finished_track();
         // A finished track is neither paused nor has a live position any more.
         self.state.paused = None;
         self.state.progress = None;
@@ -2434,7 +2560,7 @@ impl GuildActor {
                 );
                 warn!(guild = %self.guild_id, title = %track.title, %message, "Dropping an unsupported track");
                 failures.push(message);
-                if failures.len() >= MAX_CONSECUTIVE_START_FAILURES {
+                if !self.state.record_start_failure() {
                     return StartOutcome {
                         started: None,
                         failures,
@@ -2459,7 +2585,15 @@ impl GuildActor {
     /// uses offset 0 and the guild's volume; `!resume`, a restart, `!prev` and
     /// a volume change re-prepare the current track through this same path so
     /// all the actor ever does is spawn the off-actor download.
+    ///
+    /// Whether this is a re-prepare of the current track is derived from the
+    /// queue (`now_playing == track`), not from the caller: a re-prepare must
+    /// not `start` the track again on success (that would put the same track
+    /// in both `now_playing` and `pending`) and must keep it as `now_playing`
+    /// if the prepare fails at the track level (it is not in `pending`, so
+    /// dropping it would lose it).
     fn launch_prepare(&mut self, track: QueuedTrack, spec: PlaybackSpec) {
+        let current = self.state.queue.now_playing() == Some(&track);
         if let Some(session) = self.state.session.as_mut() {
             session.pump.abort();
             session.source.clear_buffer();
@@ -2480,9 +2614,7 @@ impl GuildActor {
             .await
             {
                 Ok(result) => result,
-                Err(_) => Err(exn::Exn::new(AppError::internal(
-                    "Timed out while opening the media stream.",
-                ))),
+                Err(_) => Err(exn::Exn::new(AppError::Media(MediaError::OpenTimeout))),
             };
             let _ = tx.send(GuildCommand::Prepared { generation, result });
         });
@@ -2490,14 +2622,15 @@ impl GuildActor {
             generation,
             track,
             spec,
+            current,
             abort: handle.abort_handle(),
         });
     }
 
     /// Aborts the in-flight prepare (if any) and returns the track it was
-    /// fetching. Bumps the generation so a result already queued for delivery
-    /// is discarded.
-    fn abort_prepare(&mut self) -> Option<QueuedTrack> {
+    /// fetching, with whether it is still `now_playing`. Bumps the generation
+    /// so a result already queued for delivery is discarded.
+    fn abort_prepare(&mut self) -> Option<CancelledPrepare> {
         self.state.cancel_prepare()
     }
 
@@ -2524,6 +2657,7 @@ impl GuildActor {
         };
         let track = preparing.track;
         let spec = preparing.spec;
+        let current = preparing.current;
 
         // The session may have been torn down while the media was fetched.
         if !self.state.is_live() {
@@ -2558,7 +2692,14 @@ impl GuildActor {
                 self.state.progress = Some(progress);
                 // A successful prepare ends any paused state.
                 self.state.paused = None;
-                self.state.queue.start(track.clone());
+                // One source of truth: the track becomes `now_playing` unless
+                // it already is (a re-prepare of the current track must not
+                // `start` it a second time, which would put the same track in
+                // both `now_playing` and `pending`).
+                if !current || self.state.queue.now_playing() != Some(&track) {
+                    self.state.queue.start(track.clone());
+                }
+                self.state.reset_start_failures();
                 info!(
                     guild = %self.guild_id,
                     title = %track.title,
@@ -2569,13 +2710,16 @@ impl GuildActor {
                 );
             }
             Err(err) if is_systemic_start_error(&err) => {
-                // Nothing is wrong with the track itself: put it back at the
-                // front of the queue and stop, so a broken yt-dlp does not
-                // burn through the tracks behind it.
+                // Nothing is wrong with the track itself: keep it queued (one
+                // copy, at the front) and stop, so a broken yt-dlp does not
+                // burn through the tracks behind it. For a re-prepare the
+                // track is `now_playing` rather than in `pending`, so clearing
+                // the current slot first keeps exactly one copy.
                 warn!(
                     %err,
                     guild = %self.guild_id,
                     title = %track.title,
+                    current,
                     "A systemic failure prevented the track from starting; keeping it queued"
                 );
                 self.state.queue.clear_current();
@@ -2585,8 +2729,29 @@ impl GuildActor {
                     "Could not start the next track: system error ({err}); it is still queued."
                 ));
             }
+            Err(err) if current => {
+                // A track-level failure while re-preparing the current track
+                // (resume/restart/volume): the track is not in `pending`, so
+                // clearing it would lose it. Keep it as `now_playing` (silence
+                // plays until the user skips or retries) and say so.
+                warn!(
+                    %err,
+                    guild = %self.guild_id,
+                    title = %track.title,
+                    "Failed to re-prepare the current track; keeping it as the current track"
+                );
+                self.play_idle_silence();
+                let prefix = self.state.prefix.clone();
+                self.post_system_note(&format!(
+                    "Could not start **{}**: {err}. It is still the current track; \
+                     use `{prefix}skip` or `{prefix}prev` to move on.",
+                    escape_markdown(&track.title)
+                ));
+            }
             Err(err) => {
-                // A track-level failure: drop this track and try the next.
+                // A track-level failure: drop this track and try the next,
+                // unless too many tracks in a row have already failed (a queue
+                // of broken tracks must not burn through every entry).
                 warn!(
                     %err,
                     guild = %self.guild_id,
@@ -2595,12 +2760,22 @@ impl GuildActor {
                 );
                 self.state.queue.clear_current();
                 let failure = format!("{}: {err}", track.title);
-                let outcome = self.kick_start();
-                if outcome.started.is_none() {
-                    self.play_idle_silence();
-                }
+                let more = self.state.record_start_failure();
                 let mut failures = vec![failure];
-                failures.extend(outcome.failures);
+                if more {
+                    let outcome = self.kick_start();
+                    if outcome.started.is_none() {
+                        self.play_idle_silence();
+                    }
+                    failures.extend(outcome.failures);
+                } else {
+                    // Stop trying: the rest stays pending so a later `!skip` or
+                    // `!play` can try again once the problem is fixed.
+                    self.play_idle_silence();
+                    failures.push(format!(
+                        "stopped after {MAX_CONSECUTIVE_START_FAILURES} tracks in a row failed to start"
+                    ));
+                }
                 if !failures.is_empty() {
                     self.post_system_note(&format!(
                         "Could not start the next track: {}",
@@ -2733,39 +2908,26 @@ async fn watch_room(
 /// track queued instead of burning through the queue: the next track would fail
 /// the same way.
 ///
-/// The distinction is made on the error text because every failure on this
-/// path is an [`AppError::Internal`] or [`AppError::Http`] (see `ytdlp.rs`); a
-/// track-level failure (an unsupported source, a video that is unavailable) is
-/// reported in the media error itself. Unrecognised messages are treated as
-/// track-level so a genuinely broken track cannot wedge the queue forever.
+/// The distinction is made on the typed [`AppError::Media`] error, not on its
+/// text: [`MediaError::is_systemic`] classifies each failure at the point it
+/// is produced in `ytdlp.rs`. Any other `AppError` on this path is about the
+/// bot or the network, so it is systemic too; a bare [`AppError::Internal`]
+/// carries no classification and is treated as track-level so a genuinely
+/// broken track cannot wedge the queue forever.
 #[must_use]
 fn is_systemic_start_error(err: &AppError) -> bool {
     match err {
-        AppError::Http(_) | AppError::Database(_) | AppError::Fluxer(_) => true,
-        AppError::Config(_) => true,
-        AppError::Internal(message) => {
-            let lower = message.to_ascii_lowercase();
-            const SYSTEMIC_MARKERS: &[&str] = &[
-                "timed out",
-                "timeout",
-                "failed to run yt-dlp",
-                "returned 403",
-                "returned 404",
-                "returned 429",
-                "returned 500",
-                "returned 502",
-                "returned 503",
-                "returned 504",
-                "size cap",
-                "failed to write the media temp file",
-                "failed to flush the media temp file",
-                "resolved media stream returned",
-                "temporary failure",
-                "connection",
-                "dns",
-            ];
-            SYSTEMIC_MARKERS.iter().any(|marker| lower.contains(marker))
+        AppError::Media(media) => media.is_systemic(),
+        // Any non-media failure on the start path is about the bot or the
+        // network, not about one track, so it is treated as systemic: the
+        // track stays queued instead of being silently dropped.
+        AppError::Http(_) | AppError::Database(_) | AppError::Fluxer(_) | AppError::Config(_) => {
+            true
         }
+        // A bare internal error carries no typed classification: treat it as
+        // track-level so a genuinely broken track cannot wedge the queue
+        // forever.
+        AppError::Internal(_) => false,
     }
 }
 
@@ -3214,6 +3376,7 @@ fn end_session(session: &mut Option<ActiveSession>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::voice::ytdlp::{FailureKind, ResolveFailure, TempFileError};
 
     /// An abort handle for a never-completing task, so a `Preparing` can be
     /// built in a synchronous test.
@@ -3233,6 +3396,29 @@ mod tests {
             duration_ms: 60_000,
             requester: None,
         }
+    }
+
+    /// A `Preparing` for `track`, with `current` saying whether it is a
+    /// re-prepare of the queue's `now_playing`.
+    fn preparing(state: &mut GuildState, title: &str, current: bool) -> Preparing {
+        let generation = state.next_generation();
+        Preparing {
+            generation,
+            track: track(title),
+            spec: PlaybackSpec::default(),
+            current,
+            abort: pending_abort_handle(),
+        }
+    }
+
+    /// The titles in `state`'s pending queue, in order.
+    fn pending_titles(state: &GuildState) -> Vec<&str> {
+        state
+            .queue
+            .pending()
+            .iter()
+            .map(|t| t.title.as_str())
+            .collect()
     }
 
     #[test]
@@ -3344,42 +3530,109 @@ mod tests {
 
     #[test]
     fn systemic_start_errors_keep_the_track_queued() {
-        // A missing/broken yt-dlp, a timeout, and an HTTP failure say nothing
-        // about the track itself.
-        assert!(is_systemic_start_error(&AppError::internal(
-            "Failed to run yt-dlp (`yt-dlp`): No such file or directory (not found)"
-        )));
-        assert!(is_systemic_start_error(&AppError::internal(
-            "yt-dlp timed out after 20 seconds resolving video `abc`"
-        )));
-        assert!(is_systemic_start_error(&AppError::internal(
-            "Timed out while opening the media stream."
-        )));
-        assert!(is_systemic_start_error(&AppError::internal(
-            "The resolved media stream returned 403 Forbidden"
-        )));
-        assert!(is_systemic_start_error(&AppError::internal(
-            "The media stream exceeded the 200 MiB size cap (999 bytes); refusing to fetch it"
+        // A missing/broken yt-dlp, a timeout, an HTTP failure, a failed or
+        // truncated download, the size cap, and a temp-file failure say
+        // nothing about the track itself.
+        let systemic = [
+            MediaError::YtdlpNotStarted,
+            MediaError::YtdlpTimeout { seconds: 20 },
+            MediaError::OpenTimeout,
+            MediaError::HttpStatus {
+                status: 403,
+                attempts: 4,
+            },
+            MediaError::DownloadFailed,
+            MediaError::DownloadTruncated,
+            MediaError::SizeCap { mib: 200 },
+            MediaError::TempFile(TempFileError::Create),
+            MediaError::TempFile(TempFileError::Write),
+            MediaError::TempFile(TempFileError::Flush),
+            MediaError::TempFile(TempFileError::Directory),
+            MediaError::Network("connection reset".to_string()),
+        ];
+        for media in systemic {
+            let err = AppError::Media(media.clone());
+            assert!(is_systemic_start_error(&err), "{media} must be systemic");
+            assert_eq!(media.kind(), FailureKind::Systemic, "{media}");
+        }
+        // A non-media failure on the start path (a gateway or HTTP error) is
+        // also systemic: it says nothing about the track.
+        assert!(is_systemic_start_error(&AppError::Config(
+            "bad config".to_string()
         )));
     }
 
     #[test]
     fn track_level_start_errors_drop_the_track() {
-        // A track the adapter cannot play, or one the source refuses, is
-        // about the track: the next track may still play fine.
-        assert!(!is_systemic_start_error(&AppError::internal(
-            "yt-dlp exited with exit status: 1 resolving video `abc`: ERROR: Video unavailable"
-        )));
-        assert!(!is_systemic_start_error(&AppError::internal(
-            "The 'soundcloud' source is not supported by this playback adapter"
-        )));
-        assert!(!is_systemic_start_error(&AppError::internal(
-            "The YouTube track has an invalid video identifier `x`"
-        )));
-        // An unrecognised failure must not wedge the queue behind one track.
+        // A track the source refuses (a non-zero yt-dlp exit, a bad video id)
+        // or one whose output is not a usable stream URL is about the track:
+        // the next track may still play fine.
+        let track_level = [
+            MediaError::YtdlpExit { code: Some(1) },
+            MediaError::YtdlpExit { code: None },
+            MediaError::UrlInvalid {
+                identifier: "x".to_string(),
+            },
+            MediaError::ResolveFailed(ResolveFailure::Empty),
+            MediaError::ResolveFailed(ResolveFailure::Unparseable),
+            MediaError::ResolveFailed(ResolveFailure::Rejected),
+        ];
+        for media in track_level {
+            let err = AppError::Media(media.clone());
+            assert!(
+                !is_systemic_start_error(&err),
+                "{media} must be track-level"
+            );
+            assert_eq!(media.kind(), FailureKind::Track, "{media}");
+        }
+        // A bare internal error carries no typed classification: treat it as
+        // track-level so a genuinely broken track cannot wedge the queue.
         assert!(!is_systemic_start_error(&AppError::internal(
             "something completely unexpected"
         )));
+    }
+
+    #[test]
+    fn media_error_messages_name_the_failure_without_the_stream_url() {
+        // The user-facing text stays descriptive (the old string markers were
+        // the reason a broken yt-dlp drained the queue, but the text itself
+        // is still what users read).
+        assert_eq!(
+            MediaError::HttpStatus {
+                status: 403,
+                attempts: 4
+            }
+            .to_string(),
+            "The media stream was unavailable (HTTP 403) after 4 attempt(s)"
+        );
+        assert_eq!(
+            MediaError::YtdlpNotStarted.to_string(),
+            "yt-dlp could not be started; check that the binary exists and is executable."
+        );
+        assert_eq!(
+            MediaError::YtdlpExit { code: Some(2) }.to_string(),
+            "yt-dlp failed to resolve the track (exit code 2)"
+        );
+        assert_eq!(
+            MediaError::YtdlpTimeout { seconds: 20 }.to_string(),
+            "yt-dlp timed out after 20 seconds resolving the track"
+        );
+        assert_eq!(
+            MediaError::DownloadFailed.to_string(),
+            "The media download failed before the track was complete."
+        );
+        assert_eq!(
+            MediaError::DownloadTruncated.to_string(),
+            "The media download was truncated before the track was complete."
+        );
+        assert_eq!(
+            MediaError::SizeCap { mib: 200 }.to_string(),
+            "The media stream exceeded the 200 MiB size cap"
+        );
+        assert_eq!(
+            MediaError::TempFile(TempFileError::Create).to_string(),
+            "Failed to create the media temp file."
+        );
     }
 
     #[test]
@@ -3390,6 +3643,7 @@ mod tests {
             generation,
             track: track("a"),
             spec: PlaybackSpec::default(),
+            current: false,
             abort: pending_abort_handle(),
         });
         assert!(state.is_preparing());
@@ -3416,11 +3670,13 @@ mod tests {
             generation,
             track: track("a"),
             spec: PlaybackSpec::default(),
+            current: false,
             abort: pending_abort_handle(),
         });
 
         let cancelled = state.cancel_prepare().expect("returns the track");
-        assert_eq!(cancelled.title, "a");
+        assert_eq!(cancelled.track.title, "a");
+        assert!(!cancelled.current);
         assert!(!state.is_preparing());
         assert!(state.cancel_prepare().is_none());
         // The generation moved on, so a late result from the cancelled prepare
@@ -3486,6 +3742,7 @@ mod tests {
             generation,
             track: track("fetching"),
             spec: PlaybackSpec::default(),
+            current: false,
             abort: pending_abort_handle(),
         });
         state.queue.push([track("next")]);
@@ -3520,6 +3777,141 @@ mod tests {
 
         // Nothing playing and nothing preparing: nothing to suspend.
         assert!(!state.suspend_playback());
+    }
+
+    #[test]
+    fn a_re_preparing_current_track_is_requeued_once_on_suspend() {
+        // `!resume`/`!restart`/`!volume` re-prepare the track that is still
+        // `now_playing`: it is in both slots, and a channel move or room-side
+        // disconnect must put it back exactly once.
+        let mut state = GuildState::default();
+        state.queue.start(track("playing"));
+        state.queue.push([track("next")]);
+        state.preparing = Some(preparing(&mut state, "playing", true));
+
+        assert!(state.suspend_playback());
+        assert!(state.queue.now_playing().is_none());
+        assert_eq!(pending_titles(&state), ["playing", "next"]);
+    }
+
+    #[test]
+    fn a_preparing_next_track_is_requeued_once_on_suspend() {
+        // A fresh prepare (the track came out of `pending`, not `now_playing`)
+        // while the previous track is still current: both are requeued once,
+        // preparing first (it was next).
+        let mut state = GuildState::default();
+        state.queue.start(track("playing"));
+        state.queue.push([track("next")]);
+        state.preparing = Some(preparing(&mut state, "fetching", false));
+
+        assert!(state.suspend_playback());
+        assert_eq!(pending_titles(&state), ["fetching", "playing", "next"]);
+    }
+
+    #[test]
+    fn displacing_a_re_prepared_track_for_prev_queues_it_once() {
+        // `!prev` displaces whatever is playing/preparing: a re-prepare of the
+        // current track must not be queued twice behind the replayed track.
+        let mut state = GuildState::default();
+        state.queue.start(track("playing"));
+        state.queue.push([track("next")]);
+        state.preparing = Some(preparing(&mut state, "playing", true));
+
+        assert!(state.displace_playback());
+        assert_eq!(pending_titles(&state), ["playing", "next"]);
+    }
+
+    #[test]
+    fn displacing_a_fresh_prepare_for_prev_queues_both_once() {
+        let mut state = GuildState::default();
+        state.queue.start(track("playing"));
+        state.queue.push([track("next")]);
+        state.preparing = Some(preparing(&mut state, "fetching", false));
+
+        assert!(state.displace_playback());
+        assert_eq!(pending_titles(&state), ["fetching", "playing", "next"]);
+    }
+
+    #[test]
+    fn a_finished_track_is_recorded_and_no_longer_current() {
+        // The finished track goes to history and is cleared from
+        // `now_playing`, so while the next track prepares the queue never
+        // shows the finished one (and `!prev` cannot requeue it twice).
+        let mut state = GuildState::default();
+        state.queue.start(track("finished"));
+        state.queue.push([track("next")]);
+
+        let recorded = state.record_finished_track().expect("a finished track");
+        assert_eq!(recorded.title, "finished");
+        assert!(state.queue.now_playing().is_none());
+        assert_eq!(pending_titles(&state), ["next"]);
+        assert_eq!(
+            state.history.pop().map(|t| t.title),
+            Some("finished".to_string())
+        );
+        // Nothing current: a second finish records nothing.
+        assert!(state.record_finished_track().is_none());
+    }
+
+    #[test]
+    fn track_level_failures_stop_after_the_consecutive_limit() {
+        // A queue of broken tracks must not burn through every entry: after
+        // MAX_CONSECUTIVE_START_FAILURES track-level failures in a row the
+        // actor stops trying.
+        let mut state = GuildState::default();
+        for attempt in 1..MAX_CONSECUTIVE_START_FAILURES {
+            assert!(
+                state.record_start_failure(),
+                "attempt {attempt} may try the next track"
+            );
+        }
+        assert!(
+            !state.record_start_failure(),
+            "the limit-th failure must stop the loop"
+        );
+
+        // A successful start resets the count.
+        state.reset_start_failures();
+        assert!(state.record_start_failure());
+    }
+
+    #[test]
+    fn a_grant_resumes_a_pending_queue_when_nothing_is_current() {
+        // After a room-side disconnect the queue is kept with the interrupted
+        // track back in `pending` and nothing current: a fresh grant (a
+        // `!join` after the drop) must resume it.
+        let mut state = GuildState::default();
+        state.queue.push([track("kept")]);
+        assert!(state.can_resume_queue());
+
+        // A live current track means the queue is already running.
+        state.queue.start(track("playing"));
+        assert!(!state.can_resume_queue());
+
+        // An in-flight prepare is already a start.
+        state.queue.clear_current();
+        state.preparing = Some(preparing(&mut state, "kept", false));
+        assert!(!state.can_resume_queue());
+
+        // An empty queue has nothing to resume.
+        state.preparing = None;
+        state.queue = GuildQueue::new();
+        assert!(!state.can_resume_queue());
+    }
+
+    #[test]
+    fn a_systemic_failure_leaves_one_copy_of_a_re_prepared_track() {
+        // The systemic-failure branch clears `now_playing` before requeueing
+        // the track at the front: a re-prepare (track in both slots) must not
+        // end up with two copies.
+        let mut state = GuildState::default();
+        state.queue.start(track("playing"));
+        state.queue.push([track("next")]);
+        state.preparing = Some(preparing(&mut state, "playing", true));
+        let cancelled = state.cancel_prepare().expect("the prepare");
+        state.queue.clear_current();
+        state.queue.requeue_front(cancelled.track);
+        assert_eq!(pending_titles(&state), ["playing", "next"]);
     }
 
     #[test]
@@ -3690,6 +4082,7 @@ mod tests {
             generation,
             track: track("fetching"),
             spec: PlaybackSpec::default(),
+            current: false,
             abort: pending_abort_handle(),
         });
         let view = state.now_playing_view().expect("a view");

@@ -48,6 +48,158 @@ use tracing::{info, warn};
 
 use crate::error::{AppError, Result};
 
+/// Whether a media failure is about the track or about the media path.
+///
+/// The distinction decides what the voice session does when a prepare fails:
+/// a [`Track`](Self::Track) failure is the track's own fault (it can never
+/// play), so the track is dropped and the queue advances; a
+/// [`Systemic`](Self::Systemic) failure (a missing/broken yt-dlp, a network or
+/// HTTP failure, a full disk) says nothing about the track, so it stays queued
+/// and the queue stops instead of burning through every track behind it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailureKind {
+    /// The media path is broken; the track itself is fine.
+    Systemic,
+    /// The track itself cannot be played.
+    Track,
+}
+
+/// A failure resolving or fetching a track's media, typed so the session can
+/// classify it without matching on error text.
+///
+/// The display strings are shown to users (through
+/// [`AppError::Media`](crate::error::AppError::Media)), so they never carry the
+/// resolved googlevideo URL, raw yt-dlp stderr, or a filesystem path; those
+/// stay in `tracing` logs.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum MediaError {
+    /// yt-dlp could not be started at all (missing or not executable).
+    #[error("yt-dlp could not be started; check that the binary exists and is executable.")]
+    YtdlpNotStarted,
+    /// yt-dlp ran but exited non-zero while resolving the track.
+    #[error("yt-dlp failed to resolve the track ({})", exit_code_label(*.code))]
+    YtdlpExit {
+        /// The process exit code, or `None` when it was killed by a signal.
+        code: Option<i32>,
+    },
+    /// yt-dlp ran past its timeout and was killed.
+    #[error("yt-dlp timed out after {seconds} seconds resolving the track")]
+    YtdlpTimeout {
+        /// The timeout that expired.
+        seconds: u64,
+    },
+    /// The resolved media stream answered with a non-success HTTP status.
+    #[error("The media stream was unavailable (HTTP {status}) after {attempts} attempt(s)")]
+    HttpStatus {
+        /// The HTTP status the media endpoint returned.
+        status: u16,
+        /// How many GET attempts were made before giving up.
+        attempts: u32,
+    },
+    /// The media download failed partway through (a read error mid-body).
+    #[error("The media download failed before the track was complete.")]
+    DownloadFailed,
+    /// The media download ended before its announced length.
+    #[error("The media download was truncated before the track was complete.")]
+    DownloadTruncated,
+    /// The media stream exceeded the size cap.
+    #[error("The media stream exceeded the {mib} MiB size cap")]
+    SizeCap {
+        /// The cap, in MiB.
+        mib: u64,
+    },
+    /// A temp file for the download could not be created, written, or flushed.
+    #[error("{0}")]
+    TempFile(TempFileError),
+    /// The track's identifier is not a valid YouTube video id.
+    #[error("The YouTube track has an invalid video identifier `{identifier}`.")]
+    UrlInvalid {
+        /// The rejected identifier (truncated, never a full URL).
+        identifier: String,
+    },
+    /// yt-dlp exited cleanly but its output was not a usable stream URL.
+    #[error("{0}")]
+    ResolveFailed(ResolveFailure),
+    /// The network request for the media stream failed (connection, DNS,
+    /// timeout, redirect rejection).
+    #[error("The media stream could not be fetched: {0}")]
+    Network(String),
+    /// The prepare ran past the session's overall open timeout.
+    #[error("Timed out while opening the media stream.")]
+    OpenTimeout,
+}
+
+/// Which temp-file operation failed. Kept separate from [`MediaError`] so the
+/// classification (all temp-file failures are systemic) is exhaustive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum TempFileError {
+    /// The temp directory could not be created.
+    #[error("Failed to create the media temp directory.")]
+    Directory,
+    /// The temp file could not be created.
+    #[error("Failed to create the media temp file.")]
+    Create,
+    /// A downloaded chunk could not be written.
+    #[error("Failed to write the media temp file.")]
+    Write,
+    /// The temp file could not be flushed.
+    #[error("Failed to flush the media temp file.")]
+    Flush,
+}
+
+/// Why yt-dlp's output was not a usable stream URL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum ResolveFailure {
+    /// yt-dlp printed no URL at all.
+    #[error("yt-dlp returned no stream URL.")]
+    Empty,
+    /// The printed URL could not be parsed.
+    #[error("yt-dlp returned an invalid URL.")]
+    Unparseable,
+    /// The printed URL failed the https/googlevideo-host checks. The specific
+    /// reason is logged, never shown (the URL carries the bot's egress IP).
+    #[error("yt-dlp returned an unacceptable stream URL.")]
+    Rejected,
+}
+
+impl MediaError {
+    /// Whether this failure is about the track or the media path. See
+    /// [`FailureKind`].
+    #[must_use]
+    pub fn kind(&self) -> FailureKind {
+        match self {
+            // A track-level failure is one the track itself explains: a bad
+            // video id, yt-dlp exiting non-zero for it (a removed, private, or
+            // region-locked video is the usual cause — an extractor failure
+            // has already been retried once after a self-update in `run`), or
+            // yt-dlp resolving it to nothing usable. The session bounds a run
+            // of these with `MAX_CONSECUTIVE_START_FAILURES`, so a genuinely
+            // broken yt-dlp cannot drain the whole queue either.
+            Self::YtdlpExit { .. } | Self::UrlInvalid { .. } | Self::ResolveFailed(_) => {
+                FailureKind::Track
+            }
+            // Everything else is about the media path (the binary, the
+            // network, the disk): the track may well play once that is fixed.
+            Self::YtdlpNotStarted
+            | Self::YtdlpTimeout { .. }
+            | Self::HttpStatus { .. }
+            | Self::DownloadFailed
+            | Self::DownloadTruncated
+            | Self::SizeCap { .. }
+            | Self::TempFile(_)
+            | Self::Network(_)
+            | Self::OpenTimeout => FailureKind::Systemic,
+        }
+    }
+
+    /// Whether this failure is systemic (the media path is broken, not the
+    /// track).
+    #[must_use]
+    pub fn is_systemic(&self) -> bool {
+        self.kind() == FailureKind::Systemic
+    }
+}
+
 /// Maximum time one yt-dlp invocation may take before it is killed.
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(20);
 /// Maximum time a self-update invocation (`yt-dlp -U`) may take.
@@ -177,7 +329,8 @@ impl YtdlpResolver {
     /// Resolves the direct audio-only stream URL for a YouTube video id.
     pub async fn resolve_audio_url(&self, video_id: &str) -> Result<Url> {
         let stdout = self.run(video_id).await?;
-        parse_stream_url(&stdout).map_err(|msg| exn::Exn::new(AppError::internal(msg)))
+        parse_stream_url(&stdout)
+            .map_err(|err| exn::Exn::new(AppError::Media(MediaError::ResolveFailed(err))))
     }
 
     /// Resolves the stream URL for `video_id` and fetches the whole compressed
@@ -210,12 +363,13 @@ impl YtdlpResolver {
                     // `without_url` keeps the googlevideo URL (which carries
                     // the egress IP in `ip=`) out of the user-facing error.
                     let err = err.without_url();
+                    let described = describe_error(&err);
                     warn!(
                         video_id = %video_id,
-                        error = %describe_error(&err),
+                        error = %described,
                         "The media request failed"
                     );
-                    exn::Exn::new(AppError::Http(err))
+                    exn::Exn::new(AppError::Media(MediaError::Network(described)))
                 })?;
             if is_retryable_status(response.status()) && attempt < STREAM_ATTEMPTS {
                 let delay = retry_delay(attempt);
@@ -242,10 +396,10 @@ impl YtdlpResolver {
                 body_tail = %tail(&body, BODY_TAIL_CHARS),
                 "The resolved media stream returned an error status"
             );
-            return Err(exn::Exn::new(AppError::internal(format!(
-                "The media stream was unavailable (HTTP {}) after {attempt} attempt(s)",
-                status.as_u16()
-            ))));
+            return Err(exn::Exn::new(AppError::Media(MediaError::HttpStatus {
+                status: status.as_u16(),
+                attempts: attempt,
+            })));
         }
 
         let expected_len = expected_body_len(status, response.headers(), response.content_length());
@@ -253,10 +407,9 @@ impl YtdlpResolver {
             && let Some(reason) = size_cap_reason(expected)
         {
             warn!(video_id = %video_id, expected, reason = %reason, "The announced media stream size exceeds the cap");
-            return Err(exn::Exn::new(AppError::internal(format!(
-                "The media stream exceeded the {} MiB size cap",
-                MEDIA_SIZE_CAP / (1024 * 1024)
-            ))));
+            return Err(exn::Exn::new(AppError::Media(MediaError::SizeCap {
+                mib: MEDIA_SIZE_CAP / (1024 * 1024),
+            })));
         }
 
         let (mut media, mut handle) = MediaFile::create(video_id).await?;
@@ -275,31 +428,24 @@ impl YtdlpResolver {
                         error = %describe_error(&err),
                         "The media download failed partway through; discarding the partial file"
                     );
-                    return Err(exn::Exn::new(AppError::internal(
-                        "The media download failed before the track was complete.",
-                    )));
+                    return Err(exn::Exn::new(AppError::Media(MediaError::DownloadFailed)));
                 }
             };
             written += chunk.len() as u64;
             if let Some(reason) = size_cap_reason(written) {
                 warn!(video_id = %video_id, written, reason = %reason, "The media stream grew past the size cap; discarding it");
-                return Err(exn::Exn::new(AppError::internal(format!(
-                    "The media stream exceeded the {} MiB size cap",
-                    MEDIA_SIZE_CAP / (1024 * 1024)
-                ))));
+                return Err(exn::Exn::new(AppError::Media(MediaError::SizeCap {
+                    mib: MEDIA_SIZE_CAP / (1024 * 1024),
+                })));
             }
             handle.write_all(&chunk).await.map_err(|err| {
                 warn!(video_id = %video_id, written, error = %err, "Failed to write the media temp file");
-                exn::Exn::new(AppError::internal(
-                    "Failed to write the media temp file.",
-                ))
+                exn::Exn::new(AppError::Media(MediaError::TempFile(TempFileError::Write)))
             })?;
         }
         handle.flush().await.map_err(|err| {
             warn!(video_id = %video_id, written, error = %err, "Failed to flush the media temp file");
-            exn::Exn::new(AppError::internal(
-                "Failed to flush the media temp file.",
-            ))
+            exn::Exn::new(AppError::Media(MediaError::TempFile(TempFileError::Flush)))
         })?;
         // A body that ended before the announced length is a failed download,
         // not a finished track. Handing the partial file to the decoder would
@@ -313,8 +459,8 @@ impl YtdlpResolver {
                 expected = ?expected_len,
                 "The media download ended early; discarding the truncated file"
             );
-            return Err(exn::Exn::new(AppError::internal(
-                "The media download was truncated before the track was complete.",
+            return Err(exn::Exn::new(AppError::Media(
+                MediaError::DownloadTruncated,
             )));
         }
         // Record the announced size on the file for the decoder, which
@@ -338,10 +484,9 @@ impl YtdlpResolver {
     /// process. A missing, private, or unsupported video is not retried.
     async fn run(&self, video_id: &str) -> Result<String> {
         if !is_valid_video_id(video_id) {
-            return Err(exn::Exn::new(AppError::internal(format!(
-                "The YouTube track has an invalid video identifier `{}`.",
-                tail(video_id, 64)
-            ))));
+            return Err(exn::Exn::new(AppError::Media(MediaError::UrlInvalid {
+                identifier: tail(video_id, 64),
+            })));
         }
 
         let args = resolve_args(video_id);
@@ -355,10 +500,9 @@ impl YtdlpResolver {
                         timeout_secs = RESOLVE_TIMEOUT.as_secs(),
                         "yt-dlp timed out; its process group was killed"
                     );
-                    return Err(exn::Exn::new(AppError::internal(format!(
-                        "yt-dlp timed out after {} seconds resolving the track",
-                        RESOLVE_TIMEOUT.as_secs()
-                    ))));
+                    return Err(exn::Exn::new(AppError::Media(MediaError::YtdlpTimeout {
+                        seconds: RESOLVE_TIMEOUT.as_secs(),
+                    })));
                 }
                 Err(RunError::Io(err)) => {
                     let hint = if err.kind() == std::io::ErrorKind::NotFound {
@@ -372,9 +516,7 @@ impl YtdlpResolver {
                         hint,
                         "Failed to run yt-dlp"
                     );
-                    return Err(exn::Exn::new(AppError::internal(
-                        "yt-dlp could not be started; check that the binary exists and is executable.",
-                    )));
+                    return Err(exn::Exn::new(AppError::Media(MediaError::YtdlpNotStarted)));
                 }
             };
 
@@ -407,10 +549,9 @@ impl YtdlpResolver {
                 }
             }
 
-            return Err(exn::Exn::new(AppError::internal(format!(
-                "yt-dlp failed to resolve the track ({})",
-                exit_code_label(output.status.code())
-            ))));
+            return Err(exn::Exn::new(AppError::Media(MediaError::YtdlpExit {
+                code: output.status.code(),
+            })));
         }
     }
 }
@@ -613,9 +754,9 @@ impl MediaFile {
         let dir = media_dir();
         tokio::fs::create_dir_all(&dir).await.map_err(|err| {
             warn!(dir = %dir.display(), error = %err, "Failed to create the media temp directory");
-            exn::Exn::new(AppError::internal(
-                "Failed to create the media temp directory.",
-            ))
+            exn::Exn::new(AppError::Media(MediaError::TempFile(
+                TempFileError::Directory,
+            )))
         })?;
         let path = unique_media_path(video_id);
         let handle = OpenOptions::new()
@@ -625,7 +766,7 @@ impl MediaFile {
             .await
             .map_err(|err| {
                 warn!(path = %path.display(), error = %err, "Failed to create the media temp file");
-                exn::Exn::new(AppError::internal("Failed to create the media temp file."))
+                exn::Exn::new(AppError::Media(MediaError::TempFile(TempFileError::Create)))
             })?;
         Ok((
             Self {
@@ -1098,12 +1239,12 @@ fn resolve_args(video_id: &str) -> Vec<String> {
 /// Extracts and validates the stream URL from yt-dlp's `-g` stdout. The
 /// first non-empty line is used; some yt-dlp versions print more than one
 /// URL when the selected format is split, and the audio URL comes first.
-fn parse_stream_url(stdout: &str) -> std::result::Result<Url, String> {
+fn parse_stream_url(stdout: &str) -> std::result::Result<Url, ResolveFailure> {
     let line = stdout
         .lines()
         .map(str::trim)
         .find(|line| !line.is_empty())
-        .ok_or_else(|| "yt-dlp returned no stream URL.".to_string())?;
+        .ok_or(ResolveFailure::Empty)?;
     validate_stream_url(line)
 }
 
@@ -1151,15 +1292,18 @@ fn is_allowed_stream_host(host: &str) -> bool {
 
 /// Validates a resolved stream URL; see [`stream_url_violation`].
 ///
-/// The error text is shown to users (via `AppError::Internal`), so a failed
-/// parse is reported without the parse detail, which stays in the log.
-fn validate_stream_url(raw: &str) -> std::result::Result<Url, String> {
+/// The error text is shown to users (via [`AppError::Media`]), so a failed
+/// parse is reported without the parse detail, which stays in the log. The
+/// specific violation reason is logged too: it names the scheme/host, never
+/// the full URL.
+fn validate_stream_url(raw: &str) -> std::result::Result<Url, ResolveFailure> {
     let url = Url::parse(raw).map_err(|err| {
         warn!(error = %err, "yt-dlp returned a URL that could not be parsed");
-        "yt-dlp returned an invalid URL.".to_string()
+        ResolveFailure::Unparseable
     })?;
     if let Some(reason) = stream_url_violation(&url) {
-        return Err(reason);
+        warn!(%reason, "yt-dlp returned an unacceptable stream URL");
+        return Err(ResolveFailure::Rejected);
     }
     Ok(url)
 }
@@ -1255,8 +1399,10 @@ mod tests {
         // A rejected URL still carries the query; the message must not.
         let err = validate_stream_url("https://evil.example/videoplayback?ip=203.0.113.7")
             .expect_err("foreign host must be rejected");
-        assert!(!err.contains("203.0.113.7"), "{err}");
-        assert!(!err.contains("videoplayback"), "{err}");
+        assert_eq!(err, super::ResolveFailure::Rejected);
+        let message = err.to_string();
+        assert!(!message.contains("203.0.113.7"), "{message}");
+        assert!(!message.contains("videoplayback"), "{message}");
     }
 
     #[test]
@@ -1305,13 +1451,16 @@ mod tests {
     fn empty_output_and_bad_first_line_fail_clearly() {
         assert_eq!(
             parse_stream_url("").unwrap_err(),
-            "yt-dlp returned no stream URL."
+            super::ResolveFailure::Empty
         );
         assert_eq!(
             parse_stream_url("   \n\n").unwrap_err(),
-            "yt-dlp returned no stream URL."
+            super::ResolveFailure::Empty
         );
-        assert!(parse_stream_url("https://example.com/x").is_err());
+        assert_eq!(
+            parse_stream_url("https://example.com/x").unwrap_err(),
+            super::ResolveFailure::Rejected
+        );
     }
 
     #[test]
