@@ -165,7 +165,11 @@ async fn run() -> Result<()> {
     let instance_root = BaseUrl::parse(
         &std::env::var("FLUXER_INSTANCE_ROOT").unwrap_or_else(|_| "https://fluxer.com".to_string()),
     )
-    .map_err(|err| AppError::Config(err.to_string()))?;
+    .map_err(|err| {
+        exn::Exn::new(err).raise(AppError::config(
+            "FLUXER_INSTANCE_ROOT is not a valid instance root URL",
+        ))
+    })?;
 
     let db = sqlx::PgPool::connect(&db_url)
         .await

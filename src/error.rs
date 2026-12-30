@@ -3,8 +3,11 @@
 //! [`AppError`] is a structured enum (thiserror) that preserves source chains
 //! for database and gateway errors, wrapped in [`exn::Exn`] for propagation
 //! with context frames. `Exn::new` walks the source chain of the error it is
-//! given, so `#[from]` variants keep the underlying `sqlx::Error` /
-//! `ClientError` intact as frames instead of flattening them to strings.
+//! given, so wrapping the underlying `sqlx::Error` / `reqwest::Error` /
+//! `ClientError` in the typed variant (`AppError::Database(err)` and friends)
+//! keeps it as a source frame instead of flattening it to a string. The
+//! `#[from]` attributes are not relied on for that: the `Result` alias is
+//! `exn::Result<T, AppError>`, so `?` never converts into a bare `AppError`.
 
 use exn::Exn;
 use fluxer_neptunium::client::ClientError;

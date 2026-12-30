@@ -604,13 +604,18 @@ impl MediaFile {
     }
 
     /// Creates a uniquely named temp file and its open write handle.
+    ///
+    /// The OS error goes to the log only: the returned message reaches the
+    /// guild channel (via `voice/session.rs`), so it must not carry a
+    /// filesystem path or an errno detail. Same policy as the write/flush
+    /// failures in [`YtdlpResolver::open_audio_stream`].
     async fn create(video_id: &str) -> Result<(Self, File)> {
         let dir = media_dir();
         tokio::fs::create_dir_all(&dir).await.map_err(|err| {
-            exn::Exn::new(AppError::internal(format!(
-                "Failed to create the media temp directory `{}`: {err}",
-                dir.display()
-            )))
+            warn!(dir = %dir.display(), error = %err, "Failed to create the media temp directory");
+            exn::Exn::new(AppError::internal(
+                "Failed to create the media temp directory.",
+            ))
         })?;
         let path = unique_media_path(video_id);
         let handle = OpenOptions::new()
@@ -619,10 +624,8 @@ impl MediaFile {
             .open(&path)
             .await
             .map_err(|err| {
-                exn::Exn::new(AppError::internal(format!(
-                    "Failed to create the media temp file `{}`: {err}",
-                    path.display()
-                )))
+                warn!(path = %path.display(), error = %err, "Failed to create the media temp file");
+                exn::Exn::new(AppError::internal("Failed to create the media temp file."))
             })?;
         Ok((
             Self {
@@ -759,11 +762,20 @@ pub async fn try_self_update(path: &str) -> Option<String> {
             updated: false,
             failed: true,
         },
-        Err(RunError::Io(err)) => UpdateOutcome {
-            status: format!("yt-dlp self-update could not run: {err}"),
-            updated: false,
-            failed: true,
-        },
+        Err(RunError::Io(err)) => {
+            // The OS error (and its source chain) goes to the log only; the
+            // status line is a short summary, not a flattened error.
+            warn!(
+                binary = path,
+                error = %describe_error(&err),
+                "yt-dlp self-update could not run"
+            );
+            UpdateOutcome {
+                status: "yt-dlp self-update could not run".to_string(),
+                updated: false,
+                failed: true,
+            }
+        }
     };
     if outcome.failed {
         warn!(binary = path, status = %outcome.status, "yt-dlp self-update failed");
@@ -1138,8 +1150,14 @@ fn is_allowed_stream_host(host: &str) -> bool {
 }
 
 /// Validates a resolved stream URL; see [`stream_url_violation`].
+///
+/// The error text is shown to users (via `AppError::Internal`), so a failed
+/// parse is reported without the parse detail, which stays in the log.
 fn validate_stream_url(raw: &str) -> std::result::Result<Url, String> {
-    let url = Url::parse(raw).map_err(|err| format!("yt-dlp returned an invalid URL: {err}"))?;
+    let url = Url::parse(raw).map_err(|err| {
+        warn!(error = %err, "yt-dlp returned a URL that could not be parsed");
+        "yt-dlp returned an invalid URL.".to_string()
+    })?;
     if let Some(reason) = stream_url_violation(&url) {
         return Err(reason);
     }

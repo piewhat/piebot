@@ -723,6 +723,19 @@ mod tests {
     }
 
     #[test]
+    fn a_credentialed_quote_url_is_not_a_url() {
+        // `Args::next_url` rejects credentials, so the token falls through to
+        // "needs URL" (checked for an attachment, then the usage reply) — the
+        // secret never reaches the stored quote.
+        assert_eq!(
+            parse("add quote pie https://user:hunter2@example.com/pie.mp3"),
+            Command::Add(AddArgs::QuoteNeedsUrl {
+                name: "pie".to_string()
+            })
+        );
+    }
+
+    #[test]
     fn parses_remove_wisdom() {
         assert_eq!(
             parse("remove wisdom be excellent"),

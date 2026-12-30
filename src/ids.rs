@@ -28,9 +28,17 @@ impl<M: IdMarker> DbId<M> {
     }
 
     /// The ID as stored in the database.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the snowflake does not fit in `i64` (i.e. has bit 63 set).
+    /// Fluxer snowflakes are 63-bit values, so a value that large cannot come
+    /// from the API; checking instead of truncating keeps a bogus ID from
+    /// wrapping into a different (possibly another row's) ID on the way to
+    /// Postgres.
     #[must_use]
     pub fn as_i64(self) -> i64 {
-        self.0.into_inner() as i64
+        i64::try_from(self.0.into_inner()).expect("snowflake fits i64")
     }
 
     /// The wrapped Fluxer ID.
@@ -89,6 +97,15 @@ mod tests {
         let db = DbId::new(id);
         assert_eq!(db.as_i64(), 113_065_014_067_200_000);
         assert_eq!(DbId::user(db.as_i64()).inner(), id);
+    }
+
+    #[test]
+    #[should_panic(expected = "snowflake fits i64")]
+    fn ids_that_do_not_fit_i64_panic() {
+        // Bit 63 set: the cast to `i64` would silently wrap to a negative
+        // value (a different ID). Checked conversion panics instead.
+        let db = DbId::<UserMarker>::new(Id::new(u64::MAX));
+        let _ = db.as_i64();
     }
 
     #[test]

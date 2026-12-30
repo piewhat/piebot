@@ -55,11 +55,17 @@ impl<'a> Args<'a> {
     }
 
     /// The next token as a validated `http(s)` URL.
+    ///
+    /// URLs carrying credentials (`https://user:pw@host/...`) are rejected, so
+    /// a user cannot plant a credentialed link in a stored quote or have the
+    /// bot echo the secret back. The token is consumed either way; `None` means
+    /// "not a usable URL" and callers treat it as invalid input.
     #[must_use]
     pub fn next_url(&mut self) -> Option<reqwest::Url> {
         self.next()
             .and_then(|s| reqwest::Url::parse(s).ok())
             .filter(|url| matches!(url.scheme(), "http" | "https"))
+            .filter(|url| url.username().is_empty() && url.password().is_none())
     }
 }
 
@@ -120,5 +126,18 @@ mod tests {
     fn next_url_rejects_non_http() {
         let mut args = Args::new("ftp://example.com/file");
         assert!(args.next_url().is_none());
+    }
+
+    #[test]
+    fn next_url_rejects_credentials() {
+        // `https://user:pw@host/x` must not become a stored quote URL: the
+        // token is consumed and reported as not-a-URL.
+        let mut args = Args::new("https://user:hunter2@example.com/pie.mp3");
+        assert!(args.next_url().is_none());
+        let mut args = Args::new("https://user@example.com/pie.mp3");
+        assert!(args.next_url().is_none());
+        // A bare `@` in the path is not a credential and still passes.
+        let mut args = Args::new("https://example.com/@pie.mp3");
+        assert!(args.next_url().is_some());
     }
 }

@@ -28,10 +28,12 @@ impl LavalinkClient {
     /// the Lavalink node's user ID for the WebSocket handshake; Piebot does
     /// not create Lavalink players.
     pub async fn new(base_url: String, password: String, bot_user_id: u64) -> Result<Self> {
+        // Not `format!("{err}")`: the parse error stays a source frame, and
+        // `base_url` is deliberately not echoed — a typo'd URL can embed
+        // credentials (`https://user:pw@host`), which must not reach the logs
+        // (see `BaseUrlError`).
         let parsed = Url::parse(&base_url).map_err(|err| {
-            exn::Exn::new(AppError::config(format!(
-                "Invalid LAVALINK_URL `{base_url}`: {err}"
-            )))
+            exn::Exn::new(err).raise(AppError::config("LAVALINK_URL is not a valid URL"))
         })?;
 
         if !matches!(parsed.scheme(), "http" | "https") {
@@ -94,9 +96,11 @@ impl LavalinkClient {
     /// Resolves a search query or media URL using the typed Lavalink v4 API.
     pub async fn load_tracks(&self, identifier: &str) -> Result<lavalink_rs::model::track::Track> {
         self.node.http.load_tracks(identifier).await.map_err(|err| {
-            exn::Exn::new(AppError::internal(format!(
-                "Lavalink loadtracks request failed: {err}"
-            )))
+            // Keep the `LavalinkError` as a child frame instead of flattening
+            // it into the message; the top frame stays `Internal` so callers
+            // that classify `AppError` variants (see `voice/session.rs`) keep
+            // working.
+            exn::Exn::new(err).raise(AppError::internal("Lavalink loadtracks request failed"))
         })
     }
 }
