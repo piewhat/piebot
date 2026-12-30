@@ -140,6 +140,10 @@ impl GuildQueue {
 /// Lavalink v4 separates the result kind (`load_type`) from its payload.
 /// Track, search, and playlist results are supported; an empty result or
 /// server-side extraction error is returned as a user-facing message.
+///
+/// A search only queues its top match: `!play <text>` is a request for one
+/// song, not for the whole search result list. A playlist still queues every
+/// track it contains.
 pub fn decode_load_result(result: Track) -> Result<Vec<QueuedTrack>, String> {
     let Some(data) = result.data else {
         return match result.load_type {
@@ -150,7 +154,7 @@ pub fn decode_load_result(result: Track) -> Result<Vec<QueuedTrack>, String> {
 
     let tracks = match data {
         TrackLoadData::Track(track) => vec![track],
-        TrackLoadData::Search(tracks) => tracks,
+        TrackLoadData::Search(tracks) => tracks.into_iter().take(1).collect(),
         TrackLoadData::Playlist(playlist) => playlist.tracks,
         TrackLoadData::Error(error) => return Err(error.message),
     };
@@ -316,7 +320,7 @@ mod tests {
     }
 
     #[test]
-    fn decode_search_results_preserves_order() {
+    fn decode_search_keeps_only_the_top_match() {
         let value = serde_json::json!({
             "loadType": "search",
             "data": [
@@ -325,9 +329,8 @@ mod tests {
             ]
         });
         let tracks = decode_load_result(result(value)).expect("decodes");
-        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks.len(), 1);
         assert_eq!(tracks[0].title, "One");
-        assert_eq!(tracks[1].title, "Two");
     }
 
     #[test]

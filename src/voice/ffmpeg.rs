@@ -95,7 +95,7 @@ pub(crate) async fn pump_response(
     // body that ends before this many bytes was truncated upstream even when
     // reqwest reported a clean end of stream (an upstream short read aborts
     // the response and hyper surfaces it only sometimes as an error).
-    let expected_len = response.content_length();
+    let expected_len = known_content_length(&response);
 
     // Feed compressed bytes independently so FFmpeg stdout is drained at the
     // same time. Awaiting the HTTP body first can deadlock when stdout fills.
@@ -199,6 +199,24 @@ pub(crate) async fn pump_response(
     Ok(PumpOutcome::TrackFinished)
 }
 
+/// A `Content-Length` at or above this is an "unknown length" sentinel rather
+/// than a real body size. The youtube-source plugin reports `i64::MAX`
+/// (`Long.MAX_VALUE`) for muxed itag 18 streams, so treating it as a real size
+/// would classify every clean EOF as a truncation.
+const UNKNOWN_LENGTH_THRESHOLD: u64 = 1 << 40;
+
+/// Returns the response's declared body length when it is plausible. Sentinel
+/// or absurdly large values are reported as unknown (`None`).
+fn known_content_length(response: &reqwest::Response) -> Option<u64> {
+    known_length(response.content_length())
+}
+
+/// Filters a declared length down to a plausible one, mapping sentinel values
+/// to `None`.
+fn known_length(expected_len: Option<u64>) -> Option<u64> {
+    expected_len.filter(|&len| len < UNKNOWN_LENGTH_THRESHOLD)
+}
+
 /// Reports a body that ended before its declared length. Returns `None` when
 /// the length was unknown or fully delivered.
 fn truncation_reason(expected_len: Option<u64>, fed: u64) -> Option<String> {
@@ -293,7 +311,8 @@ mod tests {
     use std::{error::Error, fmt};
 
     use super::{
-        FRAME_BYTES, FRAME_SAMPLES, NUM_CHANNELS, SAMPLE_RATE, describe_error, truncation_reason,
+        FRAME_BYTES, FRAME_SAMPLES, NUM_CHANNELS, SAMPLE_RATE, describe_error, known_length,
+        truncation_reason,
     };
 
     #[test]
@@ -317,6 +336,17 @@ mod tests {
         assert_eq!(truncation_reason(Some(1_000), 1_000), None);
         assert_eq!(truncation_reason(Some(1_000), 1_001), None);
         assert_eq!(truncation_reason(None, 0), None);
+    }
+
+    #[test]
+    fn sentinel_content_length_is_treated_as_unknown() {
+        // The youtube-source plugin sends i64::MAX for muxed itag 18 bodies.
+        assert_eq!(known_length(Some(i64::MAX as u64)), None);
+        assert_eq!(
+            truncation_reason(known_length(Some(i64::MAX as u64)), 7_872_264),
+            None
+        );
+        assert_eq!(known_length(Some(1_000)), Some(1_000));
     }
 
     #[derive(Debug)]
