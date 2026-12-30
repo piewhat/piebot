@@ -18,7 +18,10 @@ use fluxer_neptunium::{
         CachedGuildCreate, CachedMessageCreate, CachedMessageReactionAdd,
         CachedMessageReactionRemove, CachedReady,
     },
-    model::{gateway::payload::incoming::GuildDelete, id::Id},
+    model::{
+        gateway::payload::incoming::{GuildDelete, MessageDelete},
+        id::Id,
+    },
     prelude::*,
 };
 
@@ -133,6 +136,19 @@ impl EventHandler for Handler {
                 .await;
         }
 
+        Ok(())
+    }
+
+    async fn on_message_delete(
+        &self,
+        ctx: Context,
+        event: Arc<MessageDelete>,
+    ) -> std::result::Result<(), EventError> {
+        if let Err(err) =
+            starboard::handle_message_delete(Arc::clone(&self.ctx), &ctx, &event).await
+        {
+            tracing::warn!(%err, "Starboard message-delete handling failed");
+        }
         Ok(())
     }
 

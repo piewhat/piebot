@@ -10,6 +10,7 @@ use fluxer_neptunium::{
         },
         guild::ListGuildChannels,
     },
+    model::gateway::payload::incoming::MessageDelete,
     model::{
         channel::message::embed::{EmbedAuthorInput, RichEmbed},
         channel::{ChannelType, message::Message, message::MessageReactionEmoji},
@@ -23,7 +24,7 @@ use fluxer_neptunium::{
 };
 
 use crate::{
-    context::{BotContext, StarboardEntry, display_name},
+    context::{BotContext, CachedStarboardChannel, StarboardEntry, display_name},
     db::starboard as starboard_db,
     error::Result,
     ids::DbId,
@@ -80,14 +81,24 @@ async fn get_message(
 }
 
 /// Finds the ID of the channel named "starboard" in the given guild.
-/// Results are cached on the bot context.
+///
+/// Both hits and misses are cached on the bot context for
+/// [`STARBOARD_CHANNEL_CACHE_TTL`] (5 minutes). Caching the miss matters: a
+/// guild without a starboard channel would otherwise re-list its channels on
+/// every star reaction. The TTL bounds staleness in both directions — a
+/// channel created (or renamed away) later is picked up once it expires.
+/// Transport errors are not cached.
 pub async fn find_starboard_channel(
     ctx: &BotContext,
     fluxer: &Context,
     guild_id: Id<GuildMarker>,
 ) -> Result<Id<ChannelMarker>> {
-    if let Some(cached) = ctx.starboard.channels.get(&guild_id) {
-        return Ok(*cached);
+    if let Some(cached) = ctx.starboard.channels.get(&guild_id)
+        && cached.is_fresh()
+    {
+        return Ok(cached
+            .channel
+            .ok_or_else(|| missing_channel_error(guild_id))?);
     }
 
     let channels = fluxer
@@ -98,23 +109,27 @@ pub async fn find_starboard_channel(
             crate::error::AppError::internal(format!("Failed to list channels of guild {guild_id}"))
         })?;
 
-    let channel = channels
-        .iter()
-        .find(|c| {
-            c.name.as_deref() == Some(STARBOARD_CHANNEL_NAME)
-                && matches!(
-                    c.r#type,
-                    ChannelType::GuildText | ChannelType::GuildAnnouncement
-                )
-        })
-        .ok_or_else(|| {
-            crate::error::AppError::internal(format!(
-                "No channel named '{STARBOARD_CHANNEL_NAME}' found in guild {guild_id}"
-            ))
-        })?;
+    let channel = channels.iter().find(|c| {
+        c.name.as_deref() == Some(STARBOARD_CHANNEL_NAME)
+            && matches!(
+                c.r#type,
+                ChannelType::GuildText | ChannelType::GuildAnnouncement
+            )
+    });
 
-    ctx.starboard.channels.insert(guild_id, channel.id);
-    Ok(channel.id)
+    let channel_id = channel.map(|c| c.id);
+    ctx.starboard
+        .channels
+        .insert(guild_id, CachedStarboardChannel::new(channel_id));
+
+    Ok(channel_id.ok_or_else(|| missing_channel_error(guild_id))?)
+}
+
+/// The error returned when a guild has no starboard channel.
+fn missing_channel_error(guild_id: Id<GuildMarker>) -> crate::error::AppError {
+    crate::error::AppError::internal(format!(
+        "No channel named '{STARBOARD_CHANNEL_NAME}' found in guild {guild_id}"
+    ))
 }
 
 /// Formats the original message into an embed for the starboard.
@@ -178,6 +193,13 @@ async fn upsert_starboard_entry(
     message: &Message,
     stars: u32,
 ) -> Result<()> {
+    // Serialize starboard mutations per original message: reaction events are
+    // dispatched concurrently, so two stars arriving together can both miss
+    // the entry lookup and both post a starboard message. Re-checking the
+    // entry inside the lock makes the second one take the edit path.
+    let lock = ctx.starboard.message_lock(message.id);
+    let _guard = lock.lock().await;
+
     let embed = format_starboard_embed(ctx, message, stars);
 
     if let Some(entry) = lookup_entry(ctx, message.id).await? {
@@ -265,6 +287,39 @@ pub async fn handle_reaction_add(
     Ok(())
 }
 
+/// Handles the original message of a starboard entry being deleted: removes
+/// the starboard message (best effort — it may already be gone) and drops the
+/// entry from both the database and the in-memory cache.
+pub async fn handle_message_delete(
+    ctx: Arc<BotContext>,
+    fluxer: &Context,
+    event: &MessageDelete,
+) -> Result<()> {
+    let lock = ctx.starboard.message_lock(event.id);
+    let _guard = lock.lock().await;
+
+    let Some(entry) = lookup_entry(&ctx, event.id).await? else {
+        return Ok(());
+    };
+
+    // Best effort: the starboard message may have been deleted by hand.
+    if let Err(err) = fluxer
+        .get_http_client()
+        .execute(DeleteMessage {
+            channel_id: entry.channel_id,
+            message_id: entry.message_id,
+        })
+        .await
+    {
+        tracing::debug!(%err, "Could not delete the starboard message for a deleted original");
+    }
+
+    starboard_db::delete_starboard_entry(&ctx.services.db, DbId::new(event.id).as_i64()).await?;
+    ctx.starboard.entries.remove(&event.id);
+
+    Ok(())
+}
+
 /// Handles a star reaction being removed from a message.
 pub async fn handle_reaction_remove(
     ctx: Arc<BotContext>,
@@ -274,6 +329,11 @@ pub async fn handle_reaction_remove(
     if !is_star(&event.emoji) {
         return Ok(());
     }
+
+    // Same per-message lock as the add path, so a concurrent add and remove
+    // cannot interleave (e.g. post then delete, or delete then re-post).
+    let lock = ctx.starboard.message_lock(event.message_id);
+    let _guard = lock.lock().await;
 
     let Some(entry) = lookup_entry(&ctx, event.message_id).await? else {
         return Ok(());

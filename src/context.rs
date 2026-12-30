@@ -1,7 +1,10 @@
 //! Shared bot state, split into immutable configuration, services, and
 //! per-feature mutable state.
 
-use std::time::{Duration, Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use fluxer_neptunium::{
     model::{
@@ -104,8 +107,62 @@ impl AdminCheck {
 pub struct StarboardState {
     /// Tracks starboard entries: original message ID -> starboard message info.
     pub entries: dashmap::DashMap<Id<MessageMarker>, StarboardEntry>,
-    /// Cache of guild ID -> starboard channel ID.
-    pub channels: dashmap::DashMap<Id<GuildMarker>, Id<ChannelMarker>>,
+    /// Cache of guild ID -> starboard channel lookup, including misses.
+    pub channels: dashmap::DashMap<Id<GuildMarker>, CachedStarboardChannel>,
+    /// Per-message locks serializing starboard mutations (create / edit /
+    /// delete) for a single original message. Reaction events are dispatched
+    /// concurrently, so without this two reactions on the same message can
+    /// both miss the entry lookup and both post a starboard message.
+    ///
+    /// Entries live as long as `entries` does (bounded by the number of
+    /// distinct messages ever starboarded), so no eviction is attempted.
+    message_locks: dashmap::DashMap<Id<MessageMarker>, Arc<tokio::sync::Mutex<()>>>,
+}
+
+impl StarboardState {
+    /// Returns the lock that serializes starboard mutations for
+    /// `message_id`. All callers for the same message get the same lock.
+    #[must_use]
+    pub fn message_lock(&self, message_id: Id<MessageMarker>) -> Arc<tokio::sync::Mutex<()>> {
+        self.message_locks
+            .entry(message_id)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+}
+
+/// A cached starboard-channel lookup result, including a negative one.
+///
+/// Both hits and misses expire after [`STARBOARD_CHANNEL_CACHE_TTL`]: a guild
+/// with no starboard channel should not re-list its channels on every star
+/// reaction, but one may be created (or renamed) at any time.
+#[derive(Debug, Clone, Copy)]
+pub struct CachedStarboardChannel {
+    /// The starboard channel, or `None` if the guild had none at lookup time.
+    pub channel: Option<Id<ChannelMarker>>,
+    /// When the cached result expires.
+    pub expires: Instant,
+}
+
+/// How long a starboard-channel lookup result (positive or negative) is
+/// trusted before the guild's channels are listed again.
+pub const STARBOARD_CHANNEL_CACHE_TTL: Duration = Duration::from_secs(300);
+
+impl CachedStarboardChannel {
+    /// Creates a new cached result with [`STARBOARD_CHANNEL_CACHE_TTL`].
+    #[must_use]
+    pub fn new(channel: Option<Id<ChannelMarker>>) -> Self {
+        Self {
+            channel,
+            expires: Instant::now() + STARBOARD_CHANNEL_CACHE_TTL,
+        }
+    }
+
+    /// Whether the result is still fresh.
+    #[must_use]
+    pub fn is_fresh(&self) -> bool {
+        Instant::now() < self.expires
+    }
 }
 
 /// Information about a message that has been posted to the starboard.
@@ -241,5 +298,40 @@ pub async fn resolve_user_name(fluxer: &Context, user_id: Id<UserMarker>) -> Str
     {
         Ok(user) => display_name(&user),
         Err(_) => format!("User {user_id}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use fluxer_neptunium::model::id::{Id, marker::MessageMarker};
+
+    use super::{CachedStarboardChannel, StarboardState};
+
+    #[test]
+    fn channel_cache_distinguishes_hits_and_misses() {
+        let hit = CachedStarboardChannel::new(Some(Id::new(7)));
+        let miss = CachedStarboardChannel::new(None);
+
+        assert_eq!(hit.channel, Some(Id::new(7)));
+        assert_eq!(miss.channel, None);
+        assert!(hit.is_fresh());
+        assert!(miss.is_fresh());
+    }
+
+    #[test]
+    fn message_lock_is_shared_per_message() {
+        let state = StarboardState::default();
+
+        let a = state.message_lock(Id::<MessageMarker>::new(1));
+        let b = state.message_lock(Id::<MessageMarker>::new(1));
+        let other = state.message_lock(Id::<MessageMarker>::new(2));
+
+        assert!(Arc::ptr_eq(&a, &b), "same message must share a lock");
+        assert!(
+            !Arc::ptr_eq(&a, &other),
+            "distinct messages must not share a lock"
+        );
     }
 }
