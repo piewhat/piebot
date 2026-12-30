@@ -212,19 +212,6 @@ impl BotContext {
             .await
             .contains(Permissions::ADMINISTRATOR)
     }
-
-    /// Whether the user may delete other members' messages (`!clear`): the
-    /// guild owner, an administrator, or a member with the MANAGE_MESSAGES
-    /// permission.
-    pub async fn can_manage_messages(
-        &self,
-        fluxer: &Context,
-        guild_id: Id<GuildMarker>,
-        user_id: Id<UserMarker>,
-    ) -> bool {
-        let perms = self.effective_permissions(fluxer, guild_id, user_id).await;
-        perms.contains(Permissions::ADMINISTRATOR) || perms.contains(Permissions::MANAGE_MESSAGES)
-    }
 }
 
 /// The display name of a user: global name if set, otherwise `username`.

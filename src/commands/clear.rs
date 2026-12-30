@@ -2,7 +2,7 @@
 //!
 //! Flow: parse `n` (`1..=100`, see [`MAX_CLEAR_COUNT`]; no argument means
 //! [`DEFAULT_CLEAR_COUNT`] and `all` means `MAX_CLEAR_COUNT`), check the caller
-//! may manage messages, fetch up to `n` messages *older than the command
+//! is an administrator, fetch up to `n` messages *older than the command
 //! message* (`before = <command message id>`), filter out message types the
 //! API refuses to delete (`MessageType::can_be_deleted`), then delete the
 //! rest.
@@ -68,21 +68,15 @@ pub async fn handle(
         }
     };
 
-    // Only members who could purge messages by hand (Manage Messages, or an
-    // administrator) may use `!clear`.
+    // Only administrators (the guild owner, or a member with ADMINISTRATOR)
+    // may use `!clear`.
     if !ctx
-        .can_manage_messages(fluxer, guild_id, message.author.load().id)
+        .is_administrator(fluxer, guild_id, message.author.load().id)
         .await
     {
         crate::error::fluxer(
             message
-                .reply(
-                    fluxer,
-                    format!(
-                        "You need the Manage Messages permission to use `{}clear`.",
-                        ctx.config.prefix
-                    ),
-                )
+                .reply(fluxer, admin_required_error(ctx.config.prefix.as_str()))
                 .await,
         )?;
         return Ok(());
@@ -175,6 +169,11 @@ impl Endpoint for ListMessagesManual {
 /// `before`, never empty-valued keys.
 fn list_messages_query(limit: u8, before: Id<MessageMarker>) -> String {
     format!("limit={limit}&before={before}")
+}
+
+/// The reply to a caller who lacks the administrator permission.
+fn admin_required_error(prefix: &str) -> String {
+    format!("You need the administrator permission to use `{prefix}clear`.")
 }
 
 /// The reply when the bot cannot read the channel's history.
@@ -392,6 +391,14 @@ mod tests {
         let msg = permission_error();
         assert!(msg.contains("View Channel"));
         assert!(msg.contains("Read Message History"));
+    }
+
+    #[test]
+    fn admin_required_error_uses_the_configured_prefix() {
+        let msg = admin_required_error("?");
+        assert!(msg.contains("administrator permission"));
+        assert!(msg.contains("`?clear`"));
+        assert!(!msg.contains("Manage Messages"));
     }
 
     #[test]

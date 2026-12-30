@@ -417,8 +417,8 @@ pub const COMMANDS: &[CommandInfo] = &[
         usage: "{prefix}clear [n|all]",
         details: "Deletes the last `n` messages in the current channel (most recent \
                   first). With no argument it deletes the last 10; `{prefix}clear all` \
-                  deletes 100; otherwise `n` is between 1 and 100. Requires the Manage \
-                  Messages permission or administrator. The `{prefix}clear` command message \
+                  deletes 100; otherwise `n` is between 1 and 100. Requires the \
+                  administrator permission. The `{prefix}clear` command message \
                   itself is kept so the summary can reply to it, and messages that cannot \
                   be deleted (e.g. system messages) are skipped.\n\
                   Example: `{prefix}clear 20`",
