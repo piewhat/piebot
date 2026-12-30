@@ -66,6 +66,21 @@ pub async fn random_wisdom(db: &PgPool, guild_id: i64) -> Result<Option<Wisdom>>
     .map_err(database_error)
 }
 
+/// Whether `guild_id` has any wisdom saved at all.
+///
+/// Used by `!wisdom` to tell "this server has nothing saved yet" apart from
+/// "nothing matches your search". Delegates to [`random_wisdom`]: it returns
+/// `Some` exactly when the guild has at least one row, and it reuses an
+/// existing query instead of adding one (which would need a new `.sqlx`
+/// offline cache entry).
+///
+/// # Errors
+///
+/// Returns [`crate::error::AppError::Database`] on any database failure.
+pub async fn guild_has_wisdom(db: &PgPool, guild_id: i64) -> Result<bool> {
+    Ok(random_wisdom(db, guild_id).await?.is_some())
+}
+
 /// Returns the first wisdom in the guild whose phrase contains `query`,
 /// case-insensitively, or `None` when there is no match.
 ///
@@ -87,14 +102,16 @@ pub async fn search_wisdom(db: &PgPool, guild_id: i64, query: &str) -> Result<Op
     .map_err(database_error)
 }
 
-/// Lists `user_id`'s own wisdom phrases in `guild_id`, ordered by phrase.
+/// Lists `user_id`'s own wisdom phrases in `guild_id`, oldest first
+/// (`created_at ASC`, ties broken on `phrase` so the order is total and the
+/// numbered `!remove` listing is stable as new entries are appended).
 ///
 /// # Errors
 ///
 /// Returns [`crate::error::AppError::Database`] on any database failure.
 pub async fn list_own_wisdom(db: &PgPool, guild_id: i64, user_id: i64) -> Result<Vec<String>> {
     let rows = sqlx::query_scalar!(
-        r#"SELECT phrase FROM wisdom WHERE guild_id = $1 AND user_id = $2 ORDER BY phrase ASC"#,
+        r#"SELECT phrase FROM wisdom WHERE guild_id = $1 AND user_id = $2 ORDER BY created_at ASC, phrase ASC"#,
         guild_id,
         user_id
     )

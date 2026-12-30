@@ -43,14 +43,16 @@ pub async fn add_quote(
     }
 }
 
-/// Lists `user_id`'s own quote names in `guild_id`, ordered by name.
+/// Lists `user_id`'s own quote names in `guild_id`, oldest first
+/// (`created_at ASC`, ties broken on `name` so the order is total and the
+/// numbered `!remove` listing is stable as new entries are appended).
 ///
 /// # Errors
 ///
 /// Returns [`crate::error::AppError::Database`] on any database failure.
 pub async fn list_own_quotes(db: &PgPool, guild_id: i64, user_id: i64) -> Result<Vec<String>> {
     let rows = sqlx::query_scalar!(
-        r#"SELECT name FROM quote WHERE guild_id = $1 AND user_id = $2 ORDER BY name ASC"#,
+        r#"SELECT name FROM quote WHERE guild_id = $1 AND user_id = $2 ORDER BY created_at ASC, name ASC"#,
         guild_id,
         user_id
     )

@@ -13,9 +13,25 @@ use crate::{
 };
 
 /// The usage text shown when a quote URL could not be resolved.
-const QUOTE_USAGE: &str = "Usage: `!add quote <name> <url>` — the name must not contain spaces. \
-     Alternatively, reply to a message with an image/file attachment (or attach one to this \
-     message) and run `!add quote <name>` — the attachment's URL is used.";
+fn quote_usage(prefix: &str) -> String {
+    format!(
+        "Usage: `{prefix}add quote <name> <url>` — the name must not contain spaces. \
+         Alternatively, reply to a message with an image/file attachment (or attach one to this \
+         message) and run `{prefix}add quote <name>` — the attachment's URL is used."
+    )
+}
+
+/// The reply for a duplicate add, naming what was already saved.
+///
+/// Wisdom is identified per guild (whoever added it), so the wisdom wording
+/// avoids the second person; a quote duplicate names the clashing quote.
+#[must_use]
+fn duplicate_message(kind: Kind, name: &str) -> String {
+    match kind {
+        Kind::Wisdom => "That wisdom is already saved in this server.".to_string(),
+        Kind::Quote => format!("A quote named `{name}` already exists in this server."),
+    }
+}
 
 /// Handles the `!add` command with typed arguments.
 pub async fn handle(
@@ -38,24 +54,30 @@ pub async fn handle(
             match resolve_attachment_url(message) {
                 Some(url) => handle_quote(ctx, fluxer, message, guild_id, &name, url).await,
                 None => {
-                    crate::error::fluxer(message.reply(fluxer, QUOTE_USAGE).await)?;
+                    let usage = quote_usage(&ctx.config.prefix);
+                    crate::error::fluxer(message.reply(fluxer, usage).await)?;
                     Ok(())
                 }
             }
         }
         AddArgs::Incomplete { kind } => {
             let msg = match kind {
-                Kind::Wisdom => {
-                    "Usage: `!add wisdom <phrase>` — e.g. `!add wisdom be excellent to each other`."
-                }
-                Kind::Quote => QUOTE_USAGE,
+                Kind::Wisdom => format!(
+                    "Usage: `{prefix}add wisdom <phrase>` — e.g. `{prefix}add wisdom be excellent \
+                     to each other`.",
+                    prefix = ctx.config.prefix
+                ),
+                Kind::Quote => quote_usage(&ctx.config.prefix),
             };
             crate::error::fluxer(message.reply(fluxer, msg).await)?;
             Ok(())
         }
         AddArgs::Unknown { kind } => {
             let msg = if kind.is_empty() {
-                "Usage: `!add wisdom <phrase>` or `!add quote <name> <url>`.".to_string()
+                format!(
+                    "Usage: `{p}add wisdom <phrase>` or `{p}add quote <name> <url>`.",
+                    p = ctx.config.prefix
+                )
             } else {
                 format!("Unknown kind: `{kind}`. Available kinds: `wisdom`, `quote`.")
             };
@@ -114,8 +136,8 @@ async fn handle_wisdom(
     .await?;
 
     let reply = match outcome {
-        InsertOutcome::Inserted => "Wisdom added.",
-        InsertOutcome::AlreadyExists => "That wisdom already exists in this server.",
+        InsertOutcome::Inserted => "Wisdom added.".to_string(),
+        InsertOutcome::AlreadyExists => duplicate_message(Kind::Wisdom, phrase),
     };
     crate::error::fluxer(message.reply(fluxer, reply).await)?;
     Ok(())
@@ -141,8 +163,8 @@ async fn handle_quote(
     .await?;
 
     let reply = match outcome {
-        InsertOutcome::Inserted => "Quote added.",
-        InsertOutcome::AlreadyExists => "That quote already exists in this server.",
+        InsertOutcome::Inserted => "Quote added.".to_string(),
+        InsertOutcome::AlreadyExists => duplicate_message(Kind::Quote, name),
     };
     crate::error::fluxer(message.reply(fluxer, reply).await)?;
     Ok(())
@@ -153,9 +175,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn usage_text_mentions_both_forms() {
-        assert!(QUOTE_USAGE.contains("!add quote <name> <url>"));
-        assert!(QUOTE_USAGE.contains("attachment"));
+    fn usage_text_uses_the_configured_prefix() {
+        let usage = quote_usage("?");
+        assert!(usage.contains("?add quote <name> <url>"));
+        assert!(usage.contains("?add quote <name>"));
+        assert!(!usage.contains("!add"));
+        assert!(usage.contains("attachment"));
+    }
+
+    #[test]
+    fn duplicate_replies_name_what_clashed() {
+        let wisdom = duplicate_message(Kind::Wisdom, "be excellent");
+        assert!(wisdom.contains("already"));
+        assert!(wisdom.contains("wisdom"));
+        // Wisdom duplicates are guild-scoped, so the reply must not claim the
+        // caller was the one who saved it.
+        assert!(!wisdom.contains("You already"));
+
+        let quote = duplicate_message(Kind::Quote, "pie");
+        assert!(quote.contains("`pie`"));
+        assert!(quote.contains("already exists"));
     }
 
     #[test]

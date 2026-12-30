@@ -15,6 +15,17 @@ use crate::{
     ids::DbId,
 };
 
+/// The success reply for a removal: `Removed wisdom #3: <phrase>` when the
+/// entry came from the numbered list, `Removed wisdom: <phrase>` when it was
+/// named directly.
+#[must_use]
+fn removal_message(kind: Kind, number: Option<u32>, entry: &str) -> String {
+    match number {
+        Some(number) => format!("Removed {} #{number}: {entry}", kind.name()),
+        None => format!("Removed {}: {entry}", kind.name()),
+    }
+}
+
 /// Handles the `!remove` command with typed arguments.
 pub async fn handle(
     ctx: &BotContext,
@@ -25,9 +36,11 @@ pub async fn handle(
 ) -> Result<()> {
     match args {
         RemoveArgs::Wisdom { phrase } => {
-            handle_wisdom(ctx, fluxer, message, guild_id, &phrase).await
+            handle_wisdom(ctx, fluxer, message, guild_id, &phrase, None).await
         }
-        RemoveArgs::Quote { name } => handle_quote(ctx, fluxer, message, guild_id, &name).await,
+        RemoveArgs::Quote { name } => {
+            handle_quote(ctx, fluxer, message, guild_id, &name, None).await
+        }
         RemoveArgs::List { kind } => handle_list(ctx, fluxer, message, guild_id, kind).await,
         RemoveArgs::WisdomByNumber { number } => {
             handle_remove_by_number(ctx, fluxer, message, guild_id, Kind::Wisdom, number).await
@@ -37,9 +50,11 @@ pub async fn handle(
         }
         RemoveArgs::Unknown { kind } => {
             let msg = if kind.is_empty() {
-                "Usage: `!remove wisdom <phrase>` or `!remove quote <name>`. \
-                 Run `!remove wisdom` / `!remove quote` with no name for a numbered list."
-                    .to_string()
+                format!(
+                    "Usage: `{p}remove wisdom <phrase>` or `{p}remove quote <name>`. \
+                     Run `{p}remove wisdom` / `{p}remove quote` with no name for a numbered list.",
+                    p = ctx.config.prefix
+                )
             } else {
                 format!("Unknown kind: `{kind}`. Available kinds: `wisdom`, `quote`.")
             };
@@ -61,20 +76,21 @@ async fn handle_list(
 ) -> Result<()> {
     let entries = fetch_own_entries(ctx, guild_id, message.author.load().id, kind).await?;
     if entries.is_empty() {
-        let msg = format!("You have no {}s in this server.", kind.name());
+        let msg = listing::empty_listing_message(kind.name());
         crate::error::fluxer(message.reply(fluxer, msg).await)?;
         return Ok(());
     }
 
-    let messages = listing::chunk_listings(kind.name(), &entries);
+    let messages = listing::chunk_listings(&ctx.config.prefix, kind.name(), &entries);
     let author_id = message.author.load().id;
     match crate::commands::dm::send_listing(fluxer, author_id, &messages).await {
         Some(_) => {
             // Delivered privately; confirm in the guild without leaking the list.
             let msg = format!(
-                "Sent your numbered {} list by DM. Remove one with `!remove {} <number>`.",
+                "Sent your numbered {} list by DM. Remove one with `{p}remove {} <number>`.",
                 kind.name(),
-                kind.name()
+                kind.name(),
+                p = ctx.config.prefix
             );
             crate::error::fluxer(message.reply(fluxer, msg).await)?;
         }
@@ -105,9 +121,11 @@ async fn handle_remove_by_number(
     number: u32,
 ) -> Result<()> {
     let entries = fetch_own_entries(ctx, guild_id, message.author.load().id, kind).await?;
-    let index = usize::try_from(number).expect("u32 fits usize");
-    let Some(entry) = entries.get(index) else {
-        let msg = listing::stale_number_message(kind.name(), number, entries.len());
+    // `number` is a 1-based listing number (the parser only yields 1..=999);
+    // convert it to the 0-based index into the fetched ordering.
+    let Some(entry) = listing::number_to_index(number).and_then(|index| entries.get(index)) else {
+        let msg =
+            listing::stale_number_message(&ctx.config.prefix, kind.name(), number, entries.len());
         crate::error::fluxer(message.reply(fluxer, msg).await)?;
         return Ok(());
     };
@@ -116,8 +134,8 @@ async fn handle_remove_by_number(
     // (and correct a wrong number before it is too late — the delete below
     // only happens for the entry that actually matched).
     match kind {
-        Kind::Wisdom => handle_wisdom(ctx, fluxer, message, guild_id, entry).await,
-        Kind::Quote => handle_quote(ctx, fluxer, message, guild_id, entry).await,
+        Kind::Wisdom => handle_wisdom(ctx, fluxer, message, guild_id, entry, Some(number)).await,
+        Kind::Quote => handle_quote(ctx, fluxer, message, guild_id, entry, Some(number)).await,
     }
 }
 
@@ -144,6 +162,7 @@ async fn handle_wisdom(
     message: &CachedMessage,
     guild_id: Id<GuildMarker>,
     phrase: &str,
+    number: Option<u32>,
 ) -> Result<()> {
     let author_id = DbId::new(message.author.load().id).as_i64();
 
@@ -184,7 +203,7 @@ async fn handle_wisdom(
 
     crate::error::fluxer(
         message
-            .reply(fluxer, format!("Removed wisdom: {phrase}"))
+            .reply(fluxer, removal_message(Kind::Wisdom, number, phrase))
             .await,
     )?;
     Ok(())
@@ -196,6 +215,7 @@ async fn handle_quote(
     message: &CachedMessage,
     guild_id: Id<GuildMarker>,
     name: &str,
+    number: Option<u32>,
 ) -> Result<()> {
     let author_id = DbId::new(message.author.load().id).as_i64();
 
@@ -235,8 +255,37 @@ async fn handle_quote(
 
     crate::error::fluxer(
         message
-            .reply(fluxer, format!("Removed quote: {name}"))
+            .reply(fluxer, removal_message(Kind::Quote, number, name))
             .await,
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numbered_removal_names_the_entry() {
+        assert_eq!(
+            removal_message(Kind::Wisdom, Some(3), "be excellent to each other"),
+            "Removed wisdom #3: be excellent to each other"
+        );
+        assert_eq!(
+            removal_message(Kind::Quote, Some(2), "pie"),
+            "Removed quote #2: pie"
+        );
+    }
+
+    #[test]
+    fn named_removal_keeps_the_direct_form() {
+        assert_eq!(
+            removal_message(Kind::Wisdom, None, "be excellent"),
+            "Removed wisdom: be excellent"
+        );
+        assert_eq!(
+            removal_message(Kind::Quote, None, "pie"),
+            "Removed quote: pie"
+        );
+    }
 }
