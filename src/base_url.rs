@@ -19,24 +19,34 @@ pub struct BaseUrl(String);
 impl BaseUrl {
     /// Parses and normalizes an instance root URL.
     ///
+    /// A URL with a path prefix (e.g. `https://host/fluxer`) is accepted: the
+    /// link builders append `/channels/...` and `/media/...` to it. Query
+    /// strings and fragments are rejected, because appending a path to
+    /// `https://host?x=1` produces `https://host?x=1/channels/...`, which is
+    /// not the intended link. Credentials are rejected so they are never
+    /// carried into generated links.
+    ///
     /// # Errors
     ///
-    /// Returns [`BaseUrlError`] when the input is not a valid
-    /// `http(s)` URL with a host.
+    /// Returns [`BaseUrlError`] when the input is not a valid `http(s)` URL
+    /// with a host, or when it carries credentials, a query, or a fragment.
     pub fn parse(input: &str) -> Result<Self, BaseUrlError> {
         let trimmed = input.trim().trim_end_matches('/');
         if trimmed.is_empty() {
-            return Err(BaseUrlError(input.to_string()));
+            return Err(BaseUrlError::Invalid);
         }
 
         // `Url` rejects non-hierarchical URLs and anything without a host;
         // the scheme check narrows to http(s).
-        let url = reqwest::Url::parse(trimmed).map_err(|_| BaseUrlError(input.to_string()))?;
+        let url = reqwest::Url::parse(trimmed).map_err(|_| BaseUrlError::Invalid)?;
         if !matches!(url.scheme(), "http" | "https") {
-            return Err(BaseUrlError(input.to_string()));
+            return Err(BaseUrlError::Invalid);
         }
         if !url.username().is_empty() || url.password().is_some() {
-            return Err(BaseUrlError(input.to_string()));
+            return Err(BaseUrlError::Credentials);
+        }
+        if url.query().is_some() || url.fragment().is_some() {
+            return Err(BaseUrlError::QueryOrFragment);
         }
 
         Ok(Self(url.as_str().trim_end_matches('/').to_string()))
@@ -85,9 +95,22 @@ impl fmt::Display for BaseUrl {
 }
 
 /// The error returned when an instance root URL cannot be parsed.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("invalid instance root URL: {0:?}")]
-pub struct BaseUrlError(String);
+///
+/// Deliberately carries no copy of the input: this error is logged at startup
+/// and a typo'd URL may embed credentials (`user:pw@host`), which must not end
+/// up in the logs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum BaseUrlError {
+    /// Not a valid `http(s)` URL with a host.
+    #[error("invalid instance root URL: expected http(s) URL with a host")]
+    Invalid,
+    /// The URL embedded a username or password.
+    #[error("invalid instance root URL: credentials are not allowed")]
+    Credentials,
+    /// The URL carried a query string or fragment.
+    #[error("invalid instance root URL: query string and fragment are not allowed")]
+    QueryOrFragment,
+}
 
 #[cfg(test)]
 mod tests {
@@ -99,7 +122,7 @@ mod tests {
         user::PartialUser,
     };
 
-    use super::BaseUrl;
+    use super::{BaseUrl, BaseUrlError};
 
     fn base() -> BaseUrl {
         BaseUrl::parse("https://fluxer.example").unwrap()
@@ -124,6 +147,46 @@ mod tests {
         assert!(BaseUrl::parse("fluxer.example").is_err());
         assert!(BaseUrl::parse("ftp://fluxer.example").is_err());
         assert!(BaseUrl::parse("https://user:pw@fluxer.example").is_err());
+    }
+
+    #[test]
+    fn rejects_credentials_without_echoing_them() {
+        let err = BaseUrl::parse("https://user:hunter2@fluxer.example").unwrap_err();
+        assert_eq!(err, BaseUrlError::Credentials);
+        let rendered = err.to_string();
+        assert!(!rendered.contains("hunter2"), "{rendered}");
+        assert!(!rendered.contains("user"), "{rendered}");
+
+        assert_eq!(
+            BaseUrl::parse("https://user@fluxer.example"),
+            Err(BaseUrlError::Credentials)
+        );
+    }
+
+    #[test]
+    fn rejects_query_and_fragment() {
+        assert_eq!(
+            BaseUrl::parse("https://fluxer.example?x=1"),
+            Err(BaseUrlError::QueryOrFragment)
+        );
+        assert_eq!(
+            BaseUrl::parse("https://fluxer.example/#top"),
+            Err(BaseUrlError::QueryOrFragment)
+        );
+        assert_eq!(
+            BaseUrl::parse("https://fluxer.example/fluxer?x=1#top"),
+            Err(BaseUrlError::QueryOrFragment)
+        );
+    }
+
+    #[test]
+    fn accepts_a_path_prefix() {
+        assert_eq!(
+            BaseUrl::parse("https://fluxer.example/fluxer/")
+                .unwrap()
+                .as_str(),
+            "https://fluxer.example/fluxer"
+        );
     }
 
     #[test]
