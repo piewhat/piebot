@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use fluxer_neptunium::{
     model::{
+        guild::permissions::Permissions,
         id::{
             Id,
             marker::{ChannelMarker, GuildMarker, MessageMarker, UserMarker},
@@ -67,11 +68,11 @@ impl Services {
     }
 }
 
-/// A cached admin-check result with a TTL.
+/// A cached permission-check result with a TTL.
 #[derive(Debug, Clone, Copy)]
 pub struct AdminCheck {
-    /// Whether the user is an administrator.
-    pub is_admin: bool,
+    /// The user's effective guild permissions.
+    pub permissions: Permissions,
     /// When the result expires.
     pub expires: Instant,
 }
@@ -79,9 +80,9 @@ pub struct AdminCheck {
 impl AdminCheck {
     /// Creates a new cached result with the given TTL.
     #[must_use]
-    pub fn new(is_admin: bool, ttl: Duration) -> Self {
+    pub fn new(permissions: Permissions, ttl: Duration) -> Self {
         Self {
-            is_admin,
+            permissions,
             expires: Instant::now() + ttl,
         }
     }
@@ -132,23 +133,25 @@ impl BotContext {
         }
     }
 
-    /// Whether the user may manage other members' wisdom: either the
-    /// guild owner or a member with the ADMINISTRATOR permission.
+    /// The user's effective guild permissions: all permissions for the guild
+    /// owner, otherwise the union of the permissions of the roles the member
+    /// holds plus the guild's managed `@everyone` role.
     ///
-    /// Results are cached for a short TTL to avoid repeated HTTP calls.
-    pub async fn is_administrator(
+    /// Results are cached for a short TTL to avoid repeated HTTP calls. Fails
+    /// closed: if the member or role lookup fails, the user has no permissions.
+    async fn effective_permissions(
         &self,
         fluxer: &Context,
         guild_id: Id<GuildMarker>,
         user_id: Id<UserMarker>,
-    ) -> bool {
+    ) -> Permissions {
         let key = (guild_id, user_id);
 
         // Check the cache first.
         if let Some(cached) = self.services.admin_cache.get(&key)
             && cached.is_fresh()
         {
-            return cached.is_admin;
+            return cached.permissions;
         }
 
         // The guild owner may always manage entries.
@@ -160,15 +163,15 @@ impl BotContext {
             .is_ok_and(|guild| guild.owner_id == user_id);
 
         if is_owner {
-            self.services
-                .admin_cache
-                .insert(key, AdminCheck::new(true, Duration::from_secs(300)));
-            return true;
+            self.services.admin_cache.insert(
+                key,
+                AdminCheck::new(Permissions::all(), Duration::from_secs(300)),
+            );
+            return Permissions::all();
         }
 
         // Fall back to a permission check via the guild member and role endpoints.
         use fluxer_neptunium::http::endpoints::guild::{GetGuildMember, ListGuildRoles};
-        use fluxer_neptunium::model::guild::permissions::Permissions;
 
         let (Ok(member), Ok(roles)) = tokio::join!(
             fluxer
@@ -178,7 +181,7 @@ impl BotContext {
                 .get_http_client()
                 .execute(ListGuildRoles { guild_id }),
         ) else {
-            return false;
+            return Permissions::empty();
         };
 
         // Guild members list @everyone implicitly; the managed-everyone role
@@ -190,12 +193,37 @@ impl BotContext {
                 perms |= role.permissions;
             }
         }
-        let is_admin = perms.contains(Permissions::ADMINISTRATOR);
 
         self.services
             .admin_cache
-            .insert(key, AdminCheck::new(is_admin, Duration::from_secs(300)));
-        is_admin
+            .insert(key, AdminCheck::new(perms, Duration::from_secs(300)));
+        perms
+    }
+
+    /// Whether the user may manage other members' wisdom: either the
+    /// guild owner or a member with the ADMINISTRATOR permission.
+    pub async fn is_administrator(
+        &self,
+        fluxer: &Context,
+        guild_id: Id<GuildMarker>,
+        user_id: Id<UserMarker>,
+    ) -> bool {
+        self.effective_permissions(fluxer, guild_id, user_id)
+            .await
+            .contains(Permissions::ADMINISTRATOR)
+    }
+
+    /// Whether the user may delete other members' messages (`!clear`): the
+    /// guild owner, an administrator, or a member with the MANAGE_MESSAGES
+    /// permission.
+    pub async fn can_manage_messages(
+        &self,
+        fluxer: &Context,
+        guild_id: Id<GuildMarker>,
+        user_id: Id<UserMarker>,
+    ) -> bool {
+        let perms = self.effective_permissions(fluxer, guild_id, user_id).await;
+        perms.contains(Permissions::ADMINISTRATOR) || perms.contains(Permissions::MANAGE_MESSAGES)
     }
 }
 

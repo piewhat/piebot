@@ -20,6 +20,8 @@ pub enum Command {
     Add(AddArgs),
     /// `!remove wisdom <phrase>` or `!remove quote <name>`
     Remove(RemoveArgs),
+    /// `!clear <n>`
+    Clear(ClearArgs),
     /// `!join [voice channel]`
     Join(JoinArgs),
     /// `!leave`
@@ -88,6 +90,26 @@ pub enum RemoveArgs {
     QuoteByNumber { number: u32 },
     /// An unknown subcommand (e.g. `!remove foobar`).
     Unknown { kind: String },
+}
+
+/// The inclusive upper bound of `!clear <n>`: the API rejects bulk deletes of
+/// more than 100 messages (`CannotDeleteMoreThan100Messages`) and a message
+/// page holds at most 100 messages, so 100 is both the natural and the
+/// maximally cheap bound for a single `!clear`.
+pub const MAX_CLEAR_COUNT: u8 = 100;
+
+/// Typed arguments for the `!clear` command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClearArgs {
+    /// `!clear <n>`: delete the last `n` messages (`1..=MAX_CLEAR_COUNT`).
+    Count { count: u8 },
+    /// `!clear` with no count.
+    Missing,
+    /// `!clear <token>` where the token is not a whole number (e.g. `!clear all`).
+    NotANumber { token: String },
+    /// `!clear <n>` where `n` is outside `1..=MAX_CLEAR_COUNT` (including
+    /// values too large to parse). The raw token is kept for the error message.
+    OutOfRange { token: String },
 }
 
 /// Typed arguments for the `!join` command.
@@ -187,6 +209,17 @@ pub const COMMANDS: &[CommandInfo] = &[
                   the current ordered list, so list again if entries changed.",
     },
     CommandInfo {
+        name: "clear",
+        description: "Delete the last few messages in this channel.",
+        usage: "!clear <n>",
+        details: "Deletes the last `n` messages in the current channel (most recent \
+                  first), where `n` is between 1 and 100. Requires the Manage Messages \
+                  permission or administrator. The `!clear` command message itself is kept \
+                  so the summary can reply to it, and messages that cannot be deleted \
+                  (e.g. system messages) are skipped.\n\
+                  Example: `!clear 20`",
+    },
+    CommandInfo {
         name: "join",
         description: "Join one of the server's voice channels.",
         usage: "!join [#voice-channel] or !join <voice-channel-id>",
@@ -261,6 +294,7 @@ pub fn parse(input: &str) -> Command {
         }),
         "add" => Command::Add(parse_add_args(args)),
         "remove" => Command::Remove(parse_remove_args(args)),
+        "clear" => Command::Clear(parse_clear_args(args)),
         "join" => Command::Join(JoinArgs {
             target: args.next().map(str::to_string),
         }),
@@ -347,6 +381,35 @@ fn parse_remove_args(mut args: Args<'_>) -> RemoveArgs {
             }
         }
         _ => RemoveArgs::Unknown { kind },
+    }
+}
+
+fn parse_clear_args(mut args: Args<'_>) -> ClearArgs {
+    let Some(token) = args.next() else {
+        return ClearArgs::Missing;
+    };
+    // Only a purely-digit token is a count: anything else (`all`, `-3`, `5x`)
+    // is reported back to the caller as not a number.
+    if !token.bytes().all(|b| b.is_ascii_digit()) {
+        return ClearArgs::NotANumber {
+            token: token.to_string(),
+        };
+    }
+    let Ok(count) = token.parse::<u64>() else {
+        // Digits too long for a `u64`: a number, but certainly out of range.
+        return ClearArgs::OutOfRange {
+            token: token.to_string(),
+        };
+    };
+    if (1..=u64::from(MAX_CLEAR_COUNT)).contains(&count) {
+        // The range check guarantees the value fits in a `u8`.
+        ClearArgs::Count {
+            count: u8::try_from(count).expect("clear count is at most MAX_CLEAR_COUNT (100)"),
+        }
+    } else {
+        ClearArgs::OutOfRange {
+            token: token.to_string(),
+        }
     }
 }
 
@@ -583,6 +646,74 @@ mod tests {
     }
 
     #[test]
+    fn parses_clear() {
+        assert_eq!(
+            parse("clear 5"),
+            Command::Clear(ClearArgs::Count { count: 5 })
+        );
+        // The bounds of the accepted range are inclusive.
+        assert_eq!(
+            parse("clear 1"),
+            Command::Clear(ClearArgs::Count { count: 1 })
+        );
+        assert_eq!(
+            parse("clear 100"),
+            Command::Clear(ClearArgs::Count { count: 100 })
+        );
+        // No count: the handler replies with usage help.
+        assert_eq!(parse("clear"), Command::Clear(ClearArgs::Missing));
+        // Non-numeric arguments are rejected with a clear user-facing message.
+        assert_eq!(
+            parse("clear all"),
+            Command::Clear(ClearArgs::NotANumber {
+                token: "all".to_string()
+            })
+        );
+        assert_eq!(
+            parse("clear -3"),
+            Command::Clear(ClearArgs::NotANumber {
+                token: "-3".to_string()
+            })
+        );
+        assert_eq!(
+            parse("clear 5x"),
+            Command::Clear(ClearArgs::NotANumber {
+                token: "5x".to_string()
+            })
+        );
+        // Out-of-range counts are reported as such, not as non-numbers.
+        assert_eq!(
+            parse("clear 0"),
+            Command::Clear(ClearArgs::OutOfRange {
+                token: "0".to_string()
+            })
+        );
+        assert_eq!(
+            parse("clear 101"),
+            Command::Clear(ClearArgs::OutOfRange {
+                token: "101".to_string()
+            })
+        );
+        // Digits too large for any integer type are still "out of range".
+        assert_eq!(
+            parse("clear 99999999999999999999999999"),
+            Command::Clear(ClearArgs::OutOfRange {
+                token: "99999999999999999999999999".to_string()
+            })
+        );
+        // Trailing junk is ignored (only the first token is the count).
+        assert_eq!(
+            parse("clear 5 now"),
+            Command::Clear(ClearArgs::Count { count: 5 })
+        );
+        // Leading zeros are still a number (numeric, not textual, comparison).
+        assert_eq!(
+            parse("clear 005"),
+            Command::Clear(ClearArgs::Count { count: 5 })
+        );
+    }
+
+    #[test]
     fn parses_join() {
         assert_eq!(parse("join"), Command::Join(JoinArgs { target: None }));
         assert_eq!(
@@ -651,6 +782,7 @@ mod tests {
         assert!(names.contains(&"wisdom"));
         assert!(names.contains(&"add"));
         assert!(names.contains(&"remove"));
+        assert!(names.contains(&"clear"));
         assert!(names.contains(&"join"));
         assert!(names.contains(&"leave"));
         assert!(names.contains(&"play"));

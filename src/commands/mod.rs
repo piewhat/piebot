@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 mod add;
+mod clear;
 mod dm;
 mod help;
 mod image;
@@ -184,6 +185,9 @@ impl Handler {
             }
             parse::Command::Remove(args) => {
                 remove::handle(self.ctx.as_ref(), fluxer, message, guild_id, args).await
+            }
+            parse::Command::Clear(args) => {
+                clear::handle(self.ctx.as_ref(), fluxer, message, guild_id, args).await
             }
             parse::Command::Join(args) => {
                 voice::handle_join(self.ctx.as_ref(), fluxer, message, guild_id, args.target).await
