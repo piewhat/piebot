@@ -18,9 +18,23 @@
 //! lists it. `!leave` asks the supervisor to disconnect from the guild's voice
 //! channel.
 //!
+//! **Voice-presence rule.** `!play` requires the caller to be in *a* voice
+//! channel (the bot joins or moves to them). Every other voice command
+//! (`!skip`, `!stop`, `!leave`, `!pause`, `!resume`, `!restart`, `!prev`,
+//! `!volume`, `!queue`) requires the caller to be in the **same** voice channel
+//! as the bot's live session ([`crate::voice::same_voice_channel`], via
+//! [`control_gate`]); when the bot is not connected the session's "Not
+//! connected to voice in this server." answer is kept. `!join <target>`
+//! requires the caller to be in that target channel ([`join_target_gate`]);
+//! no-argument `!join` already resolves to the caller's own channel. There is
+//! no admin or permission bypass: the rule is purely voice-channel presence.
+//!
 //! [`handle_reaction_add`] is the reaction-side handler for the now-playing
 //! controls: it forwards a tap to the guild actor (which owns the voice state)
-//! and clears the user's reaction afterwards.
+//! and clears the user's reaction afterwards. The reactor must be in the
+//! bot's current voice channel ([`crate::voice::same_voice_channel`], checked
+//! in the actor where the bot's channel is known); a tap from elsewhere is
+//! ignored silently, and its reaction is left in place.
 
 use fluxer_neptunium::{
     cache::CachedMessage,
@@ -29,7 +43,7 @@ use fluxer_neptunium::{
         channel::ChannelType,
         id::{
             Id,
-            marker::{ChannelMarker, GuildMarker},
+            marker::{ChannelMarker, GuildMarker, UserMarker},
         },
     },
     prelude::*,
@@ -165,6 +179,15 @@ pub async fn handle_join(
         return Ok(());
     }
 
+    // The presence gate: the caller must be in the channel they ask the bot
+    // to join (no-arg `!join` already resolved to the caller's channel, so
+    // this only ever refuses an explicit target the caller is not in).
+    let caller = caller_channel(ctx, user_id, guild_id);
+    if let Err(msg) = join_target_gate(caller, channel_id, &ctx.config.prefix) {
+        crate::error::fluxer(message.reply(fluxer, msg).await)?;
+        return Ok(());
+    }
+
     let reply = ctx
         .services
         .voice
@@ -181,9 +204,92 @@ pub async fn handle_leave(
     message: &CachedMessage,
     guild_id: Id<GuildMarker>,
 ) -> Result<()> {
+    if refused_by_presence_gate(ctx, fluxer, message, guild_id, "leave").await? {
+        return Ok(());
+    }
     let reply = ctx.services.voice.leave(guild_id).await;
     crate::error::fluxer(message.reply(fluxer, reply).await)?;
     Ok(())
+}
+
+/// The caller's current voice channel in `guild_id`, if any.
+fn caller_channel(
+    ctx: &BotContext,
+    user_id: Id<UserMarker>,
+    guild_id: Id<GuildMarker>,
+) -> Option<Id<ChannelMarker>> {
+    ctx.services
+        .voice_states
+        .channel_of(user_id)
+        .filter(|location| location.guild_id == guild_id)
+        .map(|location| location.channel_id)
+}
+
+/// The voice-presence gate for a playback-control command (`!skip`, `!stop`,
+/// `!leave`, `!pause`, `!resume`, `!restart`, `!prev`, `!volume`, `!queue`):
+/// when the bot has a live session, the caller must be in the bot's voice
+/// channel (the same rule the reactions use, via
+/// [`crate::voice::same_voice_channel`]). There is no admin or permission
+/// bypass.
+///
+/// `bot_channel` is `None` when there is no live session: the command is let
+/// through so the session itself answers "Not connected to voice in this
+/// server." (and `!leave` can still cancel a pending join). Pure, so the
+/// decision and its prefix-aware message are unit-testable.
+fn control_gate(
+    caller_channel: Option<Id<ChannelMarker>>,
+    bot_channel: Option<Id<ChannelMarker>>,
+    command: &str,
+    prefix: &str,
+) -> std::result::Result<(), String> {
+    let Some(bot_channel) = bot_channel else {
+        return Ok(());
+    };
+    if crate::voice::same_voice_channel(caller_channel, Some(bot_channel)) {
+        return Ok(());
+    }
+    Err(format!(
+        "You need to be in the same voice channel as me to use `{prefix}{command}`."
+    ))
+}
+
+/// Runs [`control_gate`] for a playback-control command, looking up the
+/// caller's and the bot's voice channels. On refusal it replies and returns
+/// `true` (the command is done); `false` means the command should proceed.
+async fn refused_by_presence_gate(
+    ctx: &BotContext,
+    fluxer: &Context,
+    message: &CachedMessage,
+    guild_id: Id<GuildMarker>,
+    command: &str,
+) -> Result<bool> {
+    let user_id = message.author.load().id;
+    let bot_channel = ctx.services.voice.current_channel(guild_id).await;
+    let caller = caller_channel(ctx, user_id, guild_id);
+    match control_gate(caller, bot_channel, command, &ctx.config.prefix) {
+        Ok(()) => Ok(false),
+        Err(msg) => {
+            crate::error::fluxer(message.reply(fluxer, msg).await)?;
+            Ok(true)
+        }
+    }
+}
+
+/// Whether the caller may ask the bot to join `target_channel` with
+/// `!join <target>`: they must be in that channel themselves (no-argument
+/// `!join` already joins the caller's channel). Pure; the error is
+/// prefix-aware.
+fn join_target_gate(
+    caller_channel: Option<Id<ChannelMarker>>,
+    target_channel: Id<ChannelMarker>,
+    prefix: &str,
+) -> std::result::Result<(), String> {
+    if caller_channel == Some(target_channel) {
+        return Ok(());
+    }
+    Err(format!(
+        "You need to be in <#{target_channel}> yourself before I join it — join that channel, then run `{prefix}join` again."
+    ))
 }
 
 /// Resolves the voice channel a `!play` should use for its caller: the caller's
@@ -260,6 +366,9 @@ pub async fn handle_skip(
     message: &CachedMessage,
     guild_id: Id<GuildMarker>,
 ) -> Result<()> {
+    if refused_by_presence_gate(ctx, fluxer, message, guild_id, "skip").await? {
+        return Ok(());
+    }
     let reply = ctx.services.voice.skip(guild_id, &ctx.config.prefix).await;
     crate::error::fluxer(message.reply(fluxer, reply).await)?;
     Ok(())
@@ -272,6 +381,9 @@ pub async fn handle_stop(
     message: &CachedMessage,
     guild_id: Id<GuildMarker>,
 ) -> Result<()> {
+    if refused_by_presence_gate(ctx, fluxer, message, guild_id, "stop").await? {
+        return Ok(());
+    }
     let reply = ctx.services.voice.stop(guild_id, &ctx.config.prefix).await;
     crate::error::fluxer(message.reply(fluxer, reply).await)?;
     Ok(())
@@ -284,6 +396,9 @@ pub async fn handle_queue(
     message: &CachedMessage,
     guild_id: Id<GuildMarker>,
 ) -> Result<()> {
+    if refused_by_presence_gate(ctx, fluxer, message, guild_id, "queue").await? {
+        return Ok(());
+    }
     let reply = ctx.services.voice.queue(guild_id, &ctx.config.prefix).await;
     crate::error::fluxer(message.reply(fluxer, reply).await)?;
     Ok(())
@@ -296,6 +411,9 @@ pub async fn handle_pause(
     message: &CachedMessage,
     guild_id: Id<GuildMarker>,
 ) -> Result<()> {
+    if refused_by_presence_gate(ctx, fluxer, message, guild_id, "pause").await? {
+        return Ok(());
+    }
     let reply = ctx.services.voice.pause(guild_id, &ctx.config.prefix).await;
     crate::error::fluxer(message.reply(fluxer, reply).await)?;
     Ok(())
@@ -308,6 +426,9 @@ pub async fn handle_resume(
     message: &CachedMessage,
     guild_id: Id<GuildMarker>,
 ) -> Result<()> {
+    if refused_by_presence_gate(ctx, fluxer, message, guild_id, "resume").await? {
+        return Ok(());
+    }
     let reply = ctx
         .services
         .voice
@@ -324,6 +445,9 @@ pub async fn handle_restart(
     message: &CachedMessage,
     guild_id: Id<GuildMarker>,
 ) -> Result<()> {
+    if refused_by_presence_gate(ctx, fluxer, message, guild_id, "restart").await? {
+        return Ok(());
+    }
     let reply = ctx
         .services
         .voice
@@ -340,6 +464,9 @@ pub async fn handle_prev(
     message: &CachedMessage,
     guild_id: Id<GuildMarker>,
 ) -> Result<()> {
+    if refused_by_presence_gate(ctx, fluxer, message, guild_id, "prev").await? {
+        return Ok(());
+    }
     let reply = ctx.services.voice.prev(guild_id, &ctx.config.prefix).await;
     crate::error::fluxer(message.reply(fluxer, reply).await)?;
     Ok(())
@@ -356,6 +483,9 @@ pub async fn handle_volume(
     use crate::commands::parse::VolumeArgs;
     use crate::voice::VolumeRequest;
 
+    if refused_by_presence_gate(ctx, fluxer, message, guild_id, "volume").await? {
+        return Ok(());
+    }
     let prefix = &ctx.config.prefix;
     let (request, early_reply) = match args {
         VolumeArgs::Show => (VolumeRequest::Show, None),
@@ -418,6 +548,7 @@ pub async fn handle_reaction_add(
             event.message_id,
             event.channel_id,
             event.user_id,
+            caller_channel(app, event.user_id, guild_id),
             event.emoji.clone(),
         )
         .await;
@@ -438,12 +569,79 @@ pub async fn handle_reaction_add(
 
 #[cfg(test)]
 mod tests {
-    use super::{format_channel_names, play_channel_for};
+    use super::{control_gate, format_channel_names, join_target_gate, play_channel_for};
+    use crate::voice::same_voice_channel;
     use crate::voice::voice_states::VoiceLocation;
     use fluxer_neptunium::model::id::{
         Id,
         marker::{ChannelMarker, GuildMarker},
     };
+
+    fn channel(id: u64) -> Id<ChannelMarker> {
+        Id::<ChannelMarker>::new(id)
+    }
+
+    #[test]
+    fn control_gate_allows_the_bots_voice_channel() {
+        assert_eq!(
+            control_gate(Some(channel(9)), Some(channel(9)), "skip", "!"),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn control_gate_refuses_another_voice_channel() {
+        let denied = control_gate(Some(channel(8)), Some(channel(9)), "skip", "!")
+            .expect_err("must refuse another channel");
+        assert!(denied.contains("same voice channel as me"), "{denied}");
+        assert!(
+            denied.contains("`!skip`"),
+            "error should be prefix-aware: {denied}"
+        );
+    }
+
+    #[test]
+    fn control_gate_refuses_a_caller_not_in_voice() {
+        let denied = control_gate(None, Some(channel(9)), "volume", "?")
+            .expect_err("must refuse a caller not in voice");
+        assert!(
+            denied.contains("`?volume`"),
+            "error should be prefix-aware: {denied}"
+        );
+    }
+
+    #[test]
+    fn control_gate_defers_when_the_bot_has_no_session() {
+        // No live session: the session answers "Not connected to voice in this
+        // server." itself (and `!leave` can still cancel a pending join).
+        assert_eq!(control_gate(Some(channel(9)), None, "skip", "!"), Ok(()));
+        assert_eq!(control_gate(None, None, "leave", "!"), Ok(()));
+    }
+
+    #[test]
+    fn join_target_gate_requires_the_caller_to_be_in_the_target() {
+        assert_eq!(join_target_gate(Some(channel(9)), channel(9), "!"), Ok(()));
+        let denied = join_target_gate(Some(channel(8)), channel(9), "!")
+            .expect_err("must refuse a different channel");
+        assert!(denied.contains("<#9>"), "{denied}");
+        assert!(denied.contains("`!join`"), "prefix-aware: {denied}");
+        // Not in voice at all: also refused for an explicit target.
+        assert!(join_target_gate(None, channel(9), "!").is_err());
+    }
+
+    #[test]
+    fn the_reaction_and_command_gates_share_one_rule() {
+        // The reaction gate in the actor and the command gate here are the
+        // same predicate: same channel in, anything else out.
+        assert!(same_voice_channel(Some(channel(9)), Some(channel(9))));
+        assert!(!same_voice_channel(Some(channel(8)), Some(channel(9))));
+        assert!(!same_voice_channel(None, Some(channel(9))));
+        assert!(!same_voice_channel(Some(channel(9)), None));
+        assert!(!same_voice_channel(None, None));
+        // A missing bot channel lets the command through (so the session can
+        // answer "not connected"); a reaction has nothing to act on either way.
+        assert_eq!(control_gate(Some(channel(9)), None, "queue", "!"), Ok(()));
+    }
 
     #[test]
     fn formats_channel_names_escaped_and_comma_separated() {

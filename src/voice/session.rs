@@ -266,6 +266,14 @@ enum GuildCommand {
     Play(MusicRequest),
     /// `!playlist play <name>`: queue the saved tracks, start if idle.
     PlayTracks(PlayTracksRequest),
+    /// Which voice channel this guild's live session is in, if any. Used by
+    /// the voice-presence gate to compare a caller's (or reactor's) channel
+    /// against the bot's without keeping a second source of truth.
+    CurrentChannel {
+        /// Answers with the live session's channel, or `None` when the guild
+        /// has no live session (never connected, or left).
+        reply: oneshot::Sender<Option<Id<ChannelMarker>>>,
+    },
     /// `!playlist save <name>`: snapshot the queue (now-playing first, then
     /// pending) so the command can store it.
     QueueSnapshot {
@@ -368,6 +376,12 @@ enum GuildCommand {
     /// emoji to a control action, and performs it. `user_id` is needed to
     /// clear the user's reaction afterwards; the handler on the reaction side
     /// clears it once the actor has acted (or ignores it meanwhile).
+    ///
+    /// `reactor_channel` is the reactor's current voice channel in this guild
+    /// (looked up by the reaction handler from the voice-state registry): the
+    /// reactor must be in the bot's live voice channel for the control to act
+    /// ([`same_voice_channel`]). A reactor elsewhere (or not in voice) is
+    /// ignored silently.
     ReactionControl {
         /// The message the reaction was added to.
         message_id: Id<MessageMarker>,
@@ -375,6 +389,8 @@ enum GuildCommand {
         channel_id: Id<ChannelMarker>,
         /// The user who reacted (guaranteed not the bot).
         user_id: Id<UserMarker>,
+        /// The reactor's current voice channel in this guild, if any.
+        reactor_channel: Option<Id<ChannelMarker>>,
         /// The reaction emoji as the gateway reported it.
         emoji: Emoji,
         /// Whether the actor accepted the reaction as its control surface, or
@@ -589,6 +605,29 @@ impl VoiceSessionManager {
         await_reply(reply_rx).await
     }
 
+    /// Asks the guild's actor which voice channel its live session is in.
+    ///
+    /// `None` when the guild has no live session (no actor, never joined, or
+    /// left — including a join that is still pending, which has no channel
+    /// yet). Used by the voice-presence gate (see `commands/voice.rs`): the
+    /// actor is the single source of truth for the bot's channel, so no
+    /// parallel map can drift. Bounded by [`REPLY_TIMEOUT`]; an actor that
+    /// does not answer in time is treated as "no live session".
+    pub async fn current_channel(&self, guild_id: Id<GuildMarker>) -> Option<Id<ChannelMarker>> {
+        let tx = self.existing_sender(guild_id)?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if tx
+            .send(GuildCommand::CurrentChannel { reply: reply_tx })
+            .is_err()
+        {
+            return None;
+        }
+        match tokio::time::timeout(REPLY_TIMEOUT, reply_rx).await {
+            Ok(Ok(channel)) => channel,
+            _ => None,
+        }
+    }
+
     /// Asks the supervisor for the current queue of `guild_id`: the track
     /// playing (or being prepared) first, then the pending tracks in queue
     /// order. Answers `None` when the guild has no live voice session or
@@ -659,6 +698,7 @@ impl VoiceSessionManager {
         message_id: Id<MessageMarker>,
         channel_id: Id<ChannelMarker>,
         user_id: Id<UserMarker>,
+        reactor_channel: Option<Id<ChannelMarker>>,
         emoji: Emoji,
     ) -> ReactionOutcome {
         let Some(tx) = self.existing_sender(guild_id) else {
@@ -670,6 +710,7 @@ impl VoiceSessionManager {
                 message_id,
                 channel_id,
                 user_id,
+                reactor_channel,
                 emoji,
                 reply: reply_tx,
             })
@@ -1050,6 +1091,12 @@ impl GuildState {
         self.session.is_some()
     }
 
+    /// The voice channel the live session is in, if any. `None` when there is
+    /// no live session, or when its grant arrived without a recorded channel.
+    fn session_channel(&self) -> Option<Id<ChannelMarker>> {
+        self.session.as_ref().and_then(|session| session.channel_id)
+    }
+
     /// Whether a join is waiting for its grant.
     fn is_joining(&self) -> bool {
         self.pending.is_some()
@@ -1313,6 +1360,9 @@ impl GuildActor {
                     self.handle_play(PendingPlay::Tracks(req)).await;
                     self.sync_now_playing().await;
                 }
+                GuildCommand::CurrentChannel { reply } => {
+                    let _ = reply.send(self.state.session_channel());
+                }
                 GuildCommand::QueueSnapshot { reply } => {
                     let _ = reply.send(self.handle_queue_snapshot());
                 }
@@ -1383,11 +1433,17 @@ impl GuildActor {
                     message_id,
                     channel_id,
                     user_id,
+                    reactor_channel,
                     emoji,
                     reply,
                 } => {
-                    let outcome =
-                        self.handle_reaction_control(message_id, channel_id, user_id, &emoji);
+                    let outcome = self.handle_reaction_control(
+                        message_id,
+                        channel_id,
+                        user_id,
+                        reactor_channel,
+                        &emoji,
+                    );
                     // Answer the reaction handler first so it can clear the
                     // user's tap without waiting on the now-playing edit.
                     let _ = reply.send(outcome);
@@ -1668,18 +1724,21 @@ impl GuildActor {
     }
 
     /// Picks the reaction control action: when the reaction is on the guild's
-    /// current now-playing message and the emoji is a control, performs the
+    /// current now-playing message, the emoji is a control, and the reactor is
+    /// in the bot's live voice channel ([`same_voice_channel`]), performs the
     /// same action as the equivalent prefix command (through the same handler
     /// functions, so `!pause` and ⏯ cannot drift apart) and reports `Handled`
     /// so the reaction handler clears the user's reaction.
     ///
-    /// `user_id` carries the reactor's id (logged today, no permission checks:
-    /// any user may drive playback, matching the prefix commands).
+    /// `user_id` carries the reactor's id (logged only; the presence rule has
+    /// no admin or permission bypass). A reactor outside the bot's channel is
+    /// ignored: `Ignored`, so the reaction is left in place.
     fn handle_reaction_control(
         &mut self,
         message_id: Id<MessageMarker>,
         channel_id: Id<ChannelMarker>,
         user_id: Id<UserMarker>,
+        reactor_channel: Option<Id<ChannelMarker>>,
         emoji: &Emoji,
     ) -> ReactionOutcome {
         let Some(action) = control_action_for(
@@ -1690,6 +1749,19 @@ impl GuildActor {
         ) else {
             return ReactionOutcome::Ignored;
         };
+        // The voice-presence gate: the reactor must be in the bot's live voice
+        // channel. A reaction from elsewhere is ignored silently (no reply, and
+        // the reaction is not cleared).
+        if !same_voice_channel(reactor_channel, self.state.session_channel()) {
+            debug!(
+                guild = %self.guild_id,
+                %user_id,
+                ?reactor_channel,
+                bot_channel = ?self.state.session_channel(),
+                "Ignored a now-playing reaction from outside the bot's voice channel"
+            );
+            return ReactionOutcome::Ignored;
+        }
         let prefix = self.state.prefix.clone();
         // A pause control toggles: pause when playing, resume when paused.
         let reply = match action {
@@ -2985,6 +3057,25 @@ impl GuildActor {
             active.source.clear_buffer();
             active.pump = tokio::spawn(silence_pump(active.source.clone()));
         }
+    }
+}
+
+/// Whether a user in `user_channel` may act on the bot's voice session in
+/// `bot_channel`: they must be in the same voice channel as the bot.
+///
+/// This is the single voice-presence rule — used for reactions here and for
+/// the voice commands in `commands/voice.rs` — with no admin or permission
+/// bypass. It is pure so the decision is unit-testable without a live session.
+#[must_use]
+pub fn same_voice_channel(
+    user_channel: Option<Id<ChannelMarker>>,
+    bot_channel: Option<Id<ChannelMarker>>,
+) -> bool {
+    match (user_channel, bot_channel) {
+        (Some(user), Some(bot)) => user == bot,
+        // No live session (no bot channel): there is nothing to control. A
+        // user not in voice can never be in the bot's channel.
+        _ => false,
     }
 }
 
@@ -4322,6 +4413,47 @@ mod tests {
         assert!(state.notify_channel.is_none());
         assert!(state.now_playing_message.is_none());
         assert_eq!(state.now_playing_rendered, NowPlayingShown::Nothing);
+    }
+
+    #[test]
+    fn reaction_controls_require_the_reactor_to_be_in_the_bot_channel() {
+        let channel = Id::new(42);
+        let message = Id::new(7);
+        let current = Some(NowPlayingMessage {
+            channel_id: channel,
+            message_id: message,
+        });
+        let skip = Emoji::Default(now_playing::SKIP_EMOJI.to_string());
+
+        // The voice-presence rule: same channel, some channel, multiple some
+        // channels would be wrong — only the same channel is allowed.
+        assert!(same_voice_channel(Some(Id::new(9)), Some(Id::new(9))));
+        assert!(!same_voice_channel(Some(Id::new(8)), Some(Id::new(9))));
+        // Not in voice, or the bot not connected: no control.
+        assert!(!same_voice_channel(None, Some(Id::new(9))));
+        assert!(!same_voice_channel(Some(Id::new(9)), None));
+        assert!(!same_voice_channel(None, None));
+
+        // The gate is checked only after the message/emoji match: a control
+        // emoji on our message from the bot's own channel is a control, and
+        // a reactor elsewhere never gets past `same_voice_channel`.
+        assert!(control_action_for(current, message, channel, &skip).is_some());
+    }
+
+    #[test]
+    fn session_channel_reports_the_live_session_channel_only() {
+        let mut state = GuildState::default();
+        // No session: nothing for the presence gate to compare against.
+        assert_eq!(state.session_channel(), None);
+        // A pending join has no channel yet (`session` is still `None`).
+        state.pending = Some(PendingJoin {
+            id: 1,
+            channel_id: Id::new(10),
+            prefix: "!".to_string(),
+            connecting: false,
+            moving: false,
+        });
+        assert_eq!(state.session_channel(), None);
     }
 
     #[test]

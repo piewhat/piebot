@@ -358,7 +358,8 @@ pub const COMMANDS: &[CommandInfo] = &[
                   elsewhere, and plays as-is if it is already there. Additional \
                   `{prefix}play` calls queue behind the current track.\n\
                   A now-playing message is posted in this channel and edited in place; react \
-                  to it with ⏯ pause/resume, ⏭ skip, ⏮ previous, 🔁 restart, or ⏹ stop.\n\
+                  to it with ⏯ pause/resume, ⏭ skip, ⏮ previous, 🔁 restart, or ⏹ stop \
+                  (you must be in the bot's voice channel for the controls to work).\n\
                   Example: `{prefix}play never gonna give you up`",
     },
     CommandInfo {
@@ -368,7 +369,8 @@ pub const COMMANDS: &[CommandInfo] = &[
         description: "Skip the current track.",
         usage: "{prefix}skip",
         details: "Ends the current track and plays the next one in the queue. When the queue \
-                  is empty, the bot stays connected and publishes silence.",
+                  is empty, the bot stays connected and publishes silence. You must be in \
+                  the bot's voice channel to use this command.",
     },
     CommandInfo {
         name: "stop",
@@ -378,7 +380,7 @@ pub const COMMANDS: &[CommandInfo] = &[
         usage: "{prefix}stop",
         details: "Stops the current track and removes every queued track. The bot stays in \
                   the voice channel and publishes silence until `{prefix}leave` or a new \
-                  `{prefix}play`.",
+                  `{prefix}play`. You must be in the bot's voice channel to use this command.",
     },
     CommandInfo {
         name: "queue",
@@ -386,7 +388,8 @@ pub const COMMANDS: &[CommandInfo] = &[
         category: Category::Music,
         description: "Show the current track and the queue.",
         usage: "{prefix}queue",
-        details: "Lists what is playing right now and the tracks queued behind it.",
+        details: "Lists what is playing right now and the tracks queued behind it. You must be \
+                  in the bot's voice channel to use this command.",
     },
     CommandInfo {
         name: "pause",
@@ -397,7 +400,8 @@ pub const COMMANDS: &[CommandInfo] = &[
         details: "Pauses the current track and remembers how far into it playback had got. \
                   The queue does not advance while paused; `{prefix}resume` continues from \
                   the same position. Pausing is cleared by `{prefix}skip`, `{prefix}stop`, \
-                  `{prefix}restart`, `{prefix}prev`, or a channel move.",
+                  `{prefix}restart`, `{prefix}prev`, or a channel move. You must be in the \
+                  bot's voice channel to use this command.",
     },
     CommandInfo {
         name: "resume",
@@ -405,7 +409,8 @@ pub const COMMANDS: &[CommandInfo] = &[
         category: Category::Music,
         description: "Resume the paused track.",
         usage: "{prefix}resume",
-        details: "Continues a paused track from the position remembered by `{prefix}pause`.",
+        details: "Continues a paused track from the position remembered by `{prefix}pause`. \
+                  You must be in the bot's voice channel to use this command.",
     },
     CommandInfo {
         name: "restart",
@@ -413,7 +418,8 @@ pub const COMMANDS: &[CommandInfo] = &[
         category: Category::Music,
         description: "Restart the current track from the beginning.",
         usage: "{prefix}restart",
-        details: "Replays the current track from 0:00, including a paused one.",
+        details: "Replays the current track from 0:00, including a paused one. You must be in \
+                  the bot's voice channel to use this command.",
     },
     CommandInfo {
         name: "prev",
@@ -423,7 +429,8 @@ pub const COMMANDS: &[CommandInfo] = &[
         usage: "{prefix}prev",
         details: "Replays the most recently finished (or skipped) track from 0:00. Anything \
                   currently playing or loading is kept and queued behind it. The last 10 \
-                  tracks are remembered; `{prefix}prev` walks back through them.",
+                  tracks are remembered; `{prefix}prev` walks back through them. You must be \
+                  in the bot's voice channel to use this command.",
     },
     CommandInfo {
         name: "volume",
@@ -435,7 +442,8 @@ pub const COMMANDS: &[CommandInfo] = &[
                   `{prefix}volume 150` sets it; values above 200 are clamped to 200. A \
                   change is applied to the current track immediately when it is playing, \
                   and always applies to the tracks after it. The volume is per server and \
-                  resets when the bot restarts.",
+                  resets when the bot restarts. You must be in the bot's voice channel to \
+                  use this command.",
     },
     CommandInfo {
         name: "playlist",
@@ -466,8 +474,9 @@ pub const COMMANDS: &[CommandInfo] = &[
         details: "Joins the voice channel given as a channel mention (`{prefix}join <#123>`) or a \n\
                   channel ID (`{prefix}join 123456789012345678`). Channel names are not \n\
                   supported yet. With no argument the bot joins the voice channel you are in \n\
-                  right now (so join one first, then run `{prefix}join` again). The bot joins \n\
-                  and stays connected until `{prefix}leave`.\n\
+                  right now (so join one first, then run `{prefix}join` again). With a target \n\
+                  you must be in that channel yourself. The bot joins and stays connected \n\
+                  until `{prefix}leave`.\n\
                   Example: `{prefix}join <#1427764813854588940>`",
     },
     CommandInfo {
@@ -476,7 +485,8 @@ pub const COMMANDS: &[CommandInfo] = &[
         category: Category::Music,
         description: "Leave the current voice channel.",
         usage: "{prefix}leave",
-        details: "Disconnects the bot from the voice channel it is currently in.",
+        details: "Disconnects the bot from the voice channel it is currently in. You must be \
+                  in the bot's voice channel to use this command.",
     },
     CommandInfo {
         name: "wisdom",
