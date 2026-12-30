@@ -24,10 +24,16 @@ use crate::{
     base_url::BaseUrl,
     context::{BotContext, Config, Services},
     error::{AppError, Result},
+    voice::ytdlp,
 };
 
 /// How long to wait for the `yt-dlp --version` probe at startup.
 const YTDLP_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How often the background task re-checks for a newer yt-dlp release. yt-dlp
+/// ships YouTube extractor fixes often and a stale binary is the usual cause
+/// of resolve failures; 12 hours picks up a release the same day without
+/// hammering the release feed (an up-to-date check is a single ~1 s run).
+const YTDLP_UPDATE_INTERVAL: Duration = Duration::from_secs(12 * 60 * 60);
 /// How long to wait for the voice sessions to close during shutdown.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -101,7 +107,53 @@ async fn yt_dlp_usable(path: &std::path::Path) -> bool {
     }
 }
 
+/// Best-effort yt-dlp self-update at startup, then a periodic background
+/// update.
+///
+/// `try_self_update` logs its own outcome and never fails startup: a missing
+/// binary, a network error, or exit 100 (read-only binary directory) leaves
+/// the binary that just passed the probe in place. Returns `false` only when
+/// the updater replaced the binary with one that no longer answers
+/// `--version`, which is the one case where music must be disabled.
+async fn update_ytdlp(path: &std::path::Path) -> bool {
+    // `YTDLP_PATH` is expected to be UTF-8; a lossy rewrite could point the
+    // updater at a different file, so skip rather than guess.
+    let Some(binary) = path.to_str() else {
+        warn!(
+            ytdlp = %path.display(),
+            "The yt-dlp path is not valid UTF-8; self-update is disabled."
+        );
+        return true;
+    };
+    if ytdlp::try_self_update(binary).await.is_some() && !yt_dlp_usable(path).await {
+        warn!(
+            ytdlp = %path.display(),
+            "The updated yt-dlp is not usable; music playback is disabled."
+        );
+        return false;
+    }
+    // The first periodic check runs after the interval; the startup update
+    // above already covered the immediate case.
+    drop(ytdlp::spawn_update_task(
+        binary.to_string(),
+        YTDLP_UPDATE_INTERVAL,
+    ));
+    true
+}
+
 async fn run() -> Result<()> {
+    // Remove media temp files left behind by a previous process that died
+    // without running its destructors (SIGKILL, OOM, crash). Only files older
+    // than an hour are touched, so a concurrent instance's live download is
+    // safe.
+    let swept = ytdlp::sweep_stale_media_files();
+    if swept > 0 {
+        info!(
+            files = swept,
+            "Removed stale media temp files from a previous run"
+        );
+    }
+
     let token = std::env::var("FLUXER_TOKEN")
         .map_err(|_| AppError::config("FLUXER_TOKEN environment variable is missing"))?;
 
@@ -183,17 +235,25 @@ async fn run() -> Result<()> {
     // resolver, so it is constructed either way. The binary is probed only
     // when music is configured: a missing or unusable yt-dlp disables music
     // with a warning instead of preventing the bot from booting.
-    let ytdlp = crate::voice::ytdlp::YtdlpResolver::from_env()
+    let ytdlp = ytdlp::YtdlpResolver::from_env()
         .map_err(|err| err.raise(AppError::config("Failed to initialize the yt-dlp resolver")))?;
     if lavalink.is_some() {
-        if yt_dlp_usable(ytdlp.path()).await {
+        let path = ytdlp.path();
+        if yt_dlp_usable(path).await {
             info!(
-                ytdlp = %ytdlp.path().display(),
+                ytdlp = %path.display(),
                 "Music media will be resolved with yt-dlp"
             );
+            // Probe first, then update, then re-probe: the binary is known
+            // good before the updater touches it, and a replacement that does
+            // not answer `--version` disables music instead of failing every
+            // resolve later.
+            if !update_ytdlp(path).await {
+                lavalink = None;
+            }
         } else {
             warn!(
-                ytdlp = %ytdlp.path().display(),
+                ytdlp = %path.display(),
                 "yt-dlp is not usable; music playback is disabled."
             );
             lavalink = None;

@@ -94,6 +94,16 @@ RUN apt-get update \
 
 COPY --from=builder /opt/yt-dlp /usr/local/bin/yt-dlp
 COPY --from=builder /opt/deno/deno /usr/local/bin/deno
+# The runtime stage runs as root, so the copied yt-dlp and /usr/local/bin are
+# already root-owned and writable; `yt-dlp -U` (self-update at startup and
+# every 12 h) replaces the binary in place, writing `<path>.new` in the same
+# directory before renaming it over the old file. Both the file and its
+# directory must be writable or the update exits 100. Make that ownership
+# explicit here so the update keeps working without rebuilding the image (and
+# so a deployment that later switches to a non-root USER only needs to chown
+# /usr/local/bin to that user, not change the updater).
+RUN chown root:root /usr/local/bin /usr/local/bin/yt-dlp \
+    && chmod 0755 /usr/local/bin /usr/local/bin/yt-dlp
 
 COPY --from=builder /build/release/piebot /usr/local/bin/piebot
 CMD ["piebot"]

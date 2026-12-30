@@ -331,6 +331,11 @@ impl YtdlpResolver {
     }
 
     /// Runs yt-dlp for `video_id` and returns its stdout.
+    ///
+    /// A non-zero exit that looks like an extractor/YouTube change (see
+    /// [`extractor_failure`]) triggers one self-update and one retry: a stale
+    /// yt-dlp is the usual cause, and the update takes effect on the next
+    /// process. A missing, private, or unsupported video is not retried.
     async fn run(&self, video_id: &str) -> Result<String> {
         if !is_valid_video_id(video_id) {
             return Err(exn::Exn::new(AppError::internal(format!(
@@ -340,43 +345,48 @@ impl YtdlpResolver {
         }
 
         let args = resolve_args(video_id);
-        let output = match run_bounded(&self.path, &args, RESOLVE_TIMEOUT).await {
-            Ok(output) => output,
-            Err(RunError::Timeout) => {
-                warn!(
-                    video_id = %video_id,
-                    timeout_secs = RESOLVE_TIMEOUT.as_secs(),
-                    "yt-dlp timed out; its process group was killed"
-                );
-                return Err(exn::Exn::new(AppError::internal(format!(
-                    "yt-dlp timed out after {} seconds resolving the track",
-                    RESOLVE_TIMEOUT.as_secs()
-                ))));
-            }
-            Err(RunError::Io(err)) => {
-                let hint = if err.kind() == std::io::ErrorKind::NotFound {
-                    "is it installed and on PATH, or is YTDLP_PATH set?"
-                } else {
-                    "check that the binary is executable"
-                };
-                warn!(
-                    %err,
-                    binary = %self.path.display(),
-                    hint,
-                    "Failed to run yt-dlp"
-                );
-                return Err(exn::Exn::new(AppError::internal(
-                    "yt-dlp could not be started; check that the binary exists and is executable.",
-                )));
-            }
-        };
+        let mut updated = false;
+        loop {
+            let output = match run_bounded(&self.path, &args, RESOLVE_TIMEOUT).await {
+                Ok(output) => output,
+                Err(RunError::Timeout) => {
+                    warn!(
+                        video_id = %video_id,
+                        timeout_secs = RESOLVE_TIMEOUT.as_secs(),
+                        "yt-dlp timed out; its process group was killed"
+                    );
+                    return Err(exn::Exn::new(AppError::internal(format!(
+                        "yt-dlp timed out after {} seconds resolving the track",
+                        RESOLVE_TIMEOUT.as_secs()
+                    ))));
+                }
+                Err(RunError::Io(err)) => {
+                    let hint = if err.kind() == std::io::ErrorKind::NotFound {
+                        "is it installed and on PATH, or is YTDLP_PATH set?"
+                    } else {
+                        "check that the binary is executable"
+                    };
+                    warn!(
+                        %err,
+                        binary = %self.path.display(),
+                        hint,
+                        "Failed to run yt-dlp"
+                    );
+                    return Err(exn::Exn::new(AppError::internal(
+                        "yt-dlp could not be started; check that the binary exists and is executable.",
+                    )));
+                }
+            };
 
-        if !output.status.success() {
+            if output.status.success() {
+                return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
+            }
+
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
             // The raw stderr tail stays in the logs: it can contain URLs,
             // network details, and upstream HTML, none of which belongs in a
             // chat channel.
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let stderr = String::from_utf8_lossy(&output.stderr);
             warn!(
                 video_id = %video_id,
                 status = %output.status,
@@ -384,13 +394,24 @@ impl YtdlpResolver {
                 stdout_tail = %tail(stdout.trim(), STDERR_TAIL_CHARS),
                 "yt-dlp failed to resolve the track"
             );
+
+            // Update once and retry only when the failure looks like a changed
+            // extractor rather than a missing video. `try_self_update` logs its
+            // own outcome; a failed update leaves the binary as-is and the
+            // retry simply fails the same way.
+            if !updated && extractor_failure(&stderr) {
+                updated = true;
+                if let Some(binary) = self.path.to_str() {
+                    let _ = try_self_update(binary).await;
+                    continue;
+                }
+            }
+
             return Err(exn::Exn::new(AppError::internal(format!(
                 "yt-dlp failed to resolve the track ({})",
                 exit_code_label(output.status.code())
             ))));
         }
-
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     }
 }
 
@@ -655,7 +676,6 @@ fn unique_media_path(video_id: &str) -> PathBuf {
 /// bounded far below an hour, so an hour-old file can only be a leftover.
 /// Missing directories and unreadable entries are ignored. Returns the number
 /// of files removed.
-#[allow(dead_code)] // wired from main.rs by a follow-up change
 pub fn sweep_stale_media_files() -> usize {
     sweep_stale_media_files_in(&media_dir(), STALE_MEDIA_AGE, SystemTime::now())
 }
@@ -719,7 +739,6 @@ struct UpdateOutcome {
 /// when up to date, so it can be called at startup, periodically via
 /// [`spawn_update_task`], and once after a non-zero yt-dlp exit before a
 /// resolve retry. It never panics.
-#[allow(dead_code)] // wired from main.rs by a follow-up change
 pub async fn try_self_update(path: &str) -> Option<String> {
     let args: Vec<String> = YTDLP_UPDATE_ARGS
         .iter()
@@ -767,7 +786,6 @@ pub async fn try_self_update(path: &str) -> Option<String> {
 /// Runs [`try_self_update`] every `interval` forever so a long-running bot
 /// picks up yt-dlp releases without a restart. Spawn it with
 /// [`spawn_update_task`]. Never panics; a zero interval is ignored.
-#[allow(dead_code)] // wired from main.rs by a follow-up change
 pub async fn update_loop(path: String, interval: Duration) {
     if interval.is_zero() {
         warn!("yt-dlp update loop interval is zero; not scheduling updates");
@@ -783,7 +801,6 @@ pub async fn update_loop(path: String, interval: Duration) {
 /// after `interval`; call [`try_self_update`] directly at startup if an
 /// immediate check is wanted.
 #[must_use]
-#[allow(dead_code)] // wired from main.rs by a follow-up change
 pub fn spawn_update_task(path: String, interval: Duration) -> tokio::task::JoinHandle<()> {
     tokio::spawn(update_loop(path, interval))
 }
@@ -845,6 +862,44 @@ fn classify_update_output(
         updated: false,
         failed: true,
     }
+}
+
+/// Whether a failed resolve's stderr looks like an extractor/YouTube change
+/// (the failure a yt-dlp update can fix) rather than a missing, private, or
+/// unsupported video.
+///
+/// A stale yt-dlp usually fails with a signature/player/extractor error or a
+/// failed YouTube API call. A video that is simply unavailable, private,
+/// removed, or age-restricted is not retried: updating would not help and the
+/// extra `-U` run would only delay the error.
+fn extractor_failure(stderr: &str) -> bool {
+    let stderr = stderr.to_ascii_lowercase();
+    let update_fixable = [
+        "signature solving failed",
+        "player response",
+        "unable to extract",
+        "nsig extraction failed",
+        "failed to extract any player",
+        "failed to extract",
+        "youtube api",
+        "extractor",
+        "unable to download api page",
+    ];
+    let not_fixable = [
+        "video unavailable",
+        "private video",
+        "video is private",
+        "has been removed",
+        "this video is not available",
+        "members-only",
+        "age-restricted",
+        "confirm your age",
+        "unsupported url",
+        "is not a valid url",
+        "incomplete youtube id",
+    ];
+    update_fixable.iter().any(|needle| stderr.contains(needle))
+        && !not_fixable.iter().any(|needle| stderr.contains(needle))
 }
 
 /// Renders a process exit code for a short status message.
@@ -1109,7 +1164,7 @@ mod tests {
         MEDIA_FILE_PREFIX, MEDIA_FILE_SUFFIX, MEDIA_SIZE_CAP, MediaFile, RedirectDecision,
         STREAM_ATTEMPTS, STREAM_RETRY_BASE, YTDLP_BASE_ARGS, YTDLP_UPDATE_ARGS,
         classify_update_output, content_range_total, describe_error, exit_code_label,
-        expected_body_len, has_n_param, is_retryable_status, is_success_status,
+        expected_body_len, extractor_failure, has_n_param, is_retryable_status, is_success_status,
         is_truncated_download, is_valid_video_id, known_length, parse_stream_url,
         redirect_decision, resolve_args, retry_delay, size_cap_reason, sweep_stale_media_files_in,
         tail, unique_media_path, validate_stream_url,
@@ -1480,6 +1535,35 @@ mod tests {
         assert_eq!(other_100.status, "yt-dlp update failed (exit code 100)");
         let other = classify_update_output(false, Some(2), b"", b"boom\n");
         assert_eq!(other.status, "yt-dlp update failed (exit code 2)");
+    }
+
+    #[test]
+    fn extractor_failures_are_retried_but_unavailable_videos_are_not() {
+        // A changed YouTube player/extractor: an update can fix it.
+        assert!(extractor_failure(
+            "ERROR: [youtube] dQw4w9WgXcQ: Signature solving failed: Some formats may be missing"
+        ));
+        assert!(extractor_failure(
+            "ERROR: Unable to extract player response; please report this issue"
+        ));
+        assert!(extractor_failure(
+            "ERROR: [youtube] dQw4w9WgXcQ: Unable to download API page: HTTP Error 403"
+        ));
+        // A missing/private/unsupported video: an update cannot fix it.
+        assert!(!extractor_failure(
+            "ERROR: [youtube] dQw4w9WgXcQ: Video unavailable"
+        ));
+        assert!(!extractor_failure(
+            "ERROR: [youtube] dQw4w9WgXcQ: Private video. Sign in if you've been granted access"
+        ));
+        assert!(!extractor_failure(
+            "ERROR: Unsupported URL: https://example.com/not-youtube"
+        ));
+        // A generic failure with no extractor signal is not retried.
+        assert!(!extractor_failure(
+            "ERROR: Unable to download webpage: timed out"
+        ));
+        assert!(!extractor_failure(""));
     }
 
     #[test]
