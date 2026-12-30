@@ -2532,6 +2532,7 @@ dependencies = [
  "fluxer-neptunium",
  "futures-util",
  "lavalink-rs",
+ "libc",
  "livekit",
  "livekit-token",
  "reqwest 0.13.5",

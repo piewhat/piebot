@@ -20,6 +20,10 @@ fluxer-neptunium = { version = "0.10", default-features = false, features = [
 ] }
 exn = "0.3"
 thiserror = "2"
+# `kill(2)` for signalling a whole process group: the yt-dlp standalone binary
+# is a PyInstaller onefile whose inner python/deno children outlive a kill of
+# the bootloader (already in the dependency graph via nix/openssl/etc.).
+libc = "0.2"
 tokio = { version = "1", features = ["full"] }
 futures-util = "0.3"
 urlencoding = "2"

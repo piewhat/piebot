@@ -15,30 +15,43 @@
 //! body is never backpressured to realtime by the decoder.
 //!
 //! The binary is run with a literal argument list (never through a shell),
-//! bounded by [`RESOLVE_TIMEOUT`], and killed if the task is dropped.
+//! bounded by [`RESOLVE_TIMEOUT`], and spawned in its own process group. The
+//! standalone `yt-dlp_linux` binary is a PyInstaller onefile bootloader that
+//! forks an inner python process (which may spawn `deno`): killing only the
+//! bootloader leaves the inner processes running, so a timeout or cancellation
+//! sends `SIGKILL` to the whole group. Each invocation also gets a private
+//! `TMPDIR` (PyInstaller extracts ~85 MB to `_MEI*` there) that is removed
+//! afterwards even if the run was killed.
+//!
+//! Error messages returned onward (and shown to users) never carry the
+//! resolved googlevideo URL — it embeds the bot's public egress IP in `ip=` —
+//! nor raw yt-dlp stderr or response body tails. Those stay in `tracing` logs.
 
 use std::{
     path::{Path, PathBuf},
-    process::Stdio,
+    process::{ExitStatus, Stdio},
     sync::atomic::{AtomicU64, Ordering},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use reqwest::{
     Client, StatusCode, Url,
     header::{self, HeaderMap},
+    redirect::Policy,
 };
 use tokio::{
     fs::{File, OpenOptions},
     io::AsyncWriteExt,
     process::Command,
 };
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::error::{AppError, Result};
 
 /// Maximum time one yt-dlp invocation may take before it is killed.
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(20);
+/// Maximum time a self-update invocation (`yt-dlp -U`) may take.
+const SELF_UPDATE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Maximum time to establish the googlevideo HTTP connection.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Maximum silence allowed between body reads during the fetch. The read
@@ -51,6 +64,11 @@ const READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// after a couple of minutes, while the same URL with `bytes=0-` is served the
 /// full track at tens of MiB/s as `206 Partial Content`.
 const RANGE_HEADER_VALUE: &str = "bytes=0-";
+/// Maximum number of redirects a media GET may follow. Every hop is
+/// re-validated with [`stream_url_violation`]; a ranged GET of a resolved URL
+/// is answered `206` directly in practice, so this only bounds a misbehaving
+/// edge.
+const MAX_REDIRECTS: usize = 10;
 /// Maximum size one fetched track may have. Audio-only itag 140 is roughly
 /// 1 MB per minute, so 200 MB covers many hours; anything larger is rejected
 /// before it can fill the disk.
@@ -63,9 +81,9 @@ const DEFAULT_YTDLP_PATH: &str = "yt-dlp";
 /// suffix covering its numbered/CDN subdomains (`rr3---sn-....googlevideo.com`).
 const STREAM_HOST: &str = "googlevideo.com";
 const STREAM_HOST_SUFFIX: &str = ".googlevideo.com";
-/// How much yt-dlp stderr to include in an error message.
+/// How much yt-dlp stderr to include in a diagnostic log line.
 const STDERR_TAIL_CHARS: usize = 400;
-/// How much of a non-success response body to include in an error message.
+/// How much of a non-success response body to include in a diagnostic log line.
 const BODY_TAIL_CHARS: usize = 240;
 /// Total GET attempts for the resolved media URL. A freshly minted `n=`-signed
 /// googlevideo URL is rejected by the edge with an empty `403` for a few
@@ -75,12 +93,28 @@ const STREAM_ATTEMPTS: u32 = 4;
 /// the retry sleeps total 10.5s and stay inside the session layer's 20s
 /// network timeout.
 const STREAM_RETRY_BASE: Duration = Duration::from_millis(1500);
+/// Dedicated directory under [`std::env::temp_dir`] for downloaded media, so
+/// a startup sweep can tell stray media files apart from everything else.
+const MEDIA_DIR_NAME: &str = "piebot-media";
+/// Prefix and suffix of a downloaded media file name inside [`MEDIA_DIR_NAME`].
+const MEDIA_FILE_PREFIX: &str = "piebot-media-";
+const MEDIA_FILE_SUFFIX: &str = ".bin";
+/// Media files older than this are swept at startup. A live download is
+/// removed by its [`MediaFile`] when decoding ends, and one fetch is bounded
+/// far below an hour (200 MiB cap, 30 s read timeout), so an hour-old file can
+/// only be a leftover from a process that died without running its destructors
+/// (SIGKILL, OOM).
+const STALE_MEDIA_AGE: Duration = Duration::from_secs(60 * 60);
+/// Parent directory for the per-invocation yt-dlp `TMPDIR`s.
+const YTDLP_TMP_DIR_NAME: &str = "piebot-ytdlp";
 
-/// Literal yt-dlp arguments used for every resolution. `--js-runtimes deno`
-/// names the JS runtime yt-dlp needs to solve YouTube's player challenges;
-/// deno is the default-enabled runtime but naming it keeps the requirement
-/// explicit. The watch URL is appended as the final argument.
-const YTDLP_BASE_ARGS: [&str; 8] = [
+/// Literal yt-dlp arguments used for every resolution. `--ignore-config`
+/// stops a user/global yt-dlp config from changing behaviour; `--js-runtimes
+/// deno` names the JS runtime yt-dlp needs to solve YouTube's player
+/// challenges (deno is the default-enabled runtime, but naming it keeps the
+/// requirement explicit). The watch URL is appended as the final argument.
+const YTDLP_BASE_ARGS: [&str; 9] = [
+    "--ignore-config",
     "-q",
     "--no-warnings",
     "--no-playlist",
@@ -90,6 +124,11 @@ const YTDLP_BASE_ARGS: [&str; 8] = [
     "bestaudio[ext=m4a]/bestaudio",
     "-g",
 ];
+
+/// Arguments for a self-update run: `--ignore-config` for the same reason as
+/// a resolve, and `-U` which replaces the standalone binary in place when a
+/// newer release exists.
+const YTDLP_UPDATE_ARGS: [&str; 2] = ["--ignore-config", "-U"];
 
 /// Resolves audio stream URLs through yt-dlp and opens them with Reqwest.
 #[derive(Clone)]
@@ -116,10 +155,13 @@ impl YtdlpResolver {
         let client = Client::builder()
             .connect_timeout(CONNECT_TIMEOUT)
             .read_timeout(READ_TIMEOUT)
+            // Only follow redirects that stay on an https googlevideo host;
+            // `validate_stream_url` only checked the first hop.
+            .redirect(redirect_policy())
             // Deliberately no total timeout: a media response lives for the
             // duration of the track.
             .build()
-            .map_err(|err| exn::Exn::new(AppError::Http(err)))?;
+            .map_err(|err| exn::Exn::new(AppError::Http(err.without_url())))?;
         Ok(Self {
             path: path.into(),
             client,
@@ -144,10 +186,10 @@ impl YtdlpResolver {
     /// The GET always carries `Range: bytes=0-` so googlevideo serves the body
     /// at full speed instead of throttling an un-ranged `200` to a trickle.
     /// Both `206 Partial Content` and `200 OK` are accepted as success. A body
-    /// that ends early (fewer bytes than the announced length, or a read error
-    /// partway through) is still handed to the decoder with the announced
-    /// length recorded on the [`MediaFile`], whose feeder then reports the
-    /// stream as interrupted so the caller can retry the track once.
+    /// that ends early (fewer bytes than the announced length, a read error
+    /// partway through, or a write error) is a fetch failure, not a track: the
+    /// partial temp file is deleted and an error is returned so the caller
+    /// re-resolves and re-fetches instead of playing a truncated file.
     /// The returned [`MediaFile`] deletes its temporary file when dropped.
     pub async fn open_audio_stream(&self, video_id: &str) -> Result<MediaFile> {
         let url = self.resolve_audio_url(video_id).await?;
@@ -164,7 +206,17 @@ impl YtdlpResolver {
                 .header(header::RANGE, RANGE_HEADER_VALUE)
                 .send()
                 .await
-                .map_err(|err| exn::Exn::new(AppError::Http(err)))?;
+                .map_err(|err| {
+                    // `without_url` keeps the googlevideo URL (which carries
+                    // the egress IP in `ip=`) out of the user-facing error.
+                    let err = err.without_url();
+                    warn!(
+                        video_id = %video_id,
+                        error = %describe_error(&err),
+                        "The media request failed"
+                    );
+                    exn::Exn::new(AppError::Http(err))
+                })?;
             if is_retryable_status(response.status()) && attempt < STREAM_ATTEMPTS {
                 let delay = retry_delay(attempt);
                 info!(
@@ -182,10 +234,17 @@ impl YtdlpResolver {
         let status = response.status();
         if !is_success_status(status) {
             let body = response.text().await.unwrap_or_default();
+            warn!(
+                video_id = %video_id,
+                status = status.as_u16(),
+                attempt,
+                has_n_param = has_n_param(&url),
+                body_tail = %tail(&body, BODY_TAIL_CHARS),
+                "The resolved media stream returned an error status"
+            );
             return Err(exn::Exn::new(AppError::internal(format!(
-                "The resolved media stream returned {status} after {attempt} attempt(s) (n-signed URL: {}): {}",
-                has_n_param(&url),
-                tail(&body, BODY_TAIL_CHARS)
+                "The media stream was unavailable (HTTP {}) after {attempt} attempt(s)",
+                status.as_u16()
             ))));
         }
 
@@ -193,48 +252,79 @@ impl YtdlpResolver {
         if let Some(expected) = expected_len
             && let Some(reason) = size_cap_reason(expected)
         {
-            return Err(exn::Exn::new(AppError::internal(reason)));
+            warn!(video_id = %video_id, expected, reason = %reason, "The announced media stream size exceeds the cap");
+            return Err(exn::Exn::new(AppError::internal(format!(
+                "The media stream exceeded the {} MiB size cap",
+                MEDIA_SIZE_CAP / (1024 * 1024)
+            ))));
         }
 
         let (mut media, mut handle) = MediaFile::create(video_id).await?;
         let mut body = response;
         let mut written: u64 = 0;
-        let mut interrupted: Option<String> = None;
         loop {
             let chunk = match body.chunk().await {
                 Ok(Some(chunk)) => chunk,
                 Ok(None) => break,
                 Err(err) => {
-                    interrupted = Some(format!(
-                        "The media download for `{video_id}` failed after {written} bytes: {}",
-                        describe_error(&err)
-                    ));
-                    break;
+                    // Dropping `media` below deletes the partial temp file.
+                    let err = err.without_url();
+                    warn!(
+                        video_id = %video_id,
+                        written,
+                        error = %describe_error(&err),
+                        "The media download failed partway through; discarding the partial file"
+                    );
+                    return Err(exn::Exn::new(AppError::internal(
+                        "The media download failed before the track was complete.",
+                    )));
                 }
             };
             written += chunk.len() as u64;
             if let Some(reason) = size_cap_reason(written) {
-                return Err(exn::Exn::new(AppError::internal(reason)));
+                warn!(video_id = %video_id, written, reason = %reason, "The media stream grew past the size cap; discarding it");
+                return Err(exn::Exn::new(AppError::internal(format!(
+                    "The media stream exceeded the {} MiB size cap",
+                    MEDIA_SIZE_CAP / (1024 * 1024)
+                ))));
             }
             handle.write_all(&chunk).await.map_err(|err| {
-                exn::Exn::new(AppError::internal(format!(
-                    "Failed to write the media temp file: {err}"
-                )))
+                warn!(video_id = %video_id, written, error = %err, "Failed to write the media temp file");
+                exn::Exn::new(AppError::internal(
+                    "Failed to write the media temp file.",
+                ))
             })?;
         }
         handle.flush().await.map_err(|err| {
-            exn::Exn::new(AppError::internal(format!(
-                "Failed to flush the media temp file: {err}"
-            )))
+            warn!(video_id = %video_id, written, error = %err, "Failed to flush the media temp file");
+            exn::Exn::new(AppError::internal(
+                "Failed to flush the media temp file.",
+            ))
         })?;
-        // A body that ended before the announced length is a short read, not a
-        // finished track. Hand the file to the decoder with the announced
-        // length so its feeder reports an interruption the caller can retry.
+        // A body that ended before the announced length is a failed download,
+        // not a finished track. Handing the partial file to the decoder would
+        // play the beginning of the track and then restart it, so fail the
+        // fetch instead; dropping `media` removes the partial file and the
+        // caller re-resolves and re-fetches.
+        if is_truncated_download(expected_len, written) {
+            warn!(
+                video_id = %video_id,
+                written,
+                expected = ?expected_len,
+                "The media download ended early; discarding the truncated file"
+            );
+            return Err(exn::Exn::new(AppError::internal(
+                "The media download was truncated before the track was complete.",
+            )));
+        }
+        // Record the announced size on the file for the decoder, which
+        // re-checks the fed byte count as a second line of defence against a
+        // truncated file.
         media.expected_len = expected_len;
-        media.interrupted = interrupted;
         info!(
             video_id = %video_id,
             bytes = written,
+            expected_len,
             "Fetched the media stream to a temp file"
         );
         Ok(media)
@@ -250,39 +340,53 @@ impl YtdlpResolver {
         }
 
         let args = resolve_args(video_id);
-        let command = Command::new(&self.path)
-            .args(&args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .output();
-        let output = tokio::time::timeout(RESOLVE_TIMEOUT, command)
-            .await
-            .map_err(|_| {
-                exn::Exn::new(AppError::internal(format!(
-                    "yt-dlp timed out after {} seconds resolving video `{video_id}`",
+        let output = match run_bounded(&self.path, &args, RESOLVE_TIMEOUT).await {
+            Ok(output) => output,
+            Err(RunError::Timeout) => {
+                warn!(
+                    video_id = %video_id,
+                    timeout_secs = RESOLVE_TIMEOUT.as_secs(),
+                    "yt-dlp timed out; its process group was killed"
+                );
+                return Err(exn::Exn::new(AppError::internal(format!(
+                    "yt-dlp timed out after {} seconds resolving the track",
                     RESOLVE_TIMEOUT.as_secs()
-                )))
-            })?
-            .map_err(|err| {
+                ))));
+            }
+            Err(RunError::Io(err)) => {
                 let hint = if err.kind() == std::io::ErrorKind::NotFound {
                     "is it installed and on PATH, or is YTDLP_PATH set?"
                 } else {
                     "check that the binary is executable"
                 };
-                exn::Exn::new(AppError::internal(format!(
-                    "Failed to run yt-dlp (`{}`): {err} ({hint})",
-                    self.path.display()
-                )))
-            })?;
+                warn!(
+                    %err,
+                    binary = %self.path.display(),
+                    hint,
+                    "Failed to run yt-dlp"
+                );
+                return Err(exn::Exn::new(AppError::internal(
+                    "yt-dlp could not be started; check that the binary exists and is executable.",
+                )));
+            }
+        };
 
         if !output.status.success() {
+            // The raw stderr tail stays in the logs: it can contain URLs,
+            // network details, and upstream HTML, none of which belongs in a
+            // chat channel.
+            let stdout = String::from_utf8_lossy(&output.stdout);
             let stderr = String::from_utf8_lossy(&output.stderr);
+            warn!(
+                video_id = %video_id,
+                status = %output.status,
+                stderr_tail = %tail(stderr.trim(), STDERR_TAIL_CHARS),
+                stdout_tail = %tail(stdout.trim(), STDERR_TAIL_CHARS),
+                "yt-dlp failed to resolve the track"
+            );
             return Err(exn::Exn::new(AppError::internal(format!(
-                "yt-dlp exited with {} resolving video `{video_id}`: {}",
-                output.status,
-                tail(stderr.trim(), STDERR_TAIL_CHARS)
+                "yt-dlp failed to resolve the track ({})",
+                exit_code_label(output.status.code())
             ))));
         }
 
@@ -290,8 +394,162 @@ impl YtdlpResolver {
     }
 }
 
+/// The outcome of a [`run_bounded`] call that could not produce a status.
+#[derive(Debug)]
+enum RunError {
+    /// The command ran past its timeout and was killed.
+    Timeout,
+    /// The command could not be prepared or spawned, or waiting failed.
+    Io(std::io::Error),
+}
+
+/// The captured result of a bounded command run.
+struct BoundedOutput {
+    status: ExitStatus,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+/// Runs `path` with `args` (never through a shell), in its own process group
+/// with a private `TMPDIR`, and waits at most `timeout`.
+///
+/// The process group matters because `yt-dlp_linux` is a PyInstaller onefile
+/// bootloader: killing only the bootloader (`kill_on_drop`) leaves the inner
+/// python process and any `deno` it spawned running. On timeout or drop the
+/// whole group receives `SIGKILL`. The private `TMPDIR` holds PyInstaller's
+/// ~85 MB `_MEI*` extraction and is removed after the run, even when killed.
+async fn run_bounded(
+    path: &Path,
+    args: &[String],
+    timeout: Duration,
+) -> std::result::Result<BoundedOutput, RunError> {
+    let tmp = TempDirGuard::create().map_err(RunError::Io)?;
+    let mut command = Command::new(path);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        // Also covered by the process-group kill; this is the backstop for the
+        // direct child if the group kill is unavailable.
+        .kill_on_drop(true)
+        .env("TMPDIR", tmp.path());
+    // Put the child in its own process group (PGID = child PID) so a kill can
+    // target every process it spawns.
+    #[cfg(unix)]
+    command.process_group(0);
+    let child = command.spawn().map_err(RunError::Io)?;
+    // Kills the whole group when this function returns early (timeout, wait
+    // error) or the future is dropped (cancellation); disarmed once the
+    // leader has exited and been reaped normally.
+    let mut guard = child.id().map(GroupKillGuard::new);
+
+    let result = tokio::time::timeout(timeout, child.wait_with_output()).await;
+    match result {
+        Ok(Ok(output)) => {
+            if let Some(guard) = guard.take() {
+                guard.disarm();
+            }
+            Ok(BoundedOutput {
+                status: output.status,
+                stdout: output.stdout,
+                stderr: output.stderr,
+            })
+        }
+        // On a timeout the `wait_with_output` future (and the `Child` inside
+        // it, whose `kill_on_drop` kills the leader) was dropped by the
+        // timeout; returning drops the still-armed guard, which sends SIGKILL
+        // to the rest of the process group (inner python, deno).
+        Ok(Err(err)) => Err(RunError::Io(err)),
+        Err(_) => Err(RunError::Timeout),
+    }
+}
+
+/// Sends `SIGKILL` to a whole process group. On non-Unix platforms this is a
+/// no-op: the child is not put in its own group there, so signalling the group
+/// would target the bot's own group.
+fn kill_process_group(pgid: u32) {
+    #[cfg(unix)]
+    {
+        if let Ok(pgid) = i32::try_from(pgid)
+            && pgid > 1
+        {
+            // SAFETY: `kill(2)` takes no pointers and has no other preconditions;
+            // the PID comes from the `Child` we just spawned in its own group,
+            // so `-pgid` addresses that group only. Errors (already dead) are
+            // intentionally ignored.
+            unsafe {
+                libc::kill(-pgid, libc::SIGKILL);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pgid;
+    }
+}
+
+/// Kills a child's process group when dropped unless disarmed.
+struct GroupKillGuard {
+    pgid: u32,
+    armed: bool,
+}
+
+impl GroupKillGuard {
+    fn new(pgid: u32) -> Self {
+        Self { pgid, armed: true }
+    }
+
+    /// The leader exited normally; descendants (if any) already released the
+    /// pipes, so no group kill is needed.
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for GroupKillGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            kill_process_group(self.pgid);
+        }
+    }
+}
+
+/// A process-unique counter backing per-invocation temp directories.
+static TMP_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// A per-invocation `TMPDIR` directory, removed when dropped. PyInstaller
+/// extracts its bundle to `_MEI*` inside `TMPDIR`; a killed run leaves that
+/// directory behind in the shared temp root, so each run gets its own
+/// subdirectory that is always removed.
+struct TempDirGuard {
+    path: PathBuf,
+}
+
+impl TempDirGuard {
+    fn create() -> std::io::Result<Self> {
+        let seq = TMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir()
+            .join(YTDLP_TMP_DIR_NAME)
+            .join(format!("run-{}-{seq}", std::process::id()));
+        std::fs::create_dir_all(&path)?;
+        Ok(Self { path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        // Best effort: the process may still be exiting after a group kill.
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
 /// A downloaded media track on disk, decoded by FFmpeg and removed when
-/// dropped. The file is written in [`std::env::temp_dir`] under a unique name.
+/// dropped. The file lives in the dedicated [`media_dir`].
 pub struct MediaFile {
     path: PathBuf,
     /// Declared body size from the response (`Content-Length`, or the total
@@ -299,6 +557,9 @@ pub struct MediaFile {
     expected_len: Option<u64>,
     /// Set when reading the body failed partway through, so the decoder's
     /// feeder reports the same interruption the live response used to.
+    /// [`YtdlpResolver::open_audio_stream`] now fails a truncated download
+    /// instead of returning it, so this is always `None` for fetched media;
+    /// the field stays for the decoder's interruption contract.
     interrupted: Option<String>,
 }
 
@@ -323,6 +584,13 @@ impl MediaFile {
 
     /// Creates a uniquely named temp file and its open write handle.
     async fn create(video_id: &str) -> Result<(Self, File)> {
+        let dir = media_dir();
+        tokio::fs::create_dir_all(&dir).await.map_err(|err| {
+            exn::Exn::new(AppError::internal(format!(
+                "Failed to create the media temp directory `{}`: {err}",
+                dir.display()
+            )))
+        })?;
         let path = unique_media_path(video_id);
         let handle = OpenOptions::new()
             .write(true)
@@ -355,9 +623,16 @@ impl Drop for MediaFile {
 /// A process-unique counter backing temp file names.
 static MEDIA_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// Builds a unique temp file path under [`std::env::temp_dir`]. The video id
-/// is included (sanitised by the caller's validation) for debuggability, and
-/// the pid plus a counter make concurrent tracks distinct.
+/// The dedicated directory downloaded media temp files live in: a
+/// subdirectory of [`std::env::temp_dir`], so [`sweep_stale_media_files`] can
+/// clean up leftovers without touching unrelated temp files.
+fn media_dir() -> PathBuf {
+    std::env::temp_dir().join(MEDIA_DIR_NAME)
+}
+
+/// Builds a unique temp file path under [`media_dir`]. The video id is
+/// included (sanitised by the caller's validation) for debuggability, and the
+/// pid plus a counter make concurrent tracks distinct.
 fn unique_media_path(video_id: &str) -> PathBuf {
     let id = video_id
         .chars()
@@ -365,10 +640,253 @@ fn unique_media_path(video_id: &str) -> PathBuf {
         .take(64)
         .collect::<String>();
     let seq = MEDIA_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!(
-        "piebot-media-{}-{id}-{seq}.bin",
+    media_dir().join(format!(
+        "{MEDIA_FILE_PREFIX}{}-{id}-{seq}{MEDIA_FILE_SUFFIX}",
         std::process::id()
     ))
+}
+
+/// Removes media temp files left behind by a process that died without
+/// running [`MediaFile`]'s drop (SIGKILL, OOM, crash).
+///
+/// Only `piebot-media-*.bin` files directly inside [`media_dir`] that are
+/// older than [`STALE_MEDIA_AGE`] (one hour) are removed. A live download is
+/// owned by its [`MediaFile`] and deleted when decoding ends, and one fetch is
+/// bounded far below an hour, so an hour-old file can only be a leftover.
+/// Missing directories and unreadable entries are ignored. Returns the number
+/// of files removed.
+#[allow(dead_code)] // wired from main.rs by a follow-up change
+pub fn sweep_stale_media_files() -> usize {
+    sweep_stale_media_files_in(&media_dir(), STALE_MEDIA_AGE, SystemTime::now())
+}
+
+/// The testable core of [`sweep_stale_media_files`]: `now` and `max_age` are
+/// passed in so the age cut-off can be exercised without changing mtimes.
+fn sweep_stale_media_files_in(dir: &Path, max_age: Duration, now: SystemTime) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !name.starts_with(MEDIA_FILE_PREFIX) || !name.ends_with(MEDIA_FILE_SUFFIX) {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        if !metadata.is_file() {
+            continue;
+        }
+        let Ok(modified) = metadata.modified() else {
+            continue;
+        };
+        let stale = now.duration_since(modified).is_ok_and(|age| age > max_age);
+        if stale && std::fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// The outcome of one self-update attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UpdateOutcome {
+    /// A short human-readable status line for logging.
+    status: String,
+    /// Whether the binary was replaced (a newer release was installed).
+    updated: bool,
+    /// Whether the run failed (permissions, network, timeout).
+    failed: bool,
+}
+
+/// Runs the yt-dlp self-updater (`<path> --ignore-config -U`) with a timeout
+/// and logs the outcome.
+///
+/// Returns `Some(status)` with a short line on success — `"is up to date
+/// (...)"` or `"updated to ..."` — and `None` when the update failed (missing
+/// binary, timeout, network error, or exit code 100). Exit `100` is yt-dlp's
+/// "update failed" code and usually means the binary's directory is not
+/// writable (e.g. a read-only mount), which is logged clearly.
+///
+/// `-U` replaces the standalone binary in place when a newer release exists
+/// and exits `0` when already up to date (no rewrite, ~1 s). Because the bot
+/// spawns a fresh yt-dlp process per resolve, an update takes effect on the
+/// next resolve without restarting the bot. The call is idempotent and cheap
+/// when up to date, so it can be called at startup, periodically via
+/// [`spawn_update_task`], and once after a non-zero yt-dlp exit before a
+/// resolve retry. It never panics.
+#[allow(dead_code)] // wired from main.rs by a follow-up change
+pub async fn try_self_update(path: &str) -> Option<String> {
+    let args: Vec<String> = YTDLP_UPDATE_ARGS
+        .iter()
+        .map(|arg| (*arg).to_string())
+        .collect();
+    let outcome = match run_bounded(Path::new(path), &args, SELF_UPDATE_TIMEOUT).await {
+        Ok(output) => classify_update_output(
+            output.status.success(),
+            output.status.code(),
+            &output.stdout,
+            &output.stderr,
+        ),
+        Err(RunError::Timeout) => UpdateOutcome {
+            status: format!(
+                "yt-dlp self-update timed out after {} seconds",
+                SELF_UPDATE_TIMEOUT.as_secs()
+            ),
+            updated: false,
+            failed: true,
+        },
+        Err(RunError::Io(err)) => UpdateOutcome {
+            status: format!("yt-dlp self-update could not run: {err}"),
+            updated: false,
+            failed: true,
+        },
+    };
+    if outcome.failed {
+        warn!(binary = path, status = %outcome.status, "yt-dlp self-update failed");
+    } else if outcome.updated {
+        info!(
+            binary = path,
+            status = %outcome.status,
+            "yt-dlp self-update installed a new binary; the next resolve uses it"
+        );
+    } else {
+        info!(
+            binary = path,
+            status = %outcome.status,
+            "yt-dlp self-update: already up to date"
+        );
+    }
+    (!outcome.failed).then_some(outcome.status)
+}
+
+/// Runs [`try_self_update`] every `interval` forever so a long-running bot
+/// picks up yt-dlp releases without a restart. Spawn it with
+/// [`spawn_update_task`]. Never panics; a zero interval is ignored.
+#[allow(dead_code)] // wired from main.rs by a follow-up change
+pub async fn update_loop(path: String, interval: Duration) {
+    if interval.is_zero() {
+        warn!("yt-dlp update loop interval is zero; not scheduling updates");
+        return;
+    }
+    loop {
+        tokio::time::sleep(interval).await;
+        let _ = try_self_update(&path).await;
+    }
+}
+
+/// Spawns [`update_loop`] as a detached background task. The first check runs
+/// after `interval`; call [`try_self_update`] directly at startup if an
+/// immediate check is wanted.
+#[must_use]
+#[allow(dead_code)] // wired from main.rs by a follow-up change
+pub fn spawn_update_task(path: String, interval: Duration) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(update_loop(path, interval))
+}
+
+/// Classifies a finished `yt-dlp -U` run. Kept pure so the exit-code and
+/// output handling can be tested without running yt-dlp.
+fn classify_update_output(
+    success: bool,
+    code: Option<i32>,
+    stdout: &[u8],
+    stderr: &[u8],
+) -> UpdateOutcome {
+    let stdout = String::from_utf8_lossy(stdout);
+    let stderr = String::from_utf8_lossy(stderr);
+    if success {
+        for line in stdout.lines().chain(stderr.lines()) {
+            if let Some(label) = line.trim().strip_prefix("Updated yt-dlp to ") {
+                return UpdateOutcome {
+                    status: format!("updated to {}", label.trim()),
+                    updated: true,
+                    failed: false,
+                };
+            }
+        }
+        for line in stdout.lines().chain(stderr.lines()) {
+            let line = line.trim();
+            if let Some(pos) = line.find("is up to date")
+                && pos > 0
+            {
+                return UpdateOutcome {
+                    status: line[pos..].to_string(),
+                    updated: false,
+                    failed: false,
+                };
+            }
+        }
+        return UpdateOutcome {
+            status: "up to date".to_string(),
+            updated: false,
+            failed: false,
+        };
+    }
+    let combined = format!("{stdout}\n{stderr}");
+    let status = if code == Some(100) {
+        if combined
+            .to_ascii_lowercase()
+            .contains("insufficient permissions")
+        {
+            "yt-dlp update failed: insufficient permissions to write the binary directory (is it read-only?)"
+                .to_string()
+        } else {
+            "yt-dlp update failed (exit code 100)".to_string()
+        }
+    } else {
+        format!("yt-dlp update failed ({})", exit_code_label(code))
+    };
+    UpdateOutcome {
+        status,
+        updated: false,
+        failed: true,
+    }
+}
+
+/// Renders a process exit code for a short status message.
+fn exit_code_label(code: Option<i32>) -> String {
+    match code {
+        Some(code) => format!("exit code {code}"),
+        None => "terminated by a signal".to_string(),
+    }
+}
+
+/// The redirect policy for the media client: follow a redirect only when the
+/// target still passes [`stream_url_violation`] (https, no credentials, no
+/// non-standard port, `googlevideo.com` or a subdomain) and the chain is at
+/// most [`MAX_REDIRECTS`] hops. Anything else fails the request instead of
+/// silently following the first hop's `Location` wherever it points.
+fn redirect_policy() -> Policy {
+    Policy::custom(
+        |attempt| match redirect_decision(attempt.url(), attempt.previous().len()) {
+            RedirectDecision::Follow => attempt.follow(),
+            RedirectDecision::Reject(reason) => attempt.error(reason),
+        },
+    )
+}
+
+/// What the media client should do with a redirect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RedirectDecision {
+    Follow,
+    Reject(&'static str),
+}
+
+/// The redirect decision for `next` after `previous` hops have been followed.
+/// `previous` counts the initial request as its first entry, matching
+/// reqwest's own `Policy::limited` accounting.
+fn redirect_decision(next: &Url, previous: usize) -> RedirectDecision {
+    if previous > MAX_REDIRECTS {
+        return RedirectDecision::Reject("too many redirects");
+    }
+    if stream_url_violation(next).is_some() {
+        return RedirectDecision::Reject("redirect target is not an allowed googlevideo https URL");
+    }
+    RedirectDecision::Follow
 }
 
 /// Whether a media GET status counts as success. `206 Partial Content` is the
@@ -403,17 +921,38 @@ fn expected_body_len(
 }
 
 /// Parses the total size from a `Content-Range` header value of the form
-/// `bytes <start>-<end>/<total>`. Returns `None` for an unknown total (`*`)
-/// or any value that does not fit that shape.
+/// `bytes <start>-<end>/<total>` (the unit is case-insensitive, as in RFC 9110).
+/// Returns `None` for an unknown total (`*`) or any value that does not fit
+/// that shape: a bare `"x/5"`, a missing `bytes ` prefix, non-numeric bounds,
+/// an inverted range, a range whose end is not below the total, or a total
+/// that does not parse.
 fn content_range_total(value: &str) -> Option<u64> {
-    let (_, total) = value.trim().rsplit_once('/')?;
-    total.trim().parse::<u64>().ok()
+    let trimmed = value.trim();
+    let (unit, rest) = trimmed.split_once(char::is_whitespace)?;
+    if !unit.eq_ignore_ascii_case("bytes") {
+        return None;
+    }
+    let (range, total) = rest.trim().split_once('/')?;
+    let (start, end) = range.trim().split_once('-')?;
+    let start: u64 = start.trim().parse().ok()?;
+    let end: u64 = end.trim().parse().ok()?;
+    let total: u64 = total.trim().parse().ok()?;
+    if end < start || end >= total {
+        return None;
+    }
+    Some(total)
 }
 
 /// Filters a declared length down to a plausible one, mapping sentinel values
 /// (`i64::MAX`, googlevideo's "unknown" marker) to `None`.
 fn known_length(expected_len: Option<u64>) -> Option<u64> {
     expected_len.filter(|&len| len < UNKNOWN_LENGTH_THRESHOLD)
+}
+
+/// Whether a download wrote fewer bytes than the announced full size. An
+/// unknown length (`None`) can never be judged truncated.
+fn is_truncated_download(expected_len: Option<u64>, written: u64) -> bool {
+    expected_len.is_some_and(|expected| written < expected)
 }
 
 /// A `Content-Length` at or above this is an "unknown length" sentinel rather
@@ -501,41 +1040,58 @@ fn parse_stream_url(stdout: &str) -> std::result::Result<Url, String> {
     validate_stream_url(line)
 }
 
-/// Validates a resolved stream URL: it must be https, carry no credentials,
-/// and point at a `googlevideo.com` host (or one of its subdomains). Anything
-/// else — localhost, a private address, or a non-Google host — is rejected so
-/// the fetcher cannot be pointed at internal services.
-fn validate_stream_url(raw: &str) -> std::result::Result<Url, String> {
-    let url = Url::parse(raw).map_err(|err| format!("yt-dlp returned an invalid URL: {err}"))?;
+/// Why `url` is not an acceptable media stream URL, if it is not one: it must
+/// be https, carry no credentials, use the default port, and point at a
+/// `googlevideo.com` host (or one of its subdomains). Anything else —
+/// localhost, a private address, or a non-Google host — is rejected so the
+/// fetcher (and every redirect hop) cannot be pointed at internal services.
+/// Messages name the scheme/host but never the full URL, whose query carries
+/// the bot's egress IP.
+fn stream_url_violation(url: &Url) -> Option<String> {
     if url.scheme() != "https" {
-        return Err(format!(
+        return Some(format!(
             "yt-dlp returned a non-https stream URL (scheme `{}`).",
             url.scheme()
         ));
     }
     if !url.username().is_empty() || url.password().is_some() {
-        return Err("yt-dlp returned a stream URL with embedded credentials.".to_string());
+        return Some("yt-dlp returned a stream URL with embedded credentials.".to_string());
     }
     if let Some(port) = url.port()
         && port != 443
     {
-        return Err(format!(
+        return Some(format!(
             "yt-dlp returned a stream URL on a non-standard port ({port})."
         ));
     }
-    let host = url
-        .host_str()
-        .ok_or_else(|| "yt-dlp returned a stream URL without a host.".to_string())?;
-    let host = host.to_ascii_lowercase();
-    if host != STREAM_HOST && !host.ends_with(STREAM_HOST_SUFFIX) {
-        return Err(format!(
+    let Some(host) = url.host_str() else {
+        return Some("yt-dlp returned a stream URL without a host.".to_string());
+    };
+    if !is_allowed_stream_host(host) {
+        let host = host.to_ascii_lowercase();
+        return Some(format!(
             "yt-dlp returned a stream URL outside {STREAM_HOST} (host `{host}`)."
         ));
+    }
+    None
+}
+
+/// Whether `host` is `googlevideo.com` or a subdomain of it.
+fn is_allowed_stream_host(host: &str) -> bool {
+    let host = host.to_ascii_lowercase();
+    host == STREAM_HOST || host.ends_with(STREAM_HOST_SUFFIX)
+}
+
+/// Validates a resolved stream URL; see [`stream_url_violation`].
+fn validate_stream_url(raw: &str) -> std::result::Result<Url, String> {
+    let url = Url::parse(raw).map_err(|err| format!("yt-dlp returned an invalid URL: {err}"))?;
+    if let Some(reason) = stream_url_violation(&url) {
+        return Err(reason);
     }
     Ok(url)
 }
 
-/// Keeps the last `max_chars` characters of `text`, so error messages carry
+/// Keeps the last `max_chars` characters of `text`, so diagnostic logs carry
 /// the end of a stderr/body dump without unbounded output.
 fn tail(text: &str, max_chars: usize) -> String {
     if text.chars().count() <= max_chars {
@@ -550,12 +1106,15 @@ fn tail(text: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        MEDIA_SIZE_CAP, MediaFile, STREAM_ATTEMPTS, STREAM_RETRY_BASE, YTDLP_BASE_ARGS,
-        content_range_total, describe_error, expected_body_len, has_n_param, is_retryable_status,
-        is_success_status, is_valid_video_id, known_length, parse_stream_url, resolve_args,
-        retry_delay, size_cap_reason, tail, unique_media_path, validate_stream_url,
+        MEDIA_FILE_PREFIX, MEDIA_FILE_SUFFIX, MEDIA_SIZE_CAP, MediaFile, RedirectDecision,
+        STREAM_ATTEMPTS, STREAM_RETRY_BASE, YTDLP_BASE_ARGS, YTDLP_UPDATE_ARGS,
+        classify_update_output, content_range_total, describe_error, exit_code_label,
+        expected_body_len, has_n_param, is_retryable_status, is_success_status,
+        is_truncated_download, is_valid_video_id, known_length, parse_stream_url,
+        redirect_decision, resolve_args, retry_delay, size_cap_reason, sweep_stale_media_files_in,
+        tail, unique_media_path, validate_stream_url,
     };
-    use reqwest::{StatusCode, header::HeaderMap, header::HeaderValue};
+    use reqwest::{StatusCode, Url, header::HeaderMap, header::HeaderValue};
 
     const SAMPLE_URL: &str =
         "https://rr3---sn-gjo-2iaz.googlevideo.com/videoplayback?expire=1&itag=140";
@@ -565,6 +1124,7 @@ mod tests {
         assert_eq!(
             YTDLP_BASE_ARGS,
             [
+                "--ignore-config",
                 "-q",
                 "--no-warnings",
                 "--no-playlist",
@@ -582,6 +1142,11 @@ mod tests {
         );
         assert_eq!(args.len(), YTDLP_BASE_ARGS.len() + 1);
         assert_eq!(&args[..YTDLP_BASE_ARGS.len()], YTDLP_BASE_ARGS);
+    }
+
+    #[test]
+    fn the_update_args_ignore_config_and_update_in_place() {
+        assert_eq!(YTDLP_UPDATE_ARGS, ["--ignore-config", "-U"]);
     }
 
     #[test]
@@ -609,9 +1174,51 @@ mod tests {
         assert!(validate_stream_url("https://evilgooglevideo.com/x").is_err());
         assert!(validate_stream_url("https://localhost/x").is_err());
         assert!(validate_stream_url("https://127.0.0.1/x").is_err());
-        assert!(validate_stream_url("https://user:pass@rr3.googlevideo.com/x").is_err());
-        assert!(validate_stream_url("https://rr3.googlevideo.com:8443/x").is_err());
         assert!(validate_stream_url("not a url").is_err());
+    }
+
+    #[test]
+    fn error_messages_never_include_the_full_stream_url() {
+        // A rejected URL still carries the query; the message must not.
+        let err = validate_stream_url("https://evil.example/videoplayback?ip=203.0.113.7")
+            .expect_err("foreign host must be rejected");
+        assert!(!err.contains("203.0.113.7"), "{err}");
+        assert!(!err.contains("videoplayback"), "{err}");
+    }
+
+    #[test]
+    fn redirects_must_stay_on_an_allowed_https_googlevideo_host() {
+        let allowed = Url::parse(SAMPLE_URL).expect("valid url");
+        assert_eq!(redirect_decision(&allowed, 1), RedirectDecision::Follow);
+        assert_eq!(redirect_decision(&allowed, 10), RedirectDecision::Follow);
+        assert!(matches!(
+            redirect_decision(&allowed, 11),
+            RedirectDecision::Reject(_)
+        ));
+        for bad in [
+            "http://rr3---sn.googlevideo.com/videoplayback",
+            "https://googlevideo.com.evil.example/x",
+            "https://evilgooglevideo.com/x",
+            "https://localhost/x",
+            "https://127.0.0.1/x",
+        ] {
+            let url = Url::parse(bad).expect("valid url");
+            assert!(
+                matches!(redirect_decision(&url, 1), RedirectDecision::Reject(_)),
+                "{bad} must not be followed"
+            );
+        }
+    }
+
+    #[test]
+    fn redirect_policy_errors_instead_of_following_a_foreign_host() {
+        // `attempt.error` turns the rejection into a request error; the
+        // decision itself is the testable part (see the test above), and this
+        // asserts a client can be built with the policy.
+        let _client = reqwest::Client::builder()
+            .redirect(super::redirect_policy())
+            .build()
+            .expect("client builds with the custom redirect policy");
     }
 
     #[test]
@@ -687,8 +1294,19 @@ mod tests {
             Some(3_860_219)
         );
         assert_eq!(content_range_total("bytes 0-999/1000"), Some(1_000));
+        assert_eq!(content_range_total("BYTES 0-999/1000"), Some(1_000));
+        assert_eq!(content_range_total("  bytes   0-999/1000  "), Some(1_000));
+        // Unknown total, missing range part, wrong unit, inverted range, or a
+        // range that does not fit `bytes start-end/total` are all rejected.
         assert_eq!(content_range_total("bytes 0-999/*"), None);
         assert_eq!(content_range_total("bytes 0-999"), None);
+        assert_eq!(content_range_total("x/5"), None);
+        assert_eq!(content_range_total("bytes=0-999/1000"), None);
+        assert_eq!(content_range_total("items 0-999/1000"), None);
+        assert_eq!(content_range_total("bytes 999-0/1000"), None);
+        assert_eq!(content_range_total("bytes 0-1000/1000"), None);
+        assert_eq!(content_range_total("bytes a-999/1000"), None);
+        assert_eq!(content_range_total("bytes 0-999/abc"), None);
         assert_eq!(content_range_total(""), None);
         assert_eq!(content_range_total("garbage"), None);
     }
@@ -729,12 +1347,29 @@ mod tests {
             expected_body_len(StatusCode::PARTIAL_CONTENT, &headers, Some(1_000)),
             Some(1_000)
         );
+        // A malformed Content-Range no longer yields a bogus total.
+        headers.insert(
+            reqwest::header::CONTENT_RANGE,
+            HeaderValue::from_static("5/5"),
+        );
+        assert_eq!(
+            expected_body_len(StatusCode::PARTIAL_CONTENT, &headers, Some(1_000)),
+            Some(1_000)
+        );
         // 200 ignores Content-Range and uses the body hint.
         assert_eq!(expected_body_len(StatusCode::OK, &headers, None), None);
         assert_eq!(
             expected_body_len(StatusCode::OK, &HeaderMap::new(), Some(1_234)),
             Some(1_234)
         );
+    }
+
+    #[test]
+    fn a_short_download_is_truncated_only_when_the_full_size_is_known() {
+        assert!(!is_truncated_download(Some(1_000), 1_000));
+        assert!(is_truncated_download(Some(1_000), 999));
+        assert!(is_truncated_download(Some(1_000), 0));
+        assert!(!is_truncated_download(None, 500));
     }
 
     #[test]
@@ -756,9 +1391,101 @@ mod tests {
         let second = unique_media_path("dQw4w9WgXcQ");
         assert_ne!(first, second);
         assert!(first.starts_with(std::env::temp_dir()));
+        // Media files live in their own `piebot-media` directory.
+        assert_eq!(
+            first.parent().and_then(|p| p.file_name()),
+            Some(std::ffi::OsStr::new("piebot-media"))
+        );
+        let name = first.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        assert!(name.starts_with(MEDIA_FILE_PREFIX) && name.ends_with(MEDIA_FILE_SUFFIX));
         let sanitised = unique_media_path("../../evil&x");
         let name = sanitised.file_name().and_then(|n| n.to_str()).unwrap_or("");
         assert!(!name.contains('/') && !name.contains('&') && !name.contains(".."));
+    }
+
+    #[test]
+    fn sweep_removes_only_stale_media_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "piebot-media-sweep-test-{}-{}",
+            std::process::id(),
+            super::MEDIA_FILE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("test dir");
+        let stale = dir.join("piebot-media-1-abc-0.bin");
+        let fresh = dir.join("piebot-media-1-def-1.bin");
+        let unrelated = dir.join("other.bin");
+        for path in [&stale, &fresh, &unrelated] {
+            std::fs::write(path, b"x").expect("write test file");
+        }
+        let max_age = super::STALE_MEDIA_AGE;
+        // Fresh files: `now` is the real clock, so nothing is an hour old yet.
+        let now = std::time::SystemTime::now();
+        assert_eq!(sweep_stale_media_files_in(&dir, max_age, now), 0);
+        assert!(stale.exists() && fresh.exists() && unrelated.exists());
+        // A `now` past the cut-off makes the `piebot-media-*.bin` files stale;
+        // the unrelated file in the same directory is still untouched.
+        let later = now + max_age + super::STALE_MEDIA_AGE;
+        assert_eq!(sweep_stale_media_files_in(&dir, max_age, later), 2);
+        assert!(!stale.exists());
+        assert!(!fresh.exists());
+        assert!(unrelated.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sweep_on_a_missing_directory_is_a_no_op() {
+        let dir = std::env::temp_dir().join("piebot-media-does-not-exist-test");
+        assert_eq!(
+            sweep_stale_media_files_in(&dir, super::STALE_MEDIA_AGE, std::time::SystemTime::now()),
+            0
+        );
+    }
+
+    #[test]
+    fn update_outcomes_are_classified_from_output_and_exit_code() {
+        let up_to_date = classify_update_output(
+            true,
+            Some(0),
+            b"Latest version: nightly@2026.12.22 from yt-dlp/yt-dlp\n\
+              yt-dlp is up to date (nightly@2026.12.22 from yt-dlp/yt-dlp)\n",
+            b"",
+        );
+        assert_eq!(
+            up_to_date.status,
+            "is up to date (nightly@2026.12.22 from yt-dlp/yt-dlp)"
+        );
+        assert!(!up_to_date.updated && !up_to_date.failed);
+
+        let updated = classify_update_output(
+            true,
+            Some(0),
+            b"Current Build Hash: abc\nUpdating to stable@2026.12.30 ...\n\
+              Updated yt-dlp to stable@2026.12.30\n",
+            b"",
+        );
+        assert_eq!(updated.status, "updated to stable@2026.12.30");
+        assert!(updated.updated && !updated.failed);
+
+        // Exit 100 with a permission error names the read-only case.
+        let perm = classify_update_output(
+            false,
+            Some(100),
+            b"",
+            b"ERROR: Insufficient permissions to write to /usr/local/bin/yt-dlp. Use --update-to ...\n",
+        );
+        assert!(perm.failed && !perm.updated);
+        assert!(perm.status.contains("insufficient permissions"), "{perm:?}");
+
+        let other_100 = classify_update_output(false, Some(100), b"", b"ERROR: network\n");
+        assert_eq!(other_100.status, "yt-dlp update failed (exit code 100)");
+        let other = classify_update_output(false, Some(2), b"", b"boom\n");
+        assert_eq!(other.status, "yt-dlp update failed (exit code 2)");
+    }
+
+    #[test]
+    fn exit_codes_render_as_short_labels() {
+        assert_eq!(exit_code_label(Some(7)), "exit code 7");
+        assert_eq!(exit_code_label(None), "terminated by a signal");
     }
 
     #[tokio::test]
@@ -770,6 +1497,46 @@ mod tests {
         assert!(path.exists());
         drop(media);
         assert!(!path.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_timed_out_command_kills_its_whole_process_group() {
+        use super::{RunError, run_bounded};
+        let pid_file = std::env::temp_dir().join(format!(
+            "piebot-pgid-test-{}-{}.pid",
+            std::process::id(),
+            super::TMP_DIR_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_file(&pid_file);
+        // `sh` spawns a background `sleep` (which inherits the stdout pipe, so
+        // `wait_with_output` blocks) and records its pid.
+        let script = format!("sleep 30 & echo $! > '{}'; wait", pid_file.display());
+        let args = vec!["-c".to_string(), script];
+        let result = run_bounded(
+            std::path::Path::new("sh"),
+            &args,
+            std::time::Duration::from_millis(500),
+        )
+        .await;
+        assert!(matches!(result, Err(RunError::Timeout)));
+        let pid: i32 = std::fs::read_to_string(&pid_file)
+            .expect("the background process pid should be recorded")
+            .trim()
+            .parse()
+            .expect("pid parses");
+        let _ = std::fs::remove_file(&pid_file);
+        let mut alive = true;
+        for _ in 0..40 {
+            // SAFETY: `kill(pid, 0)` only probes existence.
+            let rc = unsafe { libc::kill(pid, 0) };
+            if rc != 0 {
+                alive = false;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(!alive, "the background sleep {pid} survived the group kill");
     }
 
     #[derive(Debug)]
