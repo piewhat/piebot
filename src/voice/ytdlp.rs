@@ -412,7 +412,7 @@ impl YtdlpResolver {
             })));
         }
 
-        let (mut media, mut handle) = MediaFile::create(video_id).await?;
+        let (media, mut handle) = MediaFile::create(video_id).await?;
         let mut body = response;
         let mut written: u64 = 0;
         loop {
@@ -463,10 +463,6 @@ impl YtdlpResolver {
                 MediaError::DownloadTruncated,
             )));
         }
-        // Record the announced size on the file for the decoder, which
-        // re-checks the fed byte count as a second line of defence against a
-        // truncated file.
-        media.expected_len = expected_len;
         info!(
             video_id = %video_id,
             bytes = written,
@@ -714,15 +710,6 @@ impl Drop for TempDirGuard {
 /// dropped. The file lives in the dedicated [`media_dir`].
 pub struct MediaFile {
     path: PathBuf,
-    /// Declared body size from the response (`Content-Length`, or the total
-    /// from a `206` `Content-Range`), when plausible. `None` when unknown.
-    expected_len: Option<u64>,
-    /// Set when reading the body failed partway through, so the decoder's
-    /// feeder reports the same interruption the live response used to.
-    /// [`YtdlpResolver::open_audio_stream`] now fails a truncated download
-    /// instead of returning it, so this is always `None` for fetched media;
-    /// the field stays for the decoder's interruption contract.
-    interrupted: Option<String>,
 }
 
 impl MediaFile {
@@ -732,16 +719,11 @@ impl MediaFile {
         &self.path
     }
 
-    /// The declared full body size, when the response announced a plausible
-    /// one. Used by the decoder to detect a file shorter than declared.
-    #[must_use]
-    pub fn expected_len(&self) -> Option<u64> {
-        self.expected_len
-    }
-
-    /// Takes the download failure recorded while reading the body, if any.
-    pub fn take_interrupted(&mut self) -> Option<String> {
-        self.interrupted.take()
+    /// Builds a `MediaFile` around an existing path, for unit tests that need
+    /// a file owned by the playback state without a network fetch.
+    #[cfg(test)]
+    pub(crate) fn for_test(path: PathBuf) -> Self {
+        Self { path }
     }
 
     /// Creates a uniquely named temp file and its open write handle.
@@ -768,14 +750,7 @@ impl MediaFile {
                 warn!(path = %path.display(), error = %err, "Failed to create the media temp file");
                 exn::Exn::new(AppError::Media(MediaError::TempFile(TempFileError::Create)))
             })?;
-        Ok((
-            Self {
-                path,
-                expected_len: None,
-                interrupted: None,
-            },
-            handle,
-        ))
+        Ok((Self { path }, handle))
     }
 }
 

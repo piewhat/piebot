@@ -59,13 +59,14 @@ pub fn format_duration(ms: u64) -> String {
     }
 }
 
-/// The per-guild music state: the track currently playing (if any) and the
-/// tracks queued behind it.
+/// The per-guild music queue state: the tracks queued behind the current one.
+///
+/// The current track lives in the guild's playback state, not here: this queue
+/// holds only what is waiting to play, so a waiting track and a playing track
+/// can never alias.
 #[derive(Debug, Default)]
 pub struct GuildQueue {
-    /// The track currently playing, if any.
-    now_playing: Option<QueuedTrack>,
-    /// Tracks waiting behind `now_playing`, in queue order.
+    /// Tracks waiting to play, in queue order.
     pending: Vec<QueuedTrack>,
 }
 
@@ -76,35 +77,23 @@ impl GuildQueue {
         Self::default()
     }
 
-    /// The track currently playing, if any.
-    #[must_use]
-    pub fn now_playing(&self) -> Option<&QueuedTrack> {
-        self.now_playing.as_ref()
-    }
-
-    /// The queued tracks, in queue order (not including the current one).
+    /// The queued tracks, in queue order.
     #[must_use]
     pub fn pending(&self) -> &[QueuedTrack] {
         &self.pending
     }
 
-    /// Whether anything is playing or queued.
+    /// Whether anything is queued.
+    #[cfg(test)]
     #[must_use]
     pub fn is_active(&self) -> bool {
-        self.now_playing.is_some() || !self.pending.is_empty()
+        !self.pending.is_empty()
     }
 
-    /// Whether the queue has nothing left at all (nothing playing, nothing
-    /// pending).
+    /// Whether the queue has nothing left at all.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.now_playing.is_none() && self.pending.is_empty()
-    }
-
-    /// Starts `track` as the current track, replacing whatever was playing
-    /// (the replaced track is dropped, not requeued).
-    pub fn start(&mut self, track: QueuedTrack) {
-        self.now_playing = Some(track);
+        self.pending.is_empty()
     }
 
     /// Appends tracks to the end of the queue, up to [`MAX_PENDING`].
@@ -124,12 +113,6 @@ impl GuildQueue {
         PushOutcome { accepted, dropped }
     }
 
-    /// Clears the current track without touching the pending queue (the
-    /// current track ended or failed to start).
-    pub fn clear_current(&mut self) {
-        self.now_playing = None;
-    }
-
     /// Puts `track` back at the front of the queue. Used when a track could
     /// not be started for a reason that says nothing about the track itself
     /// (a broken yt-dlp or a network failure): the track must not be dropped,
@@ -138,16 +121,14 @@ impl GuildQueue {
         self.pending.insert(0, track);
     }
 
-    /// Removes every pending track, in queue order, leaving the current track
-    /// untouched. Used to hold the queue aside while a fresh `!play` is
-    /// started ahead of it (a channel move with a pending play).
+    /// Removes every pending track, in queue order. Used to hold the queue
+    /// aside while a fresh `!play` is started ahead of it (a channel move
+    /// with a pending play).
     pub fn drain_pending(&mut self) -> Vec<QueuedTrack> {
         std::mem::take(&mut self.pending)
     }
 
-    /// Removes and returns the front pending track without marking it as
-    /// currently playing, so a caller that must do async work before the track
-    /// actually plays does not display (or pin) a track it has not started.
+    /// Removes and returns the front pending track so the caller can start it.
     pub fn take_next(&mut self) -> Option<QueuedTrack> {
         if self.pending.is_empty() {
             None
@@ -156,37 +137,12 @@ impl GuildQueue {
         }
     }
 
-    /// Finishes the current track and returns the next one, if any (the
-    /// "track end → advance" transition).
-    //
-    // The supervisor starts tracks asynchronously, so it uses `take_next`,
-    // `start` and `clear_current` instead of marking a track current before it
-    // actually plays; only the tests use this composite.
-    #[cfg(test)]
-    pub fn advance(&mut self) -> Option<QueuedTrack> {
-        self.clear_current();
-        let next = self.take_next()?;
-        self.now_playing = Some(next.clone());
-        Some(next)
-    }
-
-    /// Drops the current track and all queued tracks (the `!stop` action).
-    /// Returns the number of tracks dropped, for the reply message.
+    /// Drops all queued tracks (the `!stop` action). Returns the number of
+    /// tracks dropped, for the reply message.
     pub fn clear(&mut self) -> usize {
-        let dropped = self.pending.len() + usize::from(self.now_playing.is_some());
-        self.now_playing = None;
+        let dropped = self.pending.len();
         self.pending.clear();
         dropped
-    }
-
-    /// The total number of tracks (current + pending).
-    //
-    // Only the tests call this today; it is the natural companion to
-    // `clear`/`push` and keeps the queue API complete.
-    #[cfg(test)]
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.pending.len() + usize::from(self.now_playing.is_some())
     }
 }
 
@@ -443,16 +399,10 @@ mod tests {
     }
 
     #[test]
-    fn queue_start_and_pending() {
+    fn queue_push_and_pending() {
         let mut queue = GuildQueue::new();
         assert!(queue.is_empty());
         assert!(!queue.is_active());
-
-        queue.start(queued_track_from_test("a"));
-        assert!(!queue.is_empty());
-        assert!(queue.is_active());
-        assert_eq!(queue.now_playing().map(|t| t.title.as_str()), Some("a"));
-        assert!(queue.pending().is_empty());
 
         let outcome = queue.push([queued_track_from_test("b"), queued_track_from_test("c")]);
         assert_eq!(
@@ -462,8 +412,10 @@ mod tests {
                 dropped: 0
             }
         );
-        assert_eq!(queue.len(), 3);
+        assert!(!queue.is_empty());
+        assert!(queue.is_active());
         assert_eq!(queue.pending().len(), 2);
+        assert_eq!(queue.pending()[0].title, "b");
     }
 
     #[test]
@@ -505,52 +457,39 @@ mod tests {
     }
 
     #[test]
-    fn advance_moves_through_the_queue() {
+    fn take_next_moves_through_the_queue() {
         let mut queue = GuildQueue::new();
-        queue.start(queued_track_from_test("a"));
-        queue.push([queued_track_from_test("b"), queued_track_from_test("c")]);
+        queue.push([
+            queued_track_from_test("a"),
+            queued_track_from_test("b"),
+            queued_track_from_test("c"),
+        ]);
 
-        let next = queue.advance();
-        assert_eq!(next.map(|t| t.title), Some("b".to_string()));
-        assert_eq!(queue.now_playing().map(|t| t.title.as_str()), Some("b"));
-        assert_eq!(queue.len(), 2);
-
-        queue.advance();
-        assert_eq!(queue.now_playing().map(|t| t.title.as_str()), Some("c"));
-        assert!(queue.advance().is_none());
+        assert_eq!(queue.take_next().map(|t| t.title), Some("a".to_string()));
+        assert_eq!(queue.pending().len(), 2);
+        assert_eq!(queue.take_next().map(|t| t.title), Some("b".to_string()));
+        assert_eq!(queue.take_next().map(|t| t.title), Some("c".to_string()));
+        assert!(queue.take_next().is_none());
         assert!(queue.is_empty());
         assert!(!queue.is_active());
     }
 
     #[test]
-    fn drain_pending_returns_the_queue_and_leaves_the_current_track() {
+    fn drain_pending_returns_the_queued_tracks() {
         let mut queue = GuildQueue::new();
-        queue.start(queued_track_from_test("a"));
         queue.push([queued_track_from_test("b"), queued_track_from_test("c")]);
         let drained: Vec<String> = queue.drain_pending().into_iter().map(|t| t.title).collect();
         assert_eq!(drained, ["b", "c"]);
         assert!(queue.pending().is_empty());
-        // The current track is untouched.
-        assert_eq!(queue.now_playing().map(|t| t.title.as_str()), Some("a"));
         // Draining an empty queue is harmless.
         assert!(queue.drain_pending().is_empty());
     }
 
     #[test]
-    fn start_replaces_the_current_track() {
+    fn clear_drops_the_queued_tracks() {
         let mut queue = GuildQueue::new();
-        queue.start(queued_track_from_test("a"));
-        queue.start(queued_track_from_test("b"));
-        assert_eq!(queue.now_playing().map(|t| t.title.as_str()), Some("b"));
-        assert_eq!(queue.len(), 1);
-    }
-
-    #[test]
-    fn clear_drops_everything() {
-        let mut queue = GuildQueue::new();
-        queue.start(queued_track_from_test("a"));
         queue.push([queued_track_from_test("b"), queued_track_from_test("c")]);
-        assert_eq!(queue.clear(), 3);
+        assert_eq!(queue.clear(), 2);
         assert!(queue.is_empty());
         assert_eq!(queue.clear(), 0);
     }
@@ -583,15 +522,10 @@ mod tests {
     }
 
     #[test]
-    fn take_next_does_not_mark_the_track_as_playing() {
+    fn take_next_returns_the_track_and_leaves_the_rest() {
         let mut queue = GuildQueue::new();
-        queue.start(queued_track_from_test("playing"));
         queue.push([queued_track_from_test("a"), queued_track_from_test("b")]);
         assert_eq!(queue.take_next().map(|t| t.title), Some("a".to_string()));
-        assert_eq!(
-            queue.now_playing().map(|t| t.title.as_str()),
-            Some("playing")
-        );
         assert_eq!(queue.pending().len(), 1);
         assert_eq!(queue.take_next().map(|t| t.title), Some("b".to_string()));
         assert!(queue.take_next().is_none());
@@ -600,26 +534,12 @@ mod tests {
     #[test]
     fn requeue_front_keeps_the_track_ahead_of_the_queue() {
         let mut queue = GuildQueue::new();
-        queue.start(queued_track_from_test("a"));
         queue.push([queued_track_from_test("b"), queued_track_from_test("c")]);
         let next = queue.take_next().expect("takes b");
-        queue.clear_current();
         queue.requeue_front(next);
-        assert!(queue.now_playing().is_none());
         let titles: Vec<&str> = queue.pending().iter().map(|t| t.title.as_str()).collect();
         assert_eq!(titles, ["b", "c"]);
-        assert_eq!(queue.len(), 2);
-    }
-
-    #[test]
-    fn clear_current_keeps_pending_tracks() {
-        let mut queue = GuildQueue::new();
-        queue.start(queued_track_from_test("a"));
-        queue.push([queued_track_from_test("b")]);
-        queue.clear_current();
-        assert!(queue.now_playing().is_none());
-        assert_eq!(queue.pending()[0].title, "b");
-        assert!(queue.is_active());
+        assert_eq!(queue.pending().len(), 2);
     }
 
     #[test]
