@@ -122,9 +122,10 @@ enum SupervisorCommand {
         /// Where to send the reply.
         reply: oneshot::Sender<String>,
     },
-    /// The pump finished a track (stream EOF or mid-stream error); advance
-    /// the queue. `generation` discards stale notifications from pumps
-    /// that were already replaced (skip/stop/new track).
+    /// The pump finished a track (stream EOF, or a retry could not recover an
+    /// interruption); advance the queue. `generation` discards stale
+    /// notifications from pumps that were already replaced (skip/stop/new
+    /// track).
     TrackFinished {
         /// The guild whose track ended.
         guild_id: Id<GuildMarker>,
@@ -748,8 +749,8 @@ fn handle_queue(state: &mut Supervisor, guild_id: Id<GuildMarker>) -> String {
     lines.join("\n")
 }
 
-/// Handles a track ending (stream EOF or mid-stream error): advances the
-/// queue. If the queue is empty, the silence takes over (the session
+/// Handles a track ending (stream EOF or an unrecoverable failure): advances
+/// the queue. If the queue is empty, the silence takes over (the session
 /// stays live). Stale generations (the pump was already replaced by a
 /// skip/stop/new track) are discarded.
 async fn handle_track_finished(state: &mut Supervisor, guild_id: Id<GuildMarker>, generation: u64) {
@@ -816,7 +817,9 @@ async fn start_track(state: &mut Supervisor, track: QueuedTrack) -> Result<()> {
         )));
     }
 
-    let response = lavalink.load_youtube_stream(&track.identifier).await?;
+    let title = track.title.clone();
+    let identifier = track.identifier.clone();
+    let response = lavalink.load_youtube_stream(&identifier).await?;
 
     let active = state.session.as_mut().ok_or_else(|| {
         exn::Exn::new(crate::error::AppError::internal(
@@ -828,9 +831,11 @@ async fn start_track(state: &mut Supervisor, track: QueuedTrack) -> Result<()> {
         generation,
         active.source.clone(),
         response,
+        lavalink,
+        track,
         state.tx.clone(),
     ));
-    info!(title = %track.title, identifier = %track.identifier, "Started YouTube track decoding");
+    info!(title = %title, identifier = %identifier, "Started YouTube track decoding");
     Ok(())
 }
 
@@ -990,21 +995,76 @@ async fn silence_pump(source: NativeAudioSource) {
 }
 
 /// Decodes one compressed track through FFmpeg and notifies the supervisor
-/// when playback finishes. Cancellation by skip/stop/leave aborts this task;
-/// the FFmpeg module also kills its child and cancels the HTTP feeder.
+/// when playback finishes. A mid-stream interruption (a truncated upstream
+/// body, a read timeout, or a decoder stall) is retried once from the start of
+/// the track, because the plugin has no Range support and a retry restarts the
+/// track; only a second failure advances the queue, so the queue can never
+/// wedge. Cancellation by skip/stop/leave aborts this task; the FFmpeg module
+/// also kills its child and cancels the HTTP feeder.
 async fn music_pump(
     guild_id: Id<GuildMarker>,
     generation: u64,
     source: NativeAudioSource,
     response: reqwest::Response,
+    lavalink: LavalinkClient,
+    track: QueuedTrack,
     tx: mpsc::UnboundedSender<SupervisorCommand>,
 ) {
-    let should_advance = match ffmpeg::pump_response(response, source).await {
-        Ok(PumpOutcome::TrackFinished) => true,
-        Ok(PumpOutcome::SourceClosed) => false,
-        Err(err) => {
-            warn!(%err, guild = %guild_id, "FFmpeg music playback failed");
-            true
+    let mut pending_response = Some(response);
+    let mut retried = false;
+    let should_advance = loop {
+        let current = match pending_response.take() {
+            Some(current) => current,
+            None => match lavalink.load_youtube_stream(&track.identifier).await {
+                Ok(current) => current,
+                Err(err) => {
+                    warn!(
+                        %err,
+                        guild = %guild_id,
+                        title = %track.title,
+                        "Failed to reopen the media stream for a retry; advancing the queue"
+                    );
+                    break true;
+                }
+            },
+        };
+
+        match ffmpeg::pump_response(current, source.clone()).await {
+            Ok(PumpOutcome::TrackFinished) => break true,
+            Ok(PumpOutcome::SourceClosed) => break false,
+            Ok(PumpOutcome::Interrupted(reason)) => {
+                if retried {
+                    warn!(
+                        %reason,
+                        guild = %guild_id,
+                        title = %track.title,
+                        "Playback was interrupted again; advancing the queue"
+                    );
+                    break true;
+                }
+                warn!(
+                    %reason,
+                    guild = %guild_id,
+                    title = %track.title,
+                    "Playback was interrupted; restarting the track once"
+                );
+                // Drop PCM queued from the truncated pass so the restart is
+                // not preceded by a stale fragment of the old position.
+                source.clear_buffer();
+                retried = true;
+            }
+            // A genuine failure (FFmpeg missing, a dead pipe, a non-zero
+            // decoder exit) is not an interruption; retrying it would only
+            // repeat the same failure, so advance instead of wedging.
+            Err(err) => {
+                warn!(
+                    %err,
+                    guild = %guild_id,
+                    title = %track.title,
+                    "FFmpeg music playback failed"
+                );
+                break true;
+            }
         }
     };
 

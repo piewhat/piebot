@@ -62,8 +62,13 @@ Music playback uses standard Lavalink v4 configured through
 Lavalink server. Piebot uses `lavalink-rs` for typed track and playlist
 resolution, requests compressed YouTube media from the plugin's
 `/youtube/stream/{videoId}` endpoint with Reqwest, and decodes it through FFmpeg
-before publishing 48 kHz stereo s16le PCM into LiveKit. FFmpeg must be present
-in the runtime image (it is installed by the supplied Dockerfile).
+before publishing 48 kHz stereo s16le PCM into LiveKit. The stream request asks
+for an audio-only format (`?itag=140`) and falls back to the plugin's default
+format selection when the plugin answers HTTP 400. If the media stream is cut
+short mid-track (an upstream truncation, a read timeout, or a decoder stall),
+Piebot retries the track once from the beginning before advancing the queue —
+the plugin has no byte-range support, so a retry restarts the track. FFmpeg must
+be present in the runtime image (it is installed by the supplied Dockerfile).
 
 Piebot owns its queue and LiveKit playback lifecycle; it does not create
 Lavalink players or depend on NodeLink's `/v4/loadstream` extension. The current

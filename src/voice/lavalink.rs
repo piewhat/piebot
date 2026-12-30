@@ -17,11 +17,20 @@ use lavalink_rs::{
     },
     node::NodeBuilder,
 };
-use reqwest::{Client, Url};
+use reqwest::{Client, StatusCode, Url};
 
 use crate::error::{AppError, Result};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Maximum silence allowed between body reads. A stalled upstream connection
+/// would otherwise hold the decoder open until FFmpeg's own inactivity timeout;
+/// failing fast lets playback retry the track instead of hanging.
+const READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// YouTube's MP4/AAC audio-only format (44.1 kHz stereo, ~128 kbps). Asking for
+/// it avoids the plugin's `getBestFormat()` pick, which can be a muxed
+/// video+audio format that downloads several times more bytes and widens the
+/// window for a mid-body truncation.
+const AUDIO_ONLY_ITAG: u32 = 140;
 
 /// Piebot's Lavalink integration. The SDK client is retained for the
 /// lifetime of its node/WebSocket task; the exposed node HTTP client performs
@@ -103,6 +112,9 @@ impl LavalinkClient {
 
         let stream = Client::builder()
             .connect_timeout(CONNECT_TIMEOUT)
+            // The read timeout applies to each body read, not to the whole
+            // response, so a long track still streams for its full duration.
+            .read_timeout(READ_TIMEOUT)
             // There is deliberately no total timeout: a media response lives
             // for the duration of the track.
             .build()
@@ -132,6 +144,10 @@ impl LavalinkClient {
     /// Opens the compressed media stream for a YouTube video using the
     /// official YouTube Source plugin. This is not Lavalink's `/v4/loadstream`
     /// route and does not return PCM; FFmpeg performs decoding/resampling.
+    ///
+    /// The request asks for an audio-only format via `?itag=140`. Older plugin
+    /// builds and videos without that format reject it with HTTP 400, so a 400
+    /// is retried once without the query (the plugin's own best-format pick).
     pub async fn load_youtube_stream(&self, video_id: &str) -> Result<reqwest::Response> {
         if video_id.is_empty() {
             return Err(exn::Exn::new(AppError::internal(
@@ -140,25 +156,55 @@ impl LavalinkClient {
         }
 
         let encoded_id = urlencoding::encode(video_id);
-        let url = format!("{}/youtube/stream/{encoded_id}", self.base_url);
-        let response = self
-            .stream
-            .get(&url)
-            .header("Authorization", &self.password)
-            .send()
-            .await
-            .map_err(|err| exn::Exn::new(AppError::Http(err)))?;
+        let with_itag = format!(
+            "{}/youtube/stream/{encoded_id}?itag={AUDIO_ONLY_ITAG}",
+            self.base_url
+        );
+        let response = self.send_stream_request(&with_itag).await?;
+        if response.status().is_success() {
+            return Ok(response);
+        }
 
-        let status = response.status();
-        if !status.is_success() {
+        if response.status() == StatusCode::BAD_REQUEST {
             let body = response.text().await.unwrap_or_default();
+            if is_unknown_itag(&body) {
+                // The plugin has no such format for this video (or predates
+                // the `itag` parameter): fall back to its default format
+                // selection.
+                let url = format!("{}/youtube/stream/{encoded_id}", self.base_url);
+                let response = self.send_stream_request(&url).await?;
+                if response.status().is_success() {
+                    return Ok(response);
+                }
+                let status = response.status();
+                let body = response.text().await.unwrap_or_default();
+                return Err(exn::Exn::new(AppError::internal(format!(
+                    "The Lavalink YouTube stream endpoint returned {status}: {}",
+                    truncate(&body, 240)
+                ))));
+            }
             return Err(exn::Exn::new(AppError::internal(format!(
-                "The Lavalink YouTube stream endpoint returned {status}: {}",
+                "The Lavalink YouTube stream endpoint returned 400 Bad Request: {}",
                 truncate(&body, 240)
             ))));
         }
 
-        Ok(response)
+        let status = response.status();
+        let body = response.text().await.unwrap_or_default();
+        Err(exn::Exn::new(AppError::internal(format!(
+            "The Lavalink YouTube stream endpoint returned {status}: {}",
+            truncate(&body, 240)
+        ))))
+    }
+
+    /// Sends one stream request with the node's authorization password.
+    async fn send_stream_request(&self, url: &str) -> Result<reqwest::Response> {
+        self.stream
+            .get(url)
+            .header("Authorization", &self.password)
+            .send()
+            .await
+            .map_err(|err| exn::Exn::new(AppError::Http(err)))
     }
 }
 
@@ -174,6 +220,17 @@ pub fn normalize_identifier(query: &str) -> String {
     }
 }
 
+/// Whether a YouTube Source plugin HTTP 400 body means the requested `itag`
+/// could not be used, so the caller should fall back to the plugin's default
+/// format selection. The plugin answers `"No formats found with the requested
+/// itag."` when no client exposes that format; matching on `itag`
+/// case-insensitively keeps the check robust to exact wording. A 400 that does
+/// not mention `itag` (e.g. `"This video cannot be loaded"`) is a real failure
+/// and must not silently fall back.
+fn is_unknown_itag(body: &str) -> bool {
+    body.to_ascii_lowercase().contains("itag")
+}
+
 fn truncate(text: &str, max_chars: usize) -> String {
     if text.chars().count() <= max_chars {
         return text.to_string();
@@ -185,7 +242,7 @@ fn truncate(text: &str, max_chars: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::normalize_identifier;
+    use super::{is_unknown_itag, normalize_identifier};
 
     #[test]
     fn urls_pass_through() {
@@ -210,5 +267,13 @@ mod tests {
     #[test]
     fn whitespace_is_trimmed() {
         assert_eq!(normalize_identifier("  daft punk  "), "ytsearch:daft punk");
+    }
+
+    #[test]
+    fn unknown_itag_errors_trigger_the_fallback() {
+        assert!(is_unknown_itag("No formats found with the requested itag."));
+        assert!(is_unknown_itag("unknown query parameter 'itag'"));
+        assert!(!is_unknown_itag("This video cannot be loaded"));
+        assert!(!is_unknown_itag(""));
     }
 }
