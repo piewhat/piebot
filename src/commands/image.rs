@@ -94,6 +94,18 @@ fn credentials() -> Option<(&'static str, &'static str)> {
         .map(|(api_key, cx)| (api_key.as_str(), cx.as_str()))
 }
 
+/// Builds the Google Custom Search JSON API URL for an image search.
+///
+/// `safe=active` enables SafeSearch filtering: this bot serves general
+/// servers, so unfiltered internet image results are not acceptable.
+fn search_url(api_key: &str, cx: &str, query: &str) -> String {
+    format!(
+        "https://www.googleapis.com/customsearch/v1?\
+         key={api_key}&cx={cx}&q={query_encoded}&searchType=image&num=1&safe=active",
+        query_encoded = urlencoding::encode(query)
+    )
+}
+
 /// Handles the `!image <query>` command (Google Programmable Search).
 pub async fn handle(fluxer: &Context, message: &CachedMessage, args: ImageArgs) -> Result<()> {
     let query = args.query.trim();
@@ -118,11 +130,7 @@ pub async fn handle(fluxer: &Context, message: &CachedMessage, args: ImageArgs) 
         return Ok(());
     };
 
-    let url = format!(
-        "https://www.googleapis.com/customsearch/v1?\
-         key={api_key}&cx={cx}&q={query_encoded}&searchType=image&num=1",
-        query_encoded = urlencoding::encode(query)
-    );
+    let url = search_url(api_key, cx, query);
 
     // Errors are stripped of their URL before being wrapped: the request URL
     // carries the API key, and the error chain is logged.
@@ -178,7 +186,7 @@ pub async fn handle(fluxer: &Context, message: &CachedMessage, args: ImageArgs) 
 mod tests {
     use reqwest::StatusCode;
 
-    use super::{SearchOutcome, classify_response};
+    use super::{SearchOutcome, classify_response, search_url};
 
     #[test]
     fn reports_http_errors_instead_of_no_results() {
@@ -211,6 +219,18 @@ mod tests {
             ),
             SearchOutcome::Found("https://img.example/a.png".to_string())
         );
+    }
+
+    #[test]
+    fn search_url_enables_safe_search() {
+        let url = search_url("KEY", "CX", "cute cat");
+        assert!(
+            url.contains("safe=active"),
+            "image search URL must enable SafeSearch: {url}"
+        );
+        assert!(url.contains("q=cute%20cat"));
+        assert!(url.contains("searchType=image"));
+        assert!(url.contains("num=1"));
     }
 
     #[test]
