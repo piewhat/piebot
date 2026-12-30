@@ -116,13 +116,6 @@ impl GuildQueue {
         dropped
     }
 
-    /// Requeues a track that failed to start at the front of the pending
-    /// queue (after the current track, if any). Used when a track ends
-    /// with no successor or a skip fails to advance the queue.
-    pub fn requeue_front(&mut self, track: QueuedTrack) {
-        self.pending.insert(0, track);
-    }
-
     /// Returns a failed-to-start current track to the front of the pending
     /// queue so it can be retried later without falsely displaying it as
     /// currently playing.
@@ -150,9 +143,7 @@ impl GuildQueue {
 pub fn decode_load_result(result: Track) -> Result<Vec<QueuedTrack>, String> {
     let Some(data) = result.data else {
         return match result.load_type {
-            lavalink_rs::model::track::TrackLoadType::Empty => {
-                Err("No results found.".to_string())
-            }
+            lavalink_rs::model::track::TrackLoadType::Empty => Err("No results found.".to_string()),
             _ => Err("The music server returned no track data.".to_string()),
         };
     };
@@ -290,18 +281,6 @@ mod tests {
     }
 
     #[test]
-    fn requeue_front_inserts_at_the_head() {
-        let mut queue = GuildQueue::new();
-        queue.start(queued_track_from_test("a"));
-        queue.push([queued_track_from_test("c")]);
-        queue.requeue_front(queued_track_from_test("b"));
-        assert_eq!(queue.pending()[0].title, "b");
-        assert_eq!(queue.pending()[1].title, "c");
-        assert_eq!(queue.len(), 3);
-        assert_eq!(queue.advance().map(|t| t.title), Some("b".to_string()));
-    }
-
-    #[test]
     fn retry_front_clears_current_and_keeps_pending_order() {
         let mut queue = GuildQueue::new();
         queue.start(queued_track_from_test("failed"));
@@ -310,12 +289,13 @@ mod tests {
         assert!(queue.now_playing().is_none());
         assert_eq!(queue.pending()[0].title, "failed");
         assert_eq!(queue.pending()[1].title, "next");
+        assert_eq!(queue.advance().map(|t| t.title), Some("failed".to_string()));
     }
 
     #[test]
-    fn requeue_front_on_empty_queue_starts_next() {
+    fn retry_front_on_empty_queue_queues_the_track() {
         let mut queue = GuildQueue::new();
-        queue.requeue_front(queued_track_from_test("x"));
+        queue.retry_front(queued_track_from_test("x"));
         assert!(queue.now_playing().is_none());
         assert_eq!(queue.pending()[0].title, "x");
         assert_eq!(queue.len(), 1);
@@ -372,9 +352,11 @@ mod tests {
     #[test]
     fn decode_empty_is_a_user_facing_error() {
         let value = serde_json::json!({ "loadType": "empty", "data": null });
-        assert!(decode_load_result(result(value))
-            .expect_err("empty is an error")
-            .contains("No results"));
+        assert!(
+            decode_load_result(result(value))
+                .expect_err("empty is an error")
+                .contains("No results")
+        );
     }
 
     #[test]
@@ -383,8 +365,10 @@ mod tests {
             "loadType": "error",
             "data": { "message": "Something exploded", "severity": "fault", "cause": "test" }
         });
-        assert!(decode_load_result(result(value))
-            .expect_err("error is an error")
-            .contains("Something exploded"));
+        assert!(
+            decode_load_result(result(value))
+                .expect_err("error is an error")
+                .contains("Something exploded")
+        );
     }
 }

@@ -104,14 +104,7 @@ async fn run() -> Result<()> {
         if password.is_empty() {
             tracing::warn!("LAVALINK_PASSWORD is empty; Lavalink requests may be rejected.");
         }
-        Some(
-            crate::voice::lavalink::LavalinkClient::new(
-                url,
-                password,
-                u64::from(user_id),
-            )
-            .await?,
-        )
+        Some(crate::voice::lavalink::LavalinkClient::new(url, password, u64::from(user_id)).await?)
     } else {
         info!("LAVALINK_URL is not set; music playback is disabled.");
         None

@@ -5,9 +5,9 @@
 //! FFmpeg decodes it into PCM for the LiveKit audio source. No Lavalink player
 //! or Discord voice-state integration is used.
 
-pub mod livekit_connect;
 pub mod ffmpeg;
 pub mod lavalink;
+pub mod livekit_connect;
 pub mod queue;
 mod session;
 pub mod target;

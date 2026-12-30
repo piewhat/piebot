@@ -9,10 +9,7 @@
 use std::{process::Stdio, time::Duration};
 
 use futures_util::StreamExt;
-use livekit::webrtc::{
-    audio_frame::AudioFrame,
-    audio_source::native::NativeAudioSource,
-};
+use livekit::webrtc::{audio_frame::AudioFrame, audio_source::native::NativeAudioSource};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     process::{Child, Command},
@@ -272,8 +269,10 @@ fn spawn_ffmpeg() -> Result<Child, String> {
 async fn capture_pcm(source: &NativeAudioSource, frame_bytes: &[u8]) -> bool {
     debug_assert_eq!(frame_bytes.len(), FRAME_BYTES);
     let samples: Vec<i16> = frame_bytes
-        .chunks_exact(2)
-        .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| i16::from_le_bytes(*pair))
         .collect();
     let frame = AudioFrame {
         data: samples.into(),

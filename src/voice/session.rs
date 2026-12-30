@@ -47,9 +47,9 @@ use tracing::{debug, info, warn};
 use crate::{
     error::{AppError, Result},
     voice::{
-        livekit_connect::LiveKitConnectConfig,
-        ffmpeg::{self, NUM_CHANNELS, SAMPLE_RATE, PumpOutcome},
+        ffmpeg::{self, NUM_CHANNELS, PumpOutcome, SAMPLE_RATE},
         lavalink::{LavalinkClient, normalize_identifier},
+        livekit_connect::LiveKitConnectConfig,
         queue::{GuildQueue, QueuedTrack, decode_load_result, format_duration},
     },
 };

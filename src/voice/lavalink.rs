@@ -10,11 +10,7 @@ use std::time::Duration;
 
 use lavalink_rs::{
     client::LavalinkClient as LavalinkRsClient,
-    model::{
-        UserId as LavalinkUserId,
-        client::NodeDistributionStrategy,
-        events::Events,
-    },
+    model::{UserId as LavalinkUserId, client::NodeDistributionStrategy, events::Events},
     node::NodeBuilder,
 };
 use reqwest::{Client, StatusCode, Url};
@@ -75,7 +71,9 @@ impl LavalinkClient {
             exn::Exn::new(AppError::config("LAVALINK_URL does not contain a hostname"))
         })?;
         let port = parsed.port_or_known_default().ok_or_else(|| {
-            exn::Exn::new(AppError::config("LAVALINK_URL does not contain a valid port"))
+            exn::Exn::new(AppError::config(
+                "LAVALINK_URL does not contain a valid port",
+            ))
         })?;
         let hostname = if host.starts_with('[') {
             format!("{host}:{port}")
@@ -130,10 +128,7 @@ impl LavalinkClient {
     }
 
     /// Resolves a search query or media URL using the typed Lavalink v4 API.
-    pub async fn load_tracks(
-        &self,
-        identifier: &str,
-    ) -> Result<lavalink_rs::model::track::Track> {
+    pub async fn load_tracks(&self, identifier: &str) -> Result<lavalink_rs::model::track::Track> {
         self.node.http.load_tracks(identifier).await.map_err(|err| {
             exn::Exn::new(AppError::internal(format!(
                 "Lavalink loadtracks request failed: {err}"
