@@ -14,6 +14,7 @@ use lavalink_rs::{
     node::NodeBuilder,
 };
 use reqwest::{Client, StatusCode, Url};
+use tracing::{info, warn};
 
 use crate::error::{AppError, Result};
 
@@ -22,11 +23,14 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// would otherwise hold the decoder open until FFmpeg's own inactivity timeout;
 /// failing fast lets playback retry the track instead of hanging.
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
-/// YouTube's MP4/AAC audio-only format (44.1 kHz stereo, ~128 kbps). Asking for
-/// it avoids the plugin's `getBestFormat()` pick, which can be a muxed
+/// YouTube's audio-only formats, in preference order: itag 140 (MP4/AAC,
+/// 44.1 kHz stereo, ~128 kbps) then itag 251 (WebM/Opus, ~160 kbps). Asking
+/// for one avoids the plugin's `getBestFormat()` pick, which can be a muxed
 /// video+audio format that downloads several times more bytes and widens the
-/// window for a mid-body truncation.
-const AUDIO_ONLY_ITAG: u32 = 140;
+/// window for a mid-body truncation. The second entry covers plugin builds
+/// where adaptive AAC has no direct URL (SABR-only) but Opus does, and the
+/// unadorned request is kept as the last resort.
+const AUDIO_ONLY_ITAGS: [u32; 2] = [140, 251];
 
 /// Piebot's Lavalink integration. The SDK client is retained for the
 /// lifetime of its node/WebSocket task; the exposed node HTTP client performs
@@ -140,9 +144,13 @@ impl LavalinkClient {
     /// official YouTube Source plugin. This is not Lavalink's `/v4/loadstream`
     /// route and does not return PCM; FFmpeg performs decoding/resampling.
     ///
-    /// The request asks for an audio-only format via `?itag=140`. Older plugin
-    /// builds and videos without that format reject it with HTTP 400, so a 400
-    /// is retried once without the query (the plugin's own best-format pick).
+    /// The request asks for an audio-only format via `?itag=`, trying
+    /// [`AUDIO_ONLY_ITAGS`] in order. Older plugin builds and videos without
+    /// the requested format reject it with HTTP 400; the next candidate is then
+    /// tried, and if every candidate is rejected the request is repeated
+    /// without the query (the plugin's own best-format pick, usually muxed).
+    /// Which branch was taken is logged, because a muxed fallback plays but
+    /// decodes badly and is otherwise invisible.
     pub async fn load_youtube_stream(&self, video_id: &str) -> Result<reqwest::Response> {
         if video_id.is_empty() {
             return Err(exn::Exn::new(AppError::internal(
@@ -151,26 +159,15 @@ impl LavalinkClient {
         }
 
         let encoded_id = urlencoding::encode(video_id);
-        let with_itag = format!(
-            "{}/youtube/stream/{encoded_id}?itag={AUDIO_ONLY_ITAG}",
-            self.base_url
-        );
-        let response = self.send_stream_request(&with_itag).await?;
-        if response.status().is_success() {
-            return Ok(response);
-        }
+        for itag in AUDIO_ONLY_ITAGS {
+            let url = format!("{}/youtube/stream/{encoded_id}?itag={itag}", self.base_url);
+            let response = self.send_stream_request(&url).await?;
+            if response.status().is_success() {
+                log_stream_selection(&response, Some(itag));
+                return Ok(response);
+            }
 
-        if response.status() == StatusCode::BAD_REQUEST {
-            let body = response.text().await.unwrap_or_default();
-            if is_unknown_itag(&body) {
-                // The plugin has no such format for this video (or predates
-                // the `itag` parameter): fall back to its default format
-                // selection.
-                let url = format!("{}/youtube/stream/{encoded_id}", self.base_url);
-                let response = self.send_stream_request(&url).await?;
-                if response.status().is_success() {
-                    return Ok(response);
-                }
+            if response.status() != StatusCode::BAD_REQUEST {
                 let status = response.status();
                 let body = response.text().await.unwrap_or_default();
                 return Err(exn::Exn::new(AppError::internal(format!(
@@ -178,12 +175,36 @@ impl LavalinkClient {
                     truncate(&body, 240)
                 ))));
             }
-            return Err(exn::Exn::new(AppError::internal(format!(
-                "The Lavalink YouTube stream endpoint returned 400 Bad Request: {}",
-                truncate(&body, 240)
-            ))));
+
+            let body = response.text().await.unwrap_or_default();
+            if !is_unknown_itag(&body) {
+                return Err(exn::Exn::new(AppError::internal(format!(
+                    "The Lavalink YouTube stream endpoint returned 400 Bad Request: {}",
+                    truncate(&body, 240)
+                ))));
+            }
+
+            // The plugin has no such format for this video (or predates the
+            // `itag` parameter): try the next candidate, then the default
+            // format selection.
+            warn!(
+                video_id = %video_id,
+                itag,
+                body = %truncate(&body, 240),
+                "Lavalink rejected the requested audio-only itag"
+            );
         }
 
+        warn!(
+            video_id = %video_id,
+            "Every audio-only itag was rejected; falling back to the plugin's default format, which is likely a muxed video+audio stream"
+        );
+        let url = format!("{}/youtube/stream/{encoded_id}", self.base_url);
+        let response = self.send_stream_request(&url).await?;
+        if response.status().is_success() {
+            log_stream_selection(&response, None);
+            return Ok(response);
+        }
         let status = response.status();
         let body = response.text().await.unwrap_or_default();
         Err(exn::Exn::new(AppError::internal(format!(
@@ -215,6 +236,44 @@ pub fn normalize_identifier(query: &str) -> String {
     }
 }
 
+/// Logs which stream format the plugin actually served. A `Content-Type` that
+/// is not `audio/*` means the body is probably a muxed video+audio container,
+/// which FFmpeg can decode but which tends to fail mid-track; that case is
+/// logged at WARN so it shows up in a default `RUST_LOG`.
+fn log_stream_selection(response: &reqwest::Response, itag: Option<u32>) {
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok());
+    let content_length = response.content_length();
+
+    if is_muxed_content_type(content_type) {
+        warn!(
+            itag = ?itag,
+            content_type = content_type.unwrap_or("<missing>"),
+            content_length,
+            "Lavalink served a non-audio-only stream; a muxed video+audio body will be decoded"
+        );
+    } else {
+        info!(
+            itag = ?itag,
+            content_type = content_type.unwrap_or("<missing>"),
+            content_length,
+            "Selected the audio-only YouTube stream"
+        );
+    }
+}
+
+/// Whether a stream response `Content-Type` indicates a muxed video+audio
+/// container instead of an audio-only stream. A missing header is treated as
+/// muxed, since the plugin's default pick is a progressive video+audio format.
+fn is_muxed_content_type(content_type: Option<&str>) -> bool {
+    match content_type {
+        Some(value) => !value.to_ascii_lowercase().starts_with("audio/"),
+        None => true,
+    }
+}
+
 /// Whether a YouTube Source plugin HTTP 400 body means the requested `itag`
 /// could not be used, so the caller should fall back to the plugin's default
 /// format selection. The plugin answers `"No formats found with the requested
@@ -237,7 +296,7 @@ fn truncate(text: &str, max_chars: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_unknown_itag, normalize_identifier};
+    use super::{AUDIO_ONLY_ITAGS, is_muxed_content_type, is_unknown_itag, normalize_identifier};
 
     #[test]
     fn urls_pass_through() {
@@ -262,6 +321,20 @@ mod tests {
     #[test]
     fn whitespace_is_trimmed() {
         assert_eq!(normalize_identifier("  daft punk  "), "ytsearch:daft punk");
+    }
+
+    #[test]
+    fn audio_only_itags_prefer_aac_then_opus() {
+        assert_eq!(AUDIO_ONLY_ITAGS, [140, 251]);
+    }
+
+    #[test]
+    fn audio_content_types_are_not_muxed() {
+        assert!(!is_muxed_content_type(Some("audio/mp4")));
+        assert!(!is_muxed_content_type(Some("Audio/WebM; charset=utf-8")));
+        assert!(is_muxed_content_type(Some("video/mp4")));
+        assert!(is_muxed_content_type(Some("application/octet-stream")));
+        assert!(is_muxed_content_type(None));
     }
 
     #[test]
