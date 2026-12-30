@@ -3,9 +3,15 @@
 //! Flow: parse `n` (`1..=100`, see [`MAX_CLEAR_COUNT`]; no argument means
 //! [`DEFAULT_CLEAR_COUNT`] and `all` means `MAX_CLEAR_COUNT`), check the caller
 //! may manage messages, fetch up to `n` messages *older than the command
-//! message* with `ListChannelMessages` (`before = <command message id>`),
-//! filter out message types the API refuses to delete
-//! (`MessageType::can_be_deleted`), then delete the rest.
+//! message* (`before = <command message id>`), filter out message types the
+//! API refuses to delete (`MessageType::can_be_deleted`), then delete the
+//! rest.
+//!
+//! The fetch uses [`ListMessagesManual`], a local endpoint that builds the
+//! query string by hand, instead of `ListChannelMessages`: the latter's
+//! `ListChannelMessagesParams` has no `skip_serializing_if` on its `Option`
+//! fields, so `serde_qs` emits bare keys (`...&after&around`) and the Fluxer
+//! API rejects the resulting empty values with HTTP 400.
 //!
 //! Deletion uses the bulk endpoint (`ChannelExt::bulk_delete_messages`) first
 //! — the API caps a bulk delete at 100 ids (`CannotDeleteMoreThan100Messages`),
@@ -18,16 +24,21 @@
 //! The invoking `!clear` message is never deleted: fetching `before` it keeps
 //! it out of the candidate set and leaves it in place for the summary reply.
 
-use exn::ResultExt;
+use exn::Exn;
 use fluxer_neptunium::{
-    cache::CachedMessage,
-    http::endpoints::channel::ListChannelMessagesParams,
-    model::id::{
-        Id,
-        marker::{ChannelMarker, GuildMarker, MessageMarker},
+    cache::{CacheValue, CachedMessage},
+    client::ClientError,
+    http::{endpoints::Endpoint, request::Request},
+    model::{
+        channel::message::Message,
+        id::{
+            Id,
+            marker::{ChannelMarker, GuildMarker, MessageMarker},
+        },
     },
     prelude::*,
 };
+use reqwest::Method;
 
 use crate::{
     commands::parse::{ClearArgs, MAX_CLEAR_COUNT},
@@ -81,20 +92,37 @@ pub async fn handle(
 
     // Messages *before* the command message, newest first by API convention
     // (re-sorted below so the deletion order does not depend on that).
-    let mut messages = channel_id
-        .list_messages(
-            fluxer,
-            ListChannelMessagesParams {
-                limit: Some(count),
-                before: Some(message.id),
-                after: None,
-                around: None,
-            },
-        )
-        .await
-        .or_raise(|| {
-            AppError::internal(format!("Failed to fetch messages in channel {channel_id}"))
-        })?;
+    let endpoint = ListMessagesManual {
+        channel_id,
+        limit: count,
+        before: message.id,
+    };
+    let raw_messages = match fluxer.get_http_client().execute(endpoint).await {
+        Ok(messages) => messages,
+        Err(err) => {
+            let err = ClientError::from(err);
+            // A 403 means the bot itself cannot read the channel; the caller
+            // cannot fix that, so say whose permission is missing.
+            if matches!(err, ClientError::HttpForbidden(_)) {
+                crate::error::fluxer(message.reply(fluxer, permission_error()).await)?;
+                return Ok(());
+            }
+            // Keep the `ClientError` in the chain (as an `AppError::Fluxer`
+            // frame) instead of flattening the API detail into a string.
+            return Err(
+                Exn::new(AppError::Fluxer(err)).raise(AppError::internal(format!(
+                    "Failed to fetch messages in channel {channel_id}"
+                ))),
+            );
+        }
+    };
+    // Mirror what `ListChannelMessages`' cached execution does: insert every
+    // fetched message into the cache and hand back the cached handles.
+    let cache = &fluxer.cache;
+    let mut messages: Vec<Cached<CachedMessage>> = raw_messages
+        .into_iter()
+        .map(|msg| CachedMessage::from_message(msg, cache).insert_and_return(cache))
+        .collect();
     messages.sort_by_key(|msg| std::cmp::Reverse(msg.id.into_inner()));
 
     // Skip message types the API will not delete (system messages such as
@@ -116,6 +144,44 @@ pub async fn handle(
     };
     crate::error::fluxer(message.reply(fluxer, report.render()).await)?;
     Ok(())
+}
+
+/// `GET /channels/{id}/messages?limit=..&before=..`, serializing only the
+/// parameters that are actually set.
+///
+/// This exists because `fluxer_neptunium::http::endpoints::channel::ListChannelMessages`
+/// serializes its `Option` params without `skip_serializing_if`, producing
+/// empty keys (`&after&around`) that the Fluxer API rejects with HTTP 400.
+#[derive(Debug, Clone, Copy)]
+struct ListMessagesManual {
+    channel_id: Id<ChannelMarker>,
+    limit: u8,
+    before: Id<MessageMarker>,
+}
+
+impl Endpoint for ListMessagesManual {
+    type Response = Vec<Message>;
+
+    fn into_request(self) -> Request {
+        Request::builder()
+            .params(list_messages_query(self.limit, self.before))
+            .method(Method::GET)
+            .path(format!("/channels/{}/messages", self.channel_id))
+            .build()
+    }
+}
+
+/// Builds the query string for [`ListMessagesManual`]: only `limit` and
+/// `before`, never empty-valued keys.
+fn list_messages_query(limit: u8, before: Id<MessageMarker>) -> String {
+    format!("limit={limit}&before={before}")
+}
+
+/// The reply when the bot cannot read the channel's history.
+fn permission_error() -> String {
+    "I do not have permission to read this channel's message history. I need the \
+     View Channel and Read Message History permissions here."
+        .to_string()
 }
 
 /// The reply to `!clear <non-number>`: names the offending token and shows the
@@ -300,6 +366,32 @@ mod tests {
             report.render(),
             "No messages were deleted. 2 messages could not be deleted."
         );
+    }
+
+    #[test]
+    fn manual_list_request_has_no_empty_query_keys() {
+        let endpoint = ListMessagesManual {
+            channel_id: Id::new(111),
+            limit: 10,
+            before: Id::new(222),
+        };
+        let request = endpoint.into_request();
+        assert_eq!(request.method, Method::GET);
+        assert_eq!(request.path, "/channels/111/messages");
+        let params = request.params.expect("query string present");
+        assert_eq!(params, "limit=10&before=222");
+        // Regression guard for the bug this endpoint works around:
+        // `serde_qs` of `ListChannelMessagesParams` emitted bare keys.
+        assert!(!params.contains("after"));
+        assert!(!params.contains("around"));
+        assert!(!params.contains("&&"));
+    }
+
+    #[test]
+    fn permission_error_names_the_required_permissions() {
+        let msg = permission_error();
+        assert!(msg.contains("View Channel"));
+        assert!(msg.contains("Read Message History"));
     }
 
     #[test]

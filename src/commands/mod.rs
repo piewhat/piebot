@@ -127,7 +127,7 @@ impl EventHandler for Handler {
             None => self.dispatch_dm(&ctx, &message, input).await,
         };
         if let Err(err) = result {
-            tracing::error!(%err, "Failed to handle command");
+            tracing::error!(?err, "Failed to handle command");
             let _ = message
                 .reply(&ctx, "Something went wrong handling that command.")
                 .await;
