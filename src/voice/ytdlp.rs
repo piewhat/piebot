@@ -13,7 +13,7 @@
 
 use std::{path::PathBuf, process::Stdio, time::Duration};
 
-use reqwest::{Client, Url};
+use reqwest::{Client, StatusCode, Url};
 use tokio::process::Command;
 use tracing::info;
 
@@ -39,6 +39,14 @@ const STREAM_HOST_SUFFIX: &str = ".googlevideo.com";
 const STDERR_TAIL_CHARS: usize = 400;
 /// How much of a non-success response body to include in an error message.
 const BODY_TAIL_CHARS: usize = 240;
+/// Total GET attempts for the resolved media URL. A freshly minted `n=`-signed
+/// googlevideo URL is rejected by the edge with an empty `403` for a few
+/// seconds; the same URL succeeds once it settles.
+const STREAM_ATTEMPTS: u32 = 4;
+/// Backoff before the first 403 retry; doubles per attempt (1.5s, 3s, 6s), so
+/// the retry sleeps total 10.5s and stay inside the session layer's 20s
+/// network timeout.
+const STREAM_RETRY_BASE: Duration = Duration::from_millis(1500);
 
 /// Literal yt-dlp arguments used for every resolution. `--js-runtimes deno`
 /// names the JS runtime yt-dlp needs to solve YouTube's player challenges;
@@ -111,17 +119,34 @@ impl YtdlpResolver {
             host = url.host_str().unwrap_or("<missing>"),
             "Resolved the media stream URL with yt-dlp"
         );
-        let response = self
-            .client
-            .get(url)
-            .send()
-            .await
-            .map_err(|err| exn::Exn::new(AppError::Http(err)))?;
+        let mut attempt: u32 = 1;
+        let response = loop {
+            let response = self
+                .client
+                .get(url.clone())
+                .send()
+                .await
+                .map_err(|err| exn::Exn::new(AppError::Http(err)))?;
+            if is_retryable_status(response.status()) && attempt < STREAM_ATTEMPTS {
+                let delay = retry_delay(attempt);
+                info!(
+                    video_id = %video_id,
+                    attempt,
+                    delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
+                    "The media stream was rejected while the signed URL settles; retrying"
+                );
+                tokio::time::sleep(delay).await;
+                attempt += 1;
+                continue;
+            }
+            break response;
+        };
         let status = response.status();
         if !status.is_success() {
             let body = response.text().await.unwrap_or_default();
             return Err(exn::Exn::new(AppError::internal(format!(
-                "The resolved media stream returned {status}: {}",
+                "The resolved media stream returned {status} after {attempt} attempt(s) (n-signed URL: {}): {}",
+                has_n_param(&url),
                 tail(&body, BODY_TAIL_CHARS)
             ))));
         }
@@ -176,6 +201,23 @@ impl YtdlpResolver {
 
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     }
+}
+
+/// Whether a media GET response should be retried: only `403`, which is what
+/// the edge returns for a fresh `n=`-signed URL that has not settled yet.
+fn is_retryable_status(status: StatusCode) -> bool {
+    status == StatusCode::FORBIDDEN
+}
+
+/// Backoff before retry number `attempt` (1-based): `STREAM_RETRY_BASE`
+/// doubled `attempt - 1` times.
+fn retry_delay(attempt: u32) -> Duration {
+    STREAM_RETRY_BASE.saturating_mul(1u32 << attempt.saturating_sub(1).min(16))
+}
+
+/// Whether the stream URL carries an `n=` signature parameter (diagnostic).
+fn has_n_param(url: &Url) -> bool {
+    url.query_pairs().any(|(key, _)| key == "n")
 }
 
 /// Whether `video_id` is a plausible YouTube video id. YouTube ids are 11
@@ -261,9 +303,10 @@ fn tail(text: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        YTDLP_BASE_ARGS, is_valid_video_id, parse_stream_url, resolve_args, tail,
-        validate_stream_url,
+        STREAM_ATTEMPTS, STREAM_RETRY_BASE, YTDLP_BASE_ARGS, has_n_param, is_retryable_status,
+        is_valid_video_id, parse_stream_url, resolve_args, retry_delay, tail, validate_stream_url,
     };
+    use reqwest::StatusCode;
 
     const SAMPLE_URL: &str =
         "https://rr3---sn-gjo-2iaz.googlevideo.com/videoplayback?expire=1&itag=140";
@@ -340,6 +383,37 @@ mod tests {
             "yt-dlp returned no stream URL."
         );
         assert!(parse_stream_url("https://example.com/x").is_err());
+    }
+
+    #[test]
+    fn only_403_is_retried() {
+        assert!(is_retryable_status(StatusCode::FORBIDDEN));
+        assert!(!is_retryable_status(StatusCode::OK));
+        assert!(!is_retryable_status(StatusCode::NOT_FOUND));
+        assert!(!is_retryable_status(StatusCode::TOO_MANY_REQUESTS));
+        assert!(!is_retryable_status(StatusCode::INTERNAL_SERVER_ERROR));
+    }
+
+    #[test]
+    fn retry_delays_double_and_fit_the_network_timeout() {
+        assert_eq!(retry_delay(1), STREAM_RETRY_BASE);
+        assert_eq!(retry_delay(2), STREAM_RETRY_BASE * 2);
+        assert_eq!(retry_delay(3), STREAM_RETRY_BASE * 4);
+        let total: std::time::Duration = (1..STREAM_ATTEMPTS).map(retry_delay).sum();
+        assert_eq!(total, std::time::Duration::from_millis(10_500));
+        // The session layer bounds the whole call with a 20s network timeout.
+        assert!(total < std::time::Duration::from_secs(20));
+    }
+
+    #[test]
+    fn n_param_is_detected_in_the_query() {
+        let signed = validate_stream_url(
+            "https://rr3---sn-gjo-2iaz.googlevideo.com/videoplayback?itag=140&n=abc123&expire=1",
+        )
+        .expect("signed url should validate");
+        assert!(has_n_param(&signed));
+        let unsigned = validate_stream_url(SAMPLE_URL).expect("sample url should validate");
+        assert!(!has_n_param(&unsigned));
     }
 
     #[test]
