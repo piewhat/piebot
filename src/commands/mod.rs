@@ -232,6 +232,21 @@ impl Handler {
             parse::Command::Queue => {
                 voice::handle_queue(self.ctx.as_ref(), fluxer, message, guild_id).await
             }
+            parse::Command::Pause => {
+                voice::handle_pause(self.ctx.as_ref(), fluxer, message, guild_id).await
+            }
+            parse::Command::Resume => {
+                voice::handle_resume(self.ctx.as_ref(), fluxer, message, guild_id).await
+            }
+            parse::Command::Restart => {
+                voice::handle_restart(self.ctx.as_ref(), fluxer, message, guild_id).await
+            }
+            parse::Command::Prev => {
+                voice::handle_prev(self.ctx.as_ref(), fluxer, message, guild_id).await
+            }
+            parse::Command::Volume(args) => {
+                voice::handle_volume(self.ctx.as_ref(), fluxer, message, guild_id, args).await
+            }
             parse::Command::Help(topic) => {
                 help::handle(fluxer, message, &self.ctx.config.prefix, topic.as_deref()).await
             }

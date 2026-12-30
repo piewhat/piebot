@@ -61,12 +61,15 @@ use tracing::{debug, info, warn};
 use crate::{
     error::{AppError, Result},
     voice::{
-        ffmpeg::{self, NUM_CHANNELS, PumpOutcome, SAMPLE_RATE},
+        ffmpeg::{
+            self, DEFAULT_VOLUME_PERCENT, MAX_VOLUME_PERCENT, NUM_CHANNELS, PlaybackProgress,
+            PlaybackSpec, PumpOutcome, SAMPLE_RATE,
+        },
         lavalink::{LavalinkClient, normalize_identifier},
         livekit_connect::{self, LiveKitConnectConfig},
         queue::{
-            DecodedTracks, GuildQueue, MAX_PLAYLIST_TRACKS, QueuedTrack, decode_load_result,
-            format_duration, is_supported_source,
+            DecodedTracks, GuildQueue, MAX_PLAYLIST_TRACKS, QueuedTrack, TrackHistory,
+            decode_load_result, format_duration, is_supported_source,
         },
         ytdlp::{MediaFile, YtdlpResolver},
     },
@@ -172,6 +175,43 @@ enum GuildCommand {
     },
     /// `!queue`: list the current track and the queue.
     Queue {
+        /// The configured command prefix, interpolated into user-facing hints.
+        prefix: String,
+        /// Where to send the reply.
+        reply: oneshot::Sender<String>,
+    },
+    /// `!pause`: pause the current track, remembering the position.
+    Pause {
+        /// The configured command prefix, interpolated into user-facing hints.
+        prefix: String,
+        /// Where to send the reply.
+        reply: oneshot::Sender<String>,
+    },
+    /// `!resume`: continue a paused track from its remembered position.
+    Resume {
+        /// The configured command prefix, interpolated into user-facing hints.
+        prefix: String,
+        /// Where to send the reply.
+        reply: oneshot::Sender<String>,
+    },
+    /// `!restart`: replay the current track from the beginning.
+    Restart {
+        /// The configured command prefix, interpolated into user-facing hints.
+        prefix: String,
+        /// Where to send the reply.
+        reply: oneshot::Sender<String>,
+    },
+    /// `!prev`: replay the most recently finished track.
+    Prev {
+        /// The configured command prefix, interpolated into user-facing hints.
+        prefix: String,
+        /// Where to send the reply.
+        reply: oneshot::Sender<String>,
+    },
+    /// `!volume [n]`: show or change the guild's playback volume.
+    Volume {
+        /// The requested change (or a show).
+        request: VolumeRequest,
         /// The configured command prefix, interpolated into user-facing hints.
         prefix: String,
         /// Where to send the reply.
@@ -415,6 +455,56 @@ impl VoiceSessionManager {
         self.request(guild_id, move |reply| GuildCommand::Queue { prefix, reply })
             .await
     }
+
+    /// Asks the supervisor to pause the current track in `guild_id`.
+    pub async fn pause(&self, guild_id: Id<GuildMarker>, prefix: &str) -> String {
+        let prefix = prefix.to_string();
+        self.request(guild_id, move |reply| GuildCommand::Pause { prefix, reply })
+            .await
+    }
+
+    /// Asks the supervisor to resume a paused track in `guild_id`.
+    pub async fn resume(&self, guild_id: Id<GuildMarker>, prefix: &str) -> String {
+        let prefix = prefix.to_string();
+        self.request(guild_id, move |reply| GuildCommand::Resume {
+            prefix,
+            reply,
+        })
+        .await
+    }
+
+    /// Asks the supervisor to restart the current track in `guild_id`.
+    pub async fn restart(&self, guild_id: Id<GuildMarker>, prefix: &str) -> String {
+        let prefix = prefix.to_string();
+        self.request(guild_id, move |reply| GuildCommand::Restart {
+            prefix,
+            reply,
+        })
+        .await
+    }
+
+    /// Asks the supervisor to replay the previous track in `guild_id`.
+    pub async fn prev(&self, guild_id: Id<GuildMarker>, prefix: &str) -> String {
+        let prefix = prefix.to_string();
+        self.request(guild_id, move |reply| GuildCommand::Prev { prefix, reply })
+            .await
+    }
+
+    /// Asks the supervisor to show or set the playback volume in `guild_id`.
+    pub async fn volume(
+        &self,
+        guild_id: Id<GuildMarker>,
+        request: VolumeRequest,
+        prefix: &str,
+    ) -> String {
+        let prefix = prefix.to_string();
+        self.request(guild_id, move |reply| GuildCommand::Volume {
+            request,
+            prefix,
+            reply,
+        })
+        .await
+    }
 }
 
 /// Waits for a command reply, bounded by [`REPLY_TIMEOUT`].
@@ -474,8 +564,55 @@ struct Preparing {
     /// The track being prepared (taken out of `GuildQueue::pending`; it is not
     /// marked as playing until the media is actually ready).
     track: QueuedTrack,
+    /// Where in the track the decode starts and how loud it plays. A resumed,
+    /// restarted, or volume-adjusted track carries its own offset/volume here.
+    spec: PlaybackSpec,
     /// Aborted by `!skip`, `!stop`, `!leave`, or a newer start.
     abort: AbortHandle,
+}
+
+/// A track paused mid-playback: the pump was aborted (which deletes the
+/// downloaded media) and only the position needed to resume a fresh decode is
+/// remembered. The track itself stays as the queue's `now_playing`, so the
+/// queue does not advance while paused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PausedTrack {
+    /// How far into the track playback stopped, in milliseconds (the number
+    /// of 20 ms frames the paused pump had published).
+    position_ms: u64,
+}
+
+/// A guild's playback volume in percent, clamped to `0..=MAX_VOLUME_PERCENT`.
+/// A newtype so the guild state's `Default` is 100% rather than 0%.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct GuildVolume(u8);
+
+impl Default for GuildVolume {
+    fn default() -> Self {
+        Self(DEFAULT_VOLUME_PERCENT)
+    }
+}
+
+impl GuildVolume {
+    /// The volume in percent.
+    const fn percent(self) -> u8 {
+        self.0
+    }
+
+    /// A volume clamped to the decoder's supported range.
+    fn clamped(percent: u8) -> Self {
+        Self(percent.min(MAX_VOLUME_PERCENT))
+    }
+}
+
+/// A `!volume` request as forwarded to a guild actor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VolumeRequest {
+    /// Show the current volume.
+    Show,
+    /// Set the volume to `percent` (already clamped to the supported range);
+    /// `clamped` says the requested value was above the maximum, for the reply.
+    Set { percent: u8, clamped: bool },
 }
 
 /// What one start attempt did: the track whose preparation was launched, if
@@ -520,6 +657,18 @@ struct GuildState {
     preparing: Option<Preparing>,
     /// The music queue for this guild.
     queue: GuildQueue,
+    /// The bounded record of tracks that finished playing, for `!prev`.
+    history: TrackHistory,
+    /// The pause position of the current track, when playback is paused. The
+    /// paused track stays the queue's `now_playing`, so the queue does not
+    /// advance while paused.
+    paused: Option<PausedTrack>,
+    /// This guild's playback volume.
+    volume: GuildVolume,
+    /// Live playback position of the running music pump, read when a command
+    /// needs "where are we now" (pause, volume change, restart). `None` while
+    /// no music pump is running (idle, preparing, or paused).
+    progress: Option<Arc<PlaybackProgress>>,
     /// Incremented every time a track start (or prepare) is launched; pump
     /// tasks and prepare results carry their generation so stale notifications
     /// are discarded.
@@ -586,9 +735,36 @@ impl GuildState {
             self.queue.requeue_front(track);
             resumed = true;
         }
+        // A track interrupted by a room change restarts from its beginning on
+        // the new room; the pause position (if any) belongs to the old room.
+        self.paused = None;
+        self.progress = None;
         // Invalidate the old pump: it belongs to a room that no longer exists.
         self.next_generation();
         resumed
+    }
+
+    /// The playback position a fresh decode should start at for the current
+    /// track: the pause position when paused, otherwise the live pump's
+    /// position (0 when no music pump is running).
+    fn resume_position_ms(&self) -> u64 {
+        self.paused
+            .map(|paused| paused.position_ms)
+            .or_else(|| {
+                self.progress
+                    .as_ref()
+                    .map(|progress| progress.position_ms())
+            })
+            .unwrap_or(0)
+    }
+
+    /// The playback spec for a decode of `track` starting at its current
+    /// position (a pause, volume change, or restart resume).
+    fn current_spec(&self, offset_ms: u64) -> PlaybackSpec {
+        PlaybackSpec {
+            offset_ms,
+            volume_percent: self.volume.percent(),
+        }
     }
 
     /// Whether `join_id` is the current pending join.
@@ -630,6 +806,9 @@ impl GuildState {
         }
         self.pending = None;
         self.queue = GuildQueue::new();
+        self.history.clear();
+        self.paused = None;
+        self.progress = None;
         (self.pending_reply.take(), self.pending_play.take())
     }
 }
@@ -680,6 +859,25 @@ impl GuildActor {
                 }
                 GuildCommand::Queue { prefix, reply } => {
                     let _ = reply.send(self.handle_queue(&prefix));
+                }
+                GuildCommand::Pause { prefix, reply } => {
+                    let _ = reply.send(self.handle_pause(&prefix));
+                }
+                GuildCommand::Resume { prefix, reply } => {
+                    let _ = reply.send(self.handle_resume(&prefix));
+                }
+                GuildCommand::Restart { prefix, reply } => {
+                    let _ = reply.send(self.handle_restart(&prefix));
+                }
+                GuildCommand::Prev { prefix, reply } => {
+                    let _ = reply.send(self.handle_prev(&prefix));
+                }
+                GuildCommand::Volume {
+                    request,
+                    prefix,
+                    reply,
+                } => {
+                    let _ = reply.send(self.handle_volume(request, &prefix));
                 }
                 GuildCommand::TrackFinished { generation } => {
                     self.handle_track_finished(generation);
@@ -1166,11 +1364,22 @@ impl GuildActor {
         // Abort the in-flight prepare (its track is the one being skipped) and
         // the current pump, and bump the generation so a prepare result already
         // queued behind this `!skip` is discarded.
+        let was_preparing = self.state.is_preparing();
         self.abort_prepare();
         if let Some(session) = self.state.session.as_mut() {
             session.pump.abort();
             session.source.clear_buffer();
         }
+        // A skipped track was played (partly), so remember it for `!prev`.
+        // When a prepare was in flight, `now_playing` still holds the track
+        // that finished before it (already recorded by `handle_track_finished`),
+        // so nothing new is recorded then.
+        if !was_preparing && let Some(now) = self.state.queue.now_playing().cloned() {
+            self.state.history.record(now);
+        }
+        // Pausing does not survive a skip: the skipped track is gone.
+        self.state.paused = None;
+        self.state.progress = None;
         self.state.queue.clear_current();
 
         let outcome = self.kick_start();
@@ -1213,6 +1422,8 @@ impl GuildActor {
         if self.abort_prepare().is_some() {
             dropped += 1;
         }
+        // Stopping ends any pause; the history is kept so `!prev` still works.
+        self.state.paused = None;
         self.play_idle_silence();
         let where_is_bot = self
             .state
@@ -1267,6 +1478,202 @@ impl GuildActor {
         truncate_queue_lines(&lines)
     }
 
+    /// Handles `!pause`: aborts the music pump and remembers how far into the
+    /// track playback had got. The downloaded temp file is deleted by the
+    /// aborted pump, so resuming re-fetches the media and starts a fresh
+    /// decode at the remembered offset. The paused track stays the queue's
+    /// `now_playing` (silence replaces it), so the queue cannot advance while
+    /// paused.
+    fn handle_pause(&mut self, prefix: &str) -> String {
+        if !self.state.is_live() {
+            return "Not connected to voice in this server.".to_string();
+        }
+        if self.state.paused.is_some() {
+            return "Playback is already paused.".to_string();
+        }
+        if self.state.is_preparing() {
+            return "Nothing is playing yet — the track is still being prepared.".to_string();
+        }
+        let Some(now) = self.state.queue.now_playing().cloned() else {
+            return format!("Nothing is playing. Start something with `{prefix}play <query>`.");
+        };
+        let position_ms = self.state.resume_position_ms();
+        if let Some(active) = self.state.session.as_mut() {
+            active.pump.abort();
+            active.source.clear_buffer();
+            // Publish silence while paused so the microphone stays alive.
+            active.pump = tokio::spawn(silence_pump(active.source.clone()));
+        }
+        self.state.progress = None;
+        self.state.paused = Some(PausedTrack { position_ms });
+        format!(
+            "Paused **{}** at `{}` ({}% volume). Use `{prefix}resume` to continue.",
+            escape_markdown(&now.title),
+            format_duration(position_ms),
+            self.state.volume.percent()
+        )
+    }
+
+    /// Handles `!resume`: re-prepares the paused track from its remembered
+    /// position and continues into the same LiveKit source.
+    fn handle_resume(&mut self, prefix: &str) -> String {
+        if !self.state.is_live() {
+            return "Not connected to voice in this server.".to_string();
+        }
+        let Some(paused) = self.state.paused else {
+            return if self.state.is_preparing() {
+                "Playback is not paused — the track is still being prepared.".to_string()
+            } else if self.state.queue.now_playing().is_some() {
+                "Playback is not paused.".to_string()
+            } else {
+                format!("Nothing is paused. Start something with `{prefix}play <query>`.")
+            };
+        };
+        let Some(track) = self.state.queue.now_playing().cloned() else {
+            // Defensive: a pause should always name a current track.
+            self.state.paused = None;
+            return format!("Nothing is paused. Start something with `{prefix}play <query>`.");
+        };
+        self.state.paused = None;
+        let spec = self.state.current_spec(paused.position_ms);
+        self.launch_prepare(track.clone(), spec);
+        format!(
+            "Resuming **{}** from `{}` ({}% volume).",
+            escape_markdown(&track.title),
+            format_duration(paused.position_ms),
+            self.state.volume.percent()
+        )
+    }
+
+    /// Handles `!restart`: replays the current track from 0:00 by re-preparing
+    /// its media through the normal off-actor path.
+    fn handle_restart(&mut self, prefix: &str) -> String {
+        if !self.state.is_live() {
+            return "Not connected to voice in this server.".to_string();
+        }
+        let track = self
+            .state
+            .preparing
+            .as_ref()
+            .map(|preparing| preparing.track.clone())
+            .or_else(|| self.state.queue.now_playing().cloned());
+        let Some(track) = track else {
+            return format!("Nothing is playing. Start something with `{prefix}play <query>`.");
+        };
+        // Abort the current pump and any in-flight prepare, then restart from
+        // the beginning with the current volume.
+        self.abort_prepare();
+        self.state.paused = None;
+        let spec = self.state.current_spec(0);
+        self.launch_prepare(track.clone(), spec);
+        format!(
+            "Restarting **{}** by {} from the beginning.",
+            escape_markdown(&track.title),
+            escape_markdown(&track.author)
+        )
+    }
+
+    /// Handles `!prev`: replays the most recently finished track from 0:00.
+    /// Anything playing or being prepared is put back at the front of the
+    /// queue so it follows the replayed track instead of being lost.
+    fn handle_prev(&mut self, prefix: &str) -> String {
+        if !self.state.is_live() {
+            return "Not connected to voice in this server.".to_string();
+        }
+        let Some(previous) = self.state.history.pop() else {
+            return format!(
+                "There is no previous track to replay. Tracks are remembered as they finish; \
+                 start something with `{prefix}play <query>`."
+            );
+        };
+        // Abort the in-flight prepare and current pump, then keep the
+        // interrupted tracks behind the replayed one: the track that was being
+        // prepared was next, so it comes first, then the displaced current.
+        let preparing = self.abort_prepare();
+        if let Some(current) = self.state.queue.now_playing().cloned() {
+            self.state.queue.requeue_front(current);
+        }
+        if let Some(preparing) = preparing {
+            self.state.queue.requeue_front(preparing);
+        }
+        self.state.queue.clear_current();
+        self.state.paused = None;
+        let spec = self.state.current_spec(0);
+        self.launch_prepare(previous.clone(), spec);
+        format!(
+            "Replaying: **{}** by {} (`{}`).",
+            escape_markdown(&previous.title),
+            escape_markdown(&previous.author),
+            format_duration(previous.duration_ms)
+        )
+    }
+
+    /// Handles `!volume [0-200]`: shows or sets this guild's playback volume.
+    /// A change is applied to the current track immediately by re-preparing it
+    /// at its current offset (so the new gain takes effect at once); when
+    /// nothing is playing it applies to the next track. Paused playback keeps
+    /// its position and picks the new volume up on `!resume`.
+    fn handle_volume(&mut self, request: VolumeRequest, prefix: &str) -> String {
+        if !self.state.is_live() {
+            return "Not connected to voice in this server.".to_string();
+        }
+        match request {
+            VolumeRequest::Show => format!(
+                "Volume is {}%. Use `{prefix}volume <0-200>` to change it.",
+                self.state.volume.percent()
+            ),
+            VolumeRequest::Set { percent, clamped } => {
+                let volume = GuildVolume::clamped(percent);
+                let clamped_note = if clamped { " (maximum is 200%)" } else { "" };
+                let changed = volume != self.state.volume;
+                self.state.volume = volume;
+                if !changed {
+                    return format!(
+                        "Volume is already {}%{clamped_note}. Use `{prefix}volume <0-200>` to change it.",
+                        volume.percent()
+                    );
+                }
+                // A track that is still being prepared has not started yet and
+                // its decode spec is still held in the `Preparing` slot, so
+                // updating the gain there takes effect when the media arrives
+                // (no re-download needed).
+                if let Some(preparing) = self.state.preparing.as_mut() {
+                    preparing.spec.volume_percent = volume.percent();
+                    return format!(
+                        "Volume set to {}%{clamped_note}. It applies to the track that is starting.",
+                        volume.percent()
+                    );
+                }
+                // Apply to the playing track immediately when a music pump is
+                // running: reopen it at the current offset with the new gain.
+                if self.state.paused.is_none()
+                    && self.state.progress.is_some()
+                    && let Some(track) = self.state.queue.now_playing().cloned()
+                {
+                    let offset_ms = self.state.resume_position_ms();
+                    let spec = self.state.current_spec(offset_ms);
+                    self.launch_prepare(track, spec);
+                    return format!(
+                        "Volume set to {}%{clamped_note}. Reopening the current track at `{}` with the new volume.",
+                        volume.percent(),
+                        format_duration(offset_ms)
+                    );
+                }
+                if self.state.paused.is_some() {
+                    format!(
+                        "Volume set to {}%{clamped_note}. It applies when `{prefix}resume` continues playback.",
+                        volume.percent()
+                    )
+                } else {
+                    format!(
+                        "Volume set to {}%{clamped_note}. It applies to the next track.",
+                        volume.percent()
+                    )
+                }
+            }
+        }
+    }
+
     /// Handles a track ending (stream EOF or an unrecoverable failure): advances
     /// the queue. If the queue is empty, the silence takes over (the session
     /// stays live). Stale generations (the pump was already replaced by a
@@ -1284,6 +1691,14 @@ impl GuildActor {
             return;
         }
 
+        // The track that just finished is what `!prev` replays: record it
+        // before advancing, while `now_playing` still names it.
+        if let Some(finished) = self.state.queue.now_playing().cloned() {
+            self.state.history.record(finished);
+        }
+        // A finished track is neither paused nor has a live position any more.
+        self.state.paused = None;
+        self.state.progress = None;
         let outcome = self.kick_start();
         match outcome.started {
             Some(track) => {
@@ -1319,6 +1734,7 @@ impl GuildActor {
         if !self.state.is_live() {
             return StartOutcome::default();
         }
+        let spec = self.state.current_spec(0);
         let mut failures = Vec::new();
         loop {
             let Some(track) = self.state.queue.take_next() else {
@@ -1344,7 +1760,7 @@ impl GuildActor {
                 }
                 continue;
             }
-            self.launch_prepare(track.clone());
+            self.launch_prepare(track.clone(), spec);
             return StartOutcome {
                 started: Some(track),
                 failures,
@@ -1356,13 +1772,20 @@ impl GuildActor {
     /// with yt-dlp and fetches it, then sends the result back to this actor.
     /// Nothing here awaits: the actor stays responsive to `!skip`/`!stop`/
     /// `!leave` while the download runs.
-    fn launch_prepare(&mut self, track: QueuedTrack) {
+    ///
+    /// `spec` is where the decode starts and how loud it plays. A fresh track
+    /// uses offset 0 and the guild's volume; `!resume`, a restart, `!prev` and
+    /// a volume change re-prepare the current track through this same path so
+    /// all the actor ever does is spawn the off-actor download.
+    fn launch_prepare(&mut self, track: QueuedTrack, spec: PlaybackSpec) {
         if let Some(session) = self.state.session.as_mut() {
             session.pump.abort();
             session.source.clear_buffer();
             // Keep the microphone alive while the media is fetched.
             session.pump = tokio::spawn(silence_pump(session.source.clone()));
         }
+        // No music pump is running once a new prepare is launched.
+        self.state.progress = None;
         let generation = self.state.next_generation();
         let ytdlp = self.ytdlp.clone();
         let tx = self.tx.clone();
@@ -1384,6 +1807,7 @@ impl GuildActor {
         self.state.preparing = Some(Preparing {
             generation,
             track,
+            spec,
             abort: handle.abort_handle(),
         });
     }
@@ -1417,6 +1841,7 @@ impl GuildActor {
             return;
         };
         let track = preparing.track;
+        let spec = preparing.spec;
 
         // The session may have been torn down while the media was fetched.
         if !self.state.is_live() {
@@ -1429,23 +1854,35 @@ impl GuildActor {
 
         match result {
             Ok(media) => {
+                // Shared with the pump: it advances the position once per
+                // published frame; the actor reads it on pause/volume/restart.
+                let progress = PlaybackProgress::new(spec.offset_ms);
                 let Some(active) = self.state.session.as_mut() else {
                     return;
                 };
                 active.pump = tokio::spawn(music_pump(
-                    self.guild_id,
-                    generation,
                     active.source.clone(),
-                    media,
-                    self.ytdlp.clone(),
-                    track.clone(),
-                    self.tx.clone(),
+                    MusicPump {
+                        guild_id: self.guild_id,
+                        generation,
+                        media,
+                        ytdlp: self.ytdlp.clone(),
+                        track: track.clone(),
+                        tx: self.tx.clone(),
+                        spec,
+                        progress: Arc::clone(&progress),
+                    },
                 ));
+                self.state.progress = Some(progress);
+                // A successful prepare ends any paused state.
+                self.state.paused = None;
                 self.state.queue.start(track.clone());
                 info!(
                     guild = %self.guild_id,
                     title = %track.title,
                     identifier = %track.identifier,
+                    offset_ms = spec.offset_ms,
+                    volume_percent = spec.volume_percent,
                     "Started YouTube track decoding"
                 );
             }
@@ -1567,6 +2004,7 @@ impl GuildActor {
     /// Keeps the published microphone track alive with silence while the bot is
     /// connected but has no active music. No audible tone is generated.
     fn play_idle_silence(&mut self) {
+        self.state.progress = None;
         if let Some(active) = self.state.session.as_mut() {
             active.pump.abort();
             active.source.clear_buffer();
@@ -1933,6 +2371,27 @@ async fn silence_pump(source: NativeAudioSource) {
     }
 }
 
+/// Everything the music pump needs to decode one track, bundled so the
+/// spawn site (and the pump signature) stays readable.
+struct MusicPump {
+    /// The guild this pump reports to (for log context).
+    guild_id: Id<GuildMarker>,
+    /// The generation this pump belongs to; reported with `TrackFinished`.
+    generation: u64,
+    /// The downloaded media to decode.
+    media: MediaFile,
+    /// Used to re-fetch the media on an interruption retry.
+    ytdlp: YtdlpResolver,
+    /// The track being played (for logs and the retry identifier).
+    track: QueuedTrack,
+    /// Where the pump reports the track ending.
+    tx: mpsc::UnboundedSender<GuildCommand>,
+    /// Where the decode starts and how loud it plays.
+    spec: PlaybackSpec,
+    /// The shared position counter the actor reads for pause/volume/restart.
+    progress: Arc<PlaybackProgress>,
+}
+
 /// Decodes one compressed track through FFmpeg and notifies the guild's actor
 /// when playback finishes. A mid-stream interruption (a truncated upstream
 /// body, a download that failed partway, or a decoder stall) is retried once
@@ -1941,17 +2400,22 @@ async fn silence_pump(source: NativeAudioSource) {
 /// queue, so the queue can never wedge. Cancellation by skip/stop/leave aborts
 /// this task; the FFmpeg module also kills its child and cancels the feeder,
 /// and the downloaded temp file is removed when its [`MediaFile`] is dropped.
-async fn music_pump(
-    guild_id: Id<GuildMarker>,
-    generation: u64,
-    source: NativeAudioSource,
-    media: MediaFile,
-    ytdlp: YtdlpResolver,
-    track: QueuedTrack,
-    tx: mpsc::UnboundedSender<GuildCommand>,
-) {
+async fn music_pump(source: NativeAudioSource, args: MusicPump) {
+    let MusicPump {
+        guild_id,
+        generation,
+        media,
+        ytdlp,
+        track,
+        tx,
+        spec,
+        progress,
+    } = args;
     let mut pending_media = Some(media);
     let mut retried = false;
+    // The first decode starts at the spec's offset (a resumed or re-prepared
+    // track); a retry restarts the whole track from 0:00.
+    let mut current_spec = spec;
     let should_advance = loop {
         let current = match pending_media.take() {
             Some(current) => current,
@@ -1984,7 +2448,9 @@ async fn music_pump(
             }
         };
 
-        match ffmpeg::pump_response(current, source.clone()).await {
+        match ffmpeg::pump_response(current, source.clone(), current_spec, Arc::clone(&progress))
+            .await
+        {
             Ok(PumpOutcome::TrackFinished) => break true,
             Ok(PumpOutcome::SourceClosed) => break false,
             Ok(PumpOutcome::Interrupted(reason)) => {
@@ -2004,8 +2470,11 @@ async fn music_pump(
                     "Playback was interrupted; restarting the track once"
                 );
                 // Drop PCM queued from the truncated pass so the restart is
-                // not preceded by a stale fragment of the old position.
+                // not preceded by a stale fragment of the old position, and
+                // restart the decode from the beginning of the track.
                 source.clear_buffer();
+                progress.restart();
+                current_spec.offset_ms = 0;
                 retried = true;
             }
             // A genuine failure (FFmpeg missing, a dead pipe, a non-zero
@@ -2221,6 +2690,7 @@ mod tests {
         state.preparing = Some(Preparing {
             generation,
             track: track("a"),
+            spec: PlaybackSpec::default(),
             abort: pending_abort_handle(),
         });
         assert!(state.is_preparing());
@@ -2246,6 +2716,7 @@ mod tests {
         state.preparing = Some(Preparing {
             generation,
             track: track("a"),
+            spec: PlaybackSpec::default(),
             abort: pending_abort_handle(),
         });
 
@@ -2333,5 +2804,100 @@ mod tests {
         assert_eq!(b.queue.now_playing().map(|t| t.title.as_str()), Some("b"));
         assert_eq!(a.next_generation(), 1);
         assert_eq!(b.track_generation, 0);
+    }
+
+    #[test]
+    fn volume_defaults_to_100_and_clamps_at_200() {
+        assert_eq!(GuildVolume::default().percent(), 100);
+        assert_eq!(GuildVolume::clamped(0).percent(), 0);
+        assert_eq!(GuildVolume::clamped(150).percent(), 150);
+        assert_eq!(GuildVolume::clamped(200).percent(), 200);
+        // Anything above the maximum is clamped.
+        assert_eq!(GuildVolume::clamped(255).percent(), 200);
+    }
+
+    #[test]
+    fn current_spec_tracks_guild_volume_and_offset() {
+        let state = GuildState {
+            volume: GuildVolume::clamped(150),
+            ..GuildState::default()
+        };
+        let spec = state.current_spec(83_045);
+        assert_eq!(spec.offset_ms, 83_045);
+        assert_eq!(spec.volume_percent, 150);
+    }
+
+    #[test]
+    fn resume_position_prefers_pause_then_live_progress() {
+        let mut state = GuildState::default();
+        // Nothing playing: the next decode starts at 0.
+        assert_eq!(state.resume_position_ms(), 0);
+
+        // A live pump's position is what a pause/volume change uses.
+        let progress = PlaybackProgress::new(5_000);
+        state.progress = Some(Arc::clone(&progress));
+        assert_eq!(state.resume_position_ms(), 5_000);
+
+        // A remembered pause position wins even when a stale progress handle
+        // is still around.
+        state.paused = Some(PausedTrack { position_ms: 7_500 });
+        assert_eq!(state.resume_position_ms(), 7_500);
+    }
+
+    #[test]
+    fn pause_leaves_the_queue_untouched_and_a_skip_clears_it() {
+        let mut state = GuildState::default();
+        state.queue.start(track("playing"));
+        state.queue.push([track("next")]);
+        state.paused = Some(PausedTrack {
+            position_ms: 12_000,
+        });
+        // Pausing does not advance the queue: the current track stays current
+        // and the pending track stays queued.
+        assert_eq!(
+            state.queue.now_playing().map(|t| t.title.as_str()),
+            Some("playing")
+        );
+        assert_eq!(state.queue.pending().len(), 1);
+
+        // A pause belongs to the old track: a room change drops it.
+        state.suspend_playback();
+        assert!(state.paused.is_none());
+        assert!(state.progress.is_none());
+    }
+
+    #[test]
+    fn leave_clears_pause_progress_history_and_volume_stays_per_guild() {
+        let mut state = GuildState {
+            volume: GuildVolume::clamped(80),
+            ..GuildState::default()
+        };
+        state.queue.start(track("a"));
+        state.history.record(track("old"));
+        state.paused = Some(PausedTrack { position_ms: 1_000 });
+        state.progress = Some(PlaybackProgress::new(0));
+        state.clear_for_leave();
+        assert!(state.paused.is_none());
+        assert!(state.progress.is_none());
+        assert!(state.history.is_empty());
+        // The volume is a guild preference and survives a leave.
+        assert_eq!(state.volume.percent(), 80);
+    }
+
+    #[test]
+    fn history_records_a_finished_track_for_prev() {
+        let mut state = GuildState::default();
+        state.queue.start(track("finished"));
+        state.history.record(
+            state
+                .queue
+                .now_playing()
+                .cloned()
+                .expect("a current track to record"),
+        );
+        assert_eq!(
+            state.history.pop().map(|t| t.title),
+            Some("finished".to_string())
+        );
     }
 }

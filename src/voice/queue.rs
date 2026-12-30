@@ -6,6 +6,8 @@
 //! methods, so the whole queue lifecycle is unit-testable without a live
 //! Lavalink server.
 
+use std::collections::VecDeque;
+
 use lavalink_rs::model::track::{Track, TrackData, TrackLoadData};
 
 /// The most tracks a guild queue may hold behind the current track. A
@@ -183,6 +185,65 @@ impl GuildQueue {
 pub struct PushOutcome {
     pub accepted: usize,
     pub dropped: usize,
+}
+
+/// The most tracks remembered per guild for `!prev`, so the memory stays
+/// bounded no matter how long a session runs.
+pub const MAX_HISTORY: usize = 10;
+
+/// A bounded record of the tracks that finished playing in a guild, oldest
+/// first. Only the tray matters for `!prev`: the most recent entry is the one
+/// `!prev` replays, and it is removed when replayed so a second `!prev` walks
+/// further back.
+#[derive(Debug, Default)]
+pub struct TrackHistory {
+    entries: VecDeque<QueuedTrack>,
+}
+
+impl TrackHistory {
+    /// A history that remembers at most `MAX_HISTORY` tracks.
+    //
+    // Only the tests construct an empty history explicitly; the guild state
+    // uses `Default`.
+    #[cfg(test)]
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Records a track that finished playing, dropping the oldest entry when
+    /// the history is full.
+    pub fn record(&mut self, track: QueuedTrack) {
+        if self.entries.len() >= MAX_HISTORY {
+            self.entries.pop_front();
+        }
+        self.entries.push_back(track);
+    }
+
+    /// Takes the most recently finished track out of the history, for `!prev`
+    /// to replay. Removing it means a second `!prev` walks further back
+    /// instead of replaying the same track forever.
+    pub fn pop(&mut self) -> Option<QueuedTrack> {
+        self.entries.pop_back()
+    }
+
+    /// The history entries, oldest first (for tests and diagnostics).
+    #[cfg(test)]
+    pub fn entries(&self) -> impl Iterator<Item = &QueuedTrack> {
+        self.entries.iter()
+    }
+
+    /// Whether the history is empty.
+    #[cfg(test)]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Drops the whole history (a `!prev`-less leave starts a fresh session).
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
 }
 
 /// The tracks decoded from one Lavalink load result, plus what the decoder
@@ -465,6 +526,33 @@ mod tests {
         assert_eq!(queue.clear(), 3);
         assert!(queue.is_empty());
         assert_eq!(queue.clear(), 0);
+    }
+
+    #[test]
+    fn history_is_bounded_and_prev_pops_the_most_recent() {
+        let mut history = TrackHistory::new();
+        assert!(history.is_empty());
+        assert!(history.pop().is_none());
+
+        for i in 0..=MAX_HISTORY {
+            history.record(queued_track_from_test(&format!("t{i}")));
+        }
+        // Recorded MAX_HISTORY + 1 tracks: the oldest was dropped.
+        assert_eq!(history.entries().count(), MAX_HISTORY);
+        assert_eq!(
+            history.entries().next().map(|t| t.title.as_str()),
+            Some("t1")
+        );
+
+        // `!prev` pops the most recent and walks back through the rest.
+        assert_eq!(history.pop().map(|t| t.title), Some("t10".to_string()));
+        assert_eq!(history.pop().map(|t| t.title), Some("t9".to_string()));
+        assert_eq!(history.entries().count(), MAX_HISTORY - 2);
+
+        // `clear` empties the history.
+        history.clear();
+        assert!(history.is_empty());
+        assert!(history.pop().is_none());
     }
 
     #[test]

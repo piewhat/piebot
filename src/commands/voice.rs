@@ -247,6 +247,92 @@ pub async fn handle_queue(
     Ok(())
 }
 
+/// Handles `!pause`.
+pub async fn handle_pause(
+    ctx: &BotContext,
+    fluxer: &Context,
+    message: &CachedMessage,
+    guild_id: Id<GuildMarker>,
+) -> Result<()> {
+    let reply = ctx.services.voice.pause(guild_id, &ctx.config.prefix).await;
+    crate::error::fluxer(message.reply(fluxer, reply).await)?;
+    Ok(())
+}
+
+/// Handles `!resume`.
+pub async fn handle_resume(
+    ctx: &BotContext,
+    fluxer: &Context,
+    message: &CachedMessage,
+    guild_id: Id<GuildMarker>,
+) -> Result<()> {
+    let reply = ctx
+        .services
+        .voice
+        .resume(guild_id, &ctx.config.prefix)
+        .await;
+    crate::error::fluxer(message.reply(fluxer, reply).await)?;
+    Ok(())
+}
+
+/// Handles `!restart`.
+pub async fn handle_restart(
+    ctx: &BotContext,
+    fluxer: &Context,
+    message: &CachedMessage,
+    guild_id: Id<GuildMarker>,
+) -> Result<()> {
+    let reply = ctx
+        .services
+        .voice
+        .restart(guild_id, &ctx.config.prefix)
+        .await;
+    crate::error::fluxer(message.reply(fluxer, reply).await)?;
+    Ok(())
+}
+
+/// Handles `!prev`.
+pub async fn handle_prev(
+    ctx: &BotContext,
+    fluxer: &Context,
+    message: &CachedMessage,
+    guild_id: Id<GuildMarker>,
+) -> Result<()> {
+    let reply = ctx.services.voice.prev(guild_id, &ctx.config.prefix).await;
+    crate::error::fluxer(message.reply(fluxer, reply).await)?;
+    Ok(())
+}
+
+/// Handles `!volume [0-200]`.
+pub async fn handle_volume(
+    ctx: &BotContext,
+    fluxer: &Context,
+    message: &CachedMessage,
+    guild_id: Id<GuildMarker>,
+    args: crate::commands::parse::VolumeArgs,
+) -> Result<()> {
+    use crate::commands::parse::VolumeArgs;
+    use crate::voice::VolumeRequest;
+
+    let prefix = &ctx.config.prefix;
+    let (request, early_reply) = match args {
+        VolumeArgs::Show => (VolumeRequest::Show, None),
+        VolumeArgs::Set { percent, clamped } => (VolumeRequest::Set { percent, clamped }, None),
+        VolumeArgs::NotANumber { token } => (
+            VolumeRequest::Show,
+            Some(format!(
+                "`{token}` is not a volume. Use `{prefix}volume <0-200>`, e.g. `{prefix}volume 150`."
+            )),
+        ),
+    };
+    let reply = match early_reply {
+        Some(msg) => msg,
+        None => ctx.services.voice.volume(guild_id, request, prefix).await,
+    };
+    crate::error::fluxer(message.reply(fluxer, reply).await)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::format_channel_names;

@@ -14,4 +14,4 @@ pub mod target;
 pub mod voice_states;
 pub mod ytdlp;
 
-pub use session::VoiceSessionManager;
+pub use session::{VoiceSessionManager, VolumeRequest};

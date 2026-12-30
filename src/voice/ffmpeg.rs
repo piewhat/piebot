@@ -6,7 +6,15 @@
 //! the LiveKit native source; neither the media file nor the decoded track is
 //! buffered in full memory.
 
-use std::{collections::VecDeque, process::Stdio, time::Duration};
+use std::{
+    collections::VecDeque,
+    process::Stdio,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 
 use livekit::webrtc::{audio_frame::AudioFrame, audio_source::native::NativeAudioSource};
 use tokio::{
@@ -23,6 +31,98 @@ pub(crate) const SAMPLE_RATE: u32 = 48_000;
 pub(crate) const NUM_CHANNELS: u32 = 2;
 pub(crate) const FRAME_SAMPLES: usize = 960;
 pub(crate) const FRAME_BYTES: usize = FRAME_SAMPLES * NUM_CHANNELS as usize * 2;
+/// Duration of one published PCM frame (960 samples at 48 kHz) in
+/// milliseconds. A pump's published-frame count times this is how far into
+/// the track the listener has heard.
+pub(crate) const FRAME_MS: u64 = 20;
+/// The default per-guild playback volume, in percent.
+pub(crate) const DEFAULT_VOLUME_PERCENT: u8 = 100;
+/// The loudest per-guild playback volume the decoder is allowed to apply. The
+/// gain is applied to already-decoded samples, so higher values would clip.
+pub(crate) const MAX_VOLUME_PERCENT: u8 = 200;
+
+/// Where in a track a decode should start, and how loud it should be.
+///
+/// Position is tracked as "milliseconds of audio published to LiveKit": the
+/// pump counts the frames it captured into the source. Pausing aborts the
+/// decoder (which owns and deletes the downloaded temp file) and remembers
+/// that position; resuming fetches the media again and starts a new decode
+/// from the same offset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PlaybackSpec {
+    /// Milliseconds into the track the decode starts at (0 = the beginning).
+    pub offset_ms: u64,
+    /// Output volume in percent (`0..=MAX_VOLUME_PERCENT`, 100 = unchanged).
+    pub volume_percent: u8,
+}
+
+impl Default for PlaybackSpec {
+    fn default() -> Self {
+        Self {
+            offset_ms: 0,
+            volume_percent: DEFAULT_VOLUME_PERCENT,
+        }
+    }
+}
+
+impl PlaybackSpec {
+    /// The `-ss` value for `offset_ms`, in seconds with millisecond precision.
+    fn seek_arg(&self) -> String {
+        format!("{}.{:03}", self.offset_ms / 1000, self.offset_ms % 1000)
+    }
+
+    /// The `-af` value for the volume, or `None` for the unity gain (no
+    /// filter needed when the volume is untouched).
+    fn volume_filter(&self) -> Option<String> {
+        if self.volume_percent == DEFAULT_VOLUME_PERCENT {
+            None
+        } else {
+            Some(format!(
+                "volume={:.2}",
+                f64::from(self.volume_percent) / 100.0
+            ))
+        }
+    }
+}
+
+/// Tracks the absolute position inside the track a pump has published to the
+/// LiveKit source, so the guild actor can turn "pause now" into "resume at
+/// this offset" and "change the volume" into "reopen at this offset".
+///
+/// Shared between the pump task (which advances it once per published 20 ms
+/// frame) and the guild actor (which reads it when it aborts the pump). A
+/// pump that retries from the start of the track resets it to zero.
+#[derive(Debug)]
+pub(crate) struct PlaybackProgress {
+    position_ms: AtomicU64,
+}
+
+impl PlaybackProgress {
+    /// A counter for one pump that starts at `start_ms` into the track.
+    pub(crate) fn new(start_ms: u64) -> Arc<Self> {
+        Arc::new(Self {
+            position_ms: AtomicU64::new(start_ms),
+        })
+    }
+
+    /// Records one published 20 ms frame, advancing the position.
+    fn record_frame(&self) {
+        self.position_ms.fetch_add(FRAME_MS, Ordering::Relaxed);
+    }
+
+    /// How far into the track this pump has published, in milliseconds (the
+    /// starting offset plus every frame it captured since).
+    pub(crate) fn position_ms(&self) -> u64 {
+        self.position_ms.load(Ordering::Relaxed)
+    }
+
+    /// Resets the position to the start of the track, after the pump has
+    /// restarted its decode from the beginning.
+    pub(crate) fn restart(&self) {
+        self.position_ms.store(0, Ordering::Relaxed);
+    }
+}
+
 const READ_BUFFER_BYTES: usize = FRAME_BYTES * 4;
 const READ_INACTIVITY_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long the file feeder and FFmpeg get to finish after FFmpeg closed its
@@ -174,15 +274,17 @@ fn with_stderr_tail(err: String, tail: &str) -> String {
 pub(crate) async fn pump_response(
     media: MediaFile,
     source: NativeAudioSource,
+    spec: PlaybackSpec,
+    progress: Arc<PlaybackProgress>,
 ) -> Result<PumpOutcome, String> {
-    let mut child = spawn_ffmpeg()?;
+    let mut child = spawn_ffmpeg(spec)?;
     let stderr = child
         .stderr
         .take()
         .map(StderrTail::spawn)
         .ok_or_else(|| "FFmpeg stderr pipe was not created".to_string())?;
 
-    let result = run_pump(&mut child, media, &source).await;
+    let result = run_pump(&mut child, media, &source, &progress).await;
 
     // Deterministic teardown on every path: the happy path already reaped the
     // child in `run_pump`, everything else (a timeout, an error, a closed
@@ -206,6 +308,7 @@ async fn run_pump(
     child: &mut Child,
     mut media: MediaFile,
     source: &NativeAudioSource,
+    progress: &PlaybackProgress,
 ) -> Result<PumpOutcome, String> {
     let mut ffmpeg_stdin = child
         .stdin
@@ -297,7 +400,7 @@ async fn run_pump(
         let mut source_closed = false;
         while pending.len() - consumed >= FRAME_BYTES {
             let frame = &pending[consumed..consumed + FRAME_BYTES];
-            if !capture_pcm(source, frame).await {
+            if !capture_pcm(source, frame, progress).await {
                 source_closed = true;
                 break;
             }
@@ -370,7 +473,7 @@ async fn run_pump(
     // The stream finished cleanly: flush the zero-padded final frame so the
     // final decoded samples still reach LiveKit.
     if let Some(final_frame) = tail_frame
-        && !capture_pcm(source, &final_frame).await
+        && !capture_pcm(source, &final_frame, progress).await
     {
         return Ok(PumpOutcome::SourceClosed);
     }
@@ -387,18 +490,42 @@ fn truncation_reason(expected_len: Option<u64>, fed: u64) -> Option<String> {
         .map(|expected| format!("HTTP media stream ended early: fed {fed} of {expected} bytes"))
 }
 
-fn spawn_ffmpeg() -> Result<Child, String> {
-    Command::new("ffmpeg")
-        .args([
-            "-hide_banner",
-            "-nostats",
-            "-loglevel",
-            "warning",
-            "-i",
-            "pipe:0",
-            "-map",
-            "0:a:0",
-            "-vn",
+/// Builds the FFmpeg argument list for `spec`.
+///
+/// The media arrives on stdin (`pipe:0`), so both the seek and the volume
+/// filter are output-side options: `-ss` before `-i` would seek in the pipe,
+/// which has no index, and an input-side `volume` filter has the same problem.
+/// `-ss` placed between the input and the output (an output option) discards
+/// decoded audio up to that offset, which works for a piped input; `-af` is
+/// inherently an output filter, applied to the decoded 48 kHz stereo samples
+/// just before the `pcm_s16le` encoder.
+fn ffmpeg_args(spec: PlaybackSpec) -> Vec<String> {
+    let mut args: Vec<String> = [
+        "-hide_banner",
+        "-nostats",
+        "-loglevel",
+        "warning",
+        "-i",
+        "pipe:0",
+        "-map",
+        "0:a:0",
+        "-vn",
+    ]
+    .iter()
+    .map(|arg| (*arg).to_string())
+    .collect();
+    // Seek to the resume offset (output-side, after the input). A zero offset
+    // is omitted so a fresh track uses the plain argument list.
+    if spec.offset_ms > 0 {
+        args.push("-ss".to_string());
+        args.push(spec.seek_arg());
+    }
+    if let Some(filter) = spec.volume_filter() {
+        args.push("-af".to_string());
+        args.push(filter);
+    }
+    args.extend(
+        [
             "-ac",
             "2",
             "-ar",
@@ -408,7 +535,16 @@ fn spawn_ffmpeg() -> Result<Child, String> {
             "-f",
             "s16le",
             "pipe:1",
-        ])
+        ]
+        .iter()
+        .map(|arg| (*arg).to_string()),
+    );
+    args
+}
+
+fn spawn_ffmpeg(spec: PlaybackSpec) -> Result<Child, String> {
+    Command::new("ffmpeg")
+        .args(ffmpeg_args(spec))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -417,7 +553,11 @@ fn spawn_ffmpeg() -> Result<Child, String> {
         .map_err(|err| format!("Failed to start FFmpeg (is it installed?): {err}"))
 }
 
-async fn capture_pcm(source: &NativeAudioSource, frame_bytes: &[u8]) -> bool {
+async fn capture_pcm(
+    source: &NativeAudioSource,
+    frame_bytes: &[u8],
+    progress: &PlaybackProgress,
+) -> bool {
     debug_assert_eq!(frame_bytes.len(), FRAME_BYTES);
     let samples: Vec<i16> = frame_bytes
         .as_chunks::<2>()
@@ -436,14 +576,16 @@ async fn capture_pcm(source: &NativeAudioSource, frame_bytes: &[u8]) -> bool {
         warn!("LiveKit rejected an audio frame; stopping the FFmpeg pump");
         return false;
     }
+    progress.record_frame();
     true
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        FRAME_BYTES, FRAME_SAMPLES, NUM_CHANNELS, SAMPLE_RATE, STDERR_TAIL_BYTES, push_tail,
-        truncation_reason, with_stderr_tail,
+        DEFAULT_VOLUME_PERCENT, FRAME_BYTES, FRAME_MS, FRAME_SAMPLES, MAX_VOLUME_PERCENT,
+        NUM_CHANNELS, PlaybackProgress, PlaybackSpec, SAMPLE_RATE, STDERR_TAIL_BYTES, ffmpeg_args,
+        push_tail, truncation_reason, with_stderr_tail,
     };
     use std::collections::VecDeque;
 
@@ -453,6 +595,98 @@ mod tests {
         assert_eq!(SAMPLE_RATE, 48_000);
         assert_eq!(NUM_CHANNELS, 2);
         assert_eq!(FRAME_BYTES, 3_840);
+        // 960 samples at 48 kHz is exactly 20 ms.
+        assert_eq!(
+            FRAME_SAMPLES as u64 * 1000 / u64::from(SAMPLE_RATE),
+            FRAME_MS
+        );
+    }
+
+    #[test]
+    fn default_spec_starts_at_zero_and_unity_volume() {
+        let spec = PlaybackSpec::default();
+        assert_eq!(spec.offset_ms, 0);
+        assert_eq!(spec.volume_percent, DEFAULT_VOLUME_PERCENT);
+        assert_eq!(spec.volume_filter(), None);
+        // No offset and no volume: the argument list has neither -ss nor -af.
+        let args = ffmpeg_args(spec);
+        assert!(!args.iter().any(|a| a == "-ss"));
+        assert!(!args.iter().any(|a| a == "-af"));
+        assert_eq!(args.last().map(String::as_str), Some("pipe:1"));
+    }
+
+    #[test]
+    fn seek_offset_is_formatted_in_seconds_after_the_input() {
+        let spec = PlaybackSpec {
+            offset_ms: 83_045,
+            volume_percent: 100,
+        };
+        assert_eq!(spec.seek_arg(), "83.045");
+        let args = ffmpeg_args(spec);
+        let input = args.iter().position(|a| a == "pipe:0").expect("input");
+        let seek = args.iter().position(|a| a == "-ss").expect("seek");
+        // Output-side seek: after the input, before the output encoder args.
+        assert!(seek > input);
+        assert_eq!(args.get(seek + 1).map(String::as_str), Some("83.045"));
+        assert!(seek < args.iter().position(|a| a == "-c:a").expect("encoder"));
+    }
+
+    #[test]
+    fn volume_filter_is_applied_output_side_and_omitted_at_100() {
+        let loud = PlaybackSpec {
+            offset_ms: 0,
+            volume_percent: 150,
+        };
+        assert_eq!(loud.volume_filter().as_deref(), Some("volume=1.50"));
+        let args = ffmpeg_args(loud);
+        let filter = args.iter().position(|a| a == "-af").expect("-af");
+        assert_eq!(
+            args.get(filter + 1).map(String::as_str),
+            Some("volume=1.50")
+        );
+        assert!(filter < args.iter().position(|a| a == "-c:a").expect("encoder"));
+
+        // 200% and 0% are expressible (mute is `volume=0.00`).
+        assert_eq!(
+            PlaybackSpec {
+                offset_ms: 0,
+                volume_percent: MAX_VOLUME_PERCENT
+            }
+            .volume_filter()
+            .as_deref(),
+            Some("volume=2.00")
+        );
+        assert_eq!(
+            PlaybackSpec {
+                offset_ms: 0,
+                volume_percent: 0
+            }
+            .volume_filter()
+            .as_deref(),
+            Some("volume=0.00")
+        );
+    }
+
+    #[test]
+    fn playback_progress_counts_published_frames_in_milliseconds() {
+        let progress = PlaybackProgress::new(0);
+        assert_eq!(progress.position_ms(), 0);
+        progress.record_frame();
+        assert_eq!(progress.position_ms(), FRAME_MS);
+        for _ in 0..49 {
+            progress.record_frame();
+        }
+        assert_eq!(progress.position_ms(), 1_000);
+
+        // A pump that resumed at an offset starts from that offset.
+        let resumed = PlaybackProgress::new(83_045);
+        assert_eq!(resumed.position_ms(), 83_045);
+        resumed.record_frame();
+        assert_eq!(resumed.position_ms(), 83_045 + FRAME_MS);
+
+        // A retry from the start of the track resets the position.
+        resumed.restart();
+        assert_eq!(resumed.position_ms(), 0);
     }
 
     #[test]

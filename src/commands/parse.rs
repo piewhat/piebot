@@ -40,6 +40,16 @@ pub enum Command {
     Stop,
     /// `!queue`
     Queue,
+    /// `!pause`
+    Pause,
+    /// `!resume`
+    Resume,
+    /// `!restart`
+    Restart,
+    /// `!prev`
+    Prev,
+    /// `!volume [0-200]`
+    Volume(VolumeArgs),
     /// `!help [command]`
     Help(Option<String>),
     /// An unrecognized command.
@@ -154,6 +164,23 @@ pub struct PlayArgs {
     /// when it is not a URL).
     pub query: String,
 }
+
+/// Typed arguments for the `!volume` command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VolumeArgs {
+    /// `!volume` with no argument: show the current volume.
+    Show,
+    /// `!volume <n>`: set the volume to `percent` in percent, already clamped
+    /// to `0..=MAX_VOLUME_PERCENT`; `clamped` says the input was above the
+    /// maximum (for the reply).
+    Set { percent: u8, clamped: bool },
+    /// `!volume <token>` where the token is not a whole number (e.g. `-5`).
+    NotANumber { token: String },
+}
+
+/// The loudest per-guild volume `!volume` accepts (mirrors the decoder's
+/// `MAX_VOLUME_PERCENT`).
+pub const MAX_VOLUME_PERCENT: u16 = 200;
 
 /// The subcommand kind of `!add` / `!remove`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -317,6 +344,55 @@ pub const COMMANDS: &[CommandInfo] = &[
         description: "Show the current track and the queue.",
         usage: "{prefix}queue",
         details: "Lists what is playing right now and the tracks queued behind it.",
+    },
+    CommandInfo {
+        name: "pause",
+        aliases: &[],
+        category: Category::Music,
+        description: "Pause the current track.",
+        usage: "{prefix}pause",
+        details: "Pauses the current track and remembers how far into it playback had got. \
+                  The queue does not advance while paused; `{prefix}resume` continues from \
+                  the same position. Pausing is cleared by `{prefix}skip`, `{prefix}stop`, \
+                  `{prefix}restart`, `{prefix}prev`, or a channel move.",
+    },
+    CommandInfo {
+        name: "resume",
+        aliases: &[],
+        category: Category::Music,
+        description: "Resume the paused track.",
+        usage: "{prefix}resume",
+        details: "Continues a paused track from the position remembered by `{prefix}pause`.",
+    },
+    CommandInfo {
+        name: "restart",
+        aliases: &["replay"],
+        category: Category::Music,
+        description: "Restart the current track from the beginning.",
+        usage: "{prefix}restart",
+        details: "Replays the current track from 0:00, including a paused one.",
+    },
+    CommandInfo {
+        name: "prev",
+        aliases: &["previous", "back"],
+        category: Category::Music,
+        description: "Replay the previous track.",
+        usage: "{prefix}prev",
+        details: "Replays the most recently finished (or skipped) track from 0:00. Anything \
+                  currently playing or loading is kept and queued behind it. The last 10 \
+                  tracks are remembered; `{prefix}prev` walks back through them.",
+    },
+    CommandInfo {
+        name: "volume",
+        aliases: &["vol"],
+        category: Category::Music,
+        description: "Show or change the playback volume.",
+        usage: "{prefix}volume [0-200]",
+        details: "With no argument shows this server's playback volume (default 100%). \
+                  `{prefix}volume 150` sets it; values above 200 are clamped to 200. A \
+                  change is applied to the current track immediately when it is playing, \
+                  and always applies to the tracks after it. The volume is per server and \
+                  resets when the bot restarts.",
     },
     CommandInfo {
         name: "join",
@@ -491,6 +567,11 @@ pub fn parse(input: &str) -> Command {
         "skip" => Command::Skip,
         "stop" => Command::Stop,
         "queue" => Command::Queue,
+        "pause" => Command::Pause,
+        "resume" => Command::Resume,
+        "restart" => Command::Restart,
+        "prev" => Command::Prev,
+        "volume" => Command::Volume(parse_volume_args(args)),
         "help" => Command::Help(args.next().map(str::to_string)),
         _ => Command::Unknown(name),
     }
@@ -567,6 +648,32 @@ fn parse_remove_args(mut args: Args<'_>) -> RemoveArgs {
             }
         }
         _ => RemoveArgs::Unknown { kind },
+    }
+}
+
+/// Parses the optional `<percent>` argument of `!volume`.
+///
+/// With no argument the command shows the current volume. A purely-digit
+/// token sets the volume, clamped to `0..=MAX_VOLUME_PERCENT` (with `clamped`
+/// set when the input was above the maximum); anything else is reported back
+/// as not a number.
+fn parse_volume_args(mut args: Args<'_>) -> VolumeArgs {
+    let Some(token) = args.next() else {
+        return VolumeArgs::Show;
+    };
+    if !token.bytes().all(|b| b.is_ascii_digit()) {
+        return VolumeArgs::NotANumber {
+            token: token.to_string(),
+        };
+    }
+    // A numeric token too large for `u16` is still a number: clamp it to the
+    // maximum (any value above the cap means the same thing).
+    let requested: u32 = token.parse().unwrap_or(u32::MAX);
+    let clamped = requested > u32::from(MAX_VOLUME_PERCENT);
+    let percent = requested.min(u32::from(MAX_VOLUME_PERCENT));
+    VolumeArgs::Set {
+        percent: u8::try_from(percent).expect("volume is capped at MAX_VOLUME_PERCENT (200)"),
+        clamped,
     }
 }
 
@@ -1005,6 +1112,81 @@ mod tests {
     }
 
     #[test]
+    fn parses_playback_controls() {
+        assert_eq!(parse("pause"), Command::Pause);
+        assert_eq!(parse("resume"), Command::Resume);
+        assert_eq!(parse("restart"), Command::Restart);
+        assert_eq!(parse("prev"), Command::Prev);
+        // Trailing junk is ignored (no arguments).
+        assert_eq!(parse("pause now"), Command::Pause);
+        assert_eq!(parse("prev 2"), Command::Prev);
+    }
+
+    #[test]
+    fn parses_volume() {
+        // No argument: show the current volume.
+        assert_eq!(parse("volume"), Command::Volume(VolumeArgs::Show));
+        // In-range values set the volume, with the clamp flag clear.
+        assert_eq!(
+            parse("volume 150"),
+            Command::Volume(VolumeArgs::Set {
+                percent: 150,
+                clamped: false
+            })
+        );
+        assert_eq!(
+            parse("volume 0"),
+            Command::Volume(VolumeArgs::Set {
+                percent: 0,
+                clamped: false
+            })
+        );
+        assert_eq!(
+            parse("volume 200"),
+            Command::Volume(VolumeArgs::Set {
+                percent: 200,
+                clamped: false
+            })
+        );
+        // Above the maximum: clamped to 200 and flagged for the reply.
+        assert_eq!(
+            parse("volume 201"),
+            Command::Volume(VolumeArgs::Set {
+                percent: 200,
+                clamped: true
+            })
+        );
+        assert_eq!(
+            parse("volume 99999999999999999999999999"),
+            Command::Volume(VolumeArgs::Set {
+                percent: 200,
+                clamped: true
+            })
+        );
+        // Negative and non-numeric tokens are not numbers.
+        assert_eq!(
+            parse("volume -5"),
+            Command::Volume(VolumeArgs::NotANumber {
+                token: "-5".to_string()
+            })
+        );
+        assert_eq!(
+            parse("volume loud"),
+            Command::Volume(VolumeArgs::NotANumber {
+                token: "loud".to_string()
+            })
+        );
+        // Only the first token is the volume.
+        assert_eq!(
+            parse("volume 50 extra"),
+            Command::Volume(VolumeArgs::Set {
+                percent: 50,
+                clamped: false
+            })
+        );
+    }
+
+    #[test]
     fn parses_aliases() {
         // Single-letter and short aliases map to their canonical commands.
         assert_eq!(
@@ -1045,6 +1227,18 @@ mod tests {
         assert_eq!(parse("NEXT"), Command::Skip);
         assert_eq!(parse("Dc"), Command::Leave);
         assert_eq!(parse("NP"), Command::Queue);
+        // New playback-control aliases.
+        assert_eq!(
+            parse("vol 150"),
+            Command::Volume(VolumeArgs::Set {
+                percent: 150,
+                clamped: false
+            })
+        );
+        assert_eq!(parse("vol"), Command::Volume(VolumeArgs::Show));
+        assert_eq!(parse("replay"), Command::Restart);
+        assert_eq!(parse("previous"), Command::Prev);
+        assert_eq!(parse("back"), Command::Prev);
     }
 
     #[test]
@@ -1114,6 +1308,11 @@ mod tests {
         assert!(names.contains(&"skip"));
         assert!(names.contains(&"stop"));
         assert!(names.contains(&"queue"));
+        assert!(names.contains(&"pause"));
+        assert!(names.contains(&"resume"));
+        assert!(names.contains(&"restart"));
+        assert!(names.contains(&"prev"));
+        assert!(names.contains(&"volume"));
         assert!(names.contains(&"help"));
     }
 
@@ -1133,6 +1332,10 @@ mod tests {
             "w",
             "i",
             "c",
+            "vol",
+            "replay",
+            "previous",
+            "back",
         ];
         for alias in aliases {
             assert!(
