@@ -124,6 +124,14 @@ impl GuildQueue {
         self.now_playing = None;
     }
 
+    /// Puts `track` back at the front of the queue. Used when a track could
+    /// not be started for a reason that says nothing about the track itself
+    /// (a broken yt-dlp or a network failure): the track must not be dropped,
+    /// and it must keep its place ahead of the tracks queued behind it.
+    pub fn requeue_front(&mut self, track: QueuedTrack) {
+        self.pending.insert(0, track);
+    }
+
     /// Removes and returns the front pending track without marking it as
     /// currently playing, so a caller that must do async work before the track
     /// actually plays does not display (or pin) a track it has not started.
@@ -177,6 +185,19 @@ pub struct PushOutcome {
     pub dropped: usize,
 }
 
+/// The tracks decoded from one Lavalink load result, plus what the decoder
+/// had to leave out so the caller can say so in its reply.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DecodedTracks {
+    /// The playable tracks, in queue order.
+    pub tracks: Vec<QueuedTrack>,
+    /// Playlist entries beyond [`MAX_PLAYLIST_TRACKS`], not decoded.
+    pub truncated: usize,
+    /// Live streams dropped from the result (this playback path downloads a
+    /// finite track; a live stream never ends and cannot be ranged-fetched).
+    pub skipped_live: usize,
+}
+
 /// Converts a typed Lavalink v4 load result into the tracks Piebot queues.
 ///
 /// Lavalink v4 separates the result kind (`load_type`) from its payload.
@@ -186,13 +207,15 @@ pub struct PushOutcome {
 /// A search only queues its top match: `!play <text>` is a request for one
 /// song, not for the whole search result list. A playlist queues at most
 /// [`MAX_PLAYLIST_TRACKS`] tracks, since a single `!play` should not enqueue
-/// an arbitrarily large list.
+/// an arbitrarily large list; the number left out is reported on the
+/// returned [`DecodedTracks`] so the reply can mention it.
 ///
 /// Only YouTube tracks can be streamed (their video id is resolved with
-/// yt-dlp), so other sources are filtered out here. A result containing only
-/// unsupported sources is an error rather than a queue entry that fails at
-/// playback time.
-pub fn decode_load_result(result: Track) -> Result<Vec<QueuedTrack>, String> {
+/// yt-dlp), so other sources are filtered out here, and live streams are
+/// dropped because this path fetches a finite media file. A result containing
+/// only unsupported or live tracks is an error rather than a queue entry that
+/// fails at playback time.
+pub fn decode_load_result(result: Track) -> Result<DecodedTracks, String> {
     let Some(data) = result.data else {
         return match result.load_type {
             lavalink_rs::model::track::TrackLoadType::Empty => Err("No results found.".to_string()),
@@ -200,14 +223,18 @@ pub fn decode_load_result(result: Track) -> Result<Vec<QueuedTrack>, String> {
         };
     };
 
-    let tracks = match data {
+    let mut truncated = 0;
+    let tracks: Vec<TrackData> = match data {
         TrackLoadData::Track(track) => vec![track],
         TrackLoadData::Search(tracks) => tracks.into_iter().take(1).collect(),
-        TrackLoadData::Playlist(playlist) => playlist
-            .tracks
-            .into_iter()
-            .take(MAX_PLAYLIST_TRACKS)
-            .collect(),
+        TrackLoadData::Playlist(playlist) => {
+            let mut tracks = playlist.tracks;
+            if tracks.len() > MAX_PLAYLIST_TRACKS {
+                truncated = tracks.len() - MAX_PLAYLIST_TRACKS;
+                tracks.truncate(MAX_PLAYLIST_TRACKS);
+            }
+            tracks
+        }
         TrackLoadData::Error(error) => return Err(error.message),
     };
 
@@ -215,20 +242,52 @@ pub fn decode_load_result(result: Track) -> Result<Vec<QueuedTrack>, String> {
         return Err("No results found.".to_string());
     }
 
-    let (supported, unsupported): (Vec<_>, Vec<_>) = tracks
-        .into_iter()
-        .partition(|track| is_supported_source(&track.info.source_name));
-    if supported.is_empty() {
-        return Err(unsupported_source_message(&unsupported));
+    let mut supported = Vec::new();
+    let mut unsupported = Vec::new();
+    let mut live = Vec::new();
+    for track in tracks {
+        if !is_supported_source(&track.info.source_name) {
+            unsupported.push(track);
+        } else if track.info.is_stream {
+            live.push(track);
+        } else {
+            supported.push(track);
+        }
     }
 
-    Ok(supported.into_iter().map(queued_track).collect())
+    if supported.is_empty() {
+        let mut reasons = Vec::new();
+        if !unsupported.is_empty() {
+            reasons.push(unsupported_source_message(&unsupported));
+        }
+        if !live.is_empty() {
+            reasons.push(live_stream_message(&live));
+        }
+        return Err(reasons.join(" "));
+    }
+
+    Ok(DecodedTracks {
+        tracks: supported.into_iter().map(queued_track).collect(),
+        truncated,
+        skipped_live: live.len(),
+    })
 }
 
 /// Whether this playback adapter can stream a track from `source_name`.
 #[must_use]
 pub fn is_supported_source(source_name: &str) -> bool {
     source_name.eq_ignore_ascii_case(SUPPORTED_SOURCE)
+}
+
+fn live_stream_message(tracks: &[TrackData]) -> String {
+    format!(
+        "Live streams cannot be played ({}); only recorded tracks can be streamed.",
+        match tracks {
+            [] => "an unsupported result".to_string(),
+            [track] => format!("`{}` is live", track.info.title),
+            tracks => format!("{} of the results are live", tracks.len()),
+        }
+    )
 }
 
 fn unsupported_source_message(tracks: &[TrackData]) -> String {
@@ -424,6 +483,20 @@ mod tests {
     }
 
     #[test]
+    fn requeue_front_keeps_the_track_ahead_of_the_queue() {
+        let mut queue = GuildQueue::new();
+        queue.start(queued_track_from_test("a"));
+        queue.push([queued_track_from_test("b"), queued_track_from_test("c")]);
+        let next = queue.take_next().expect("takes b");
+        queue.clear_current();
+        queue.requeue_front(next);
+        assert!(queue.now_playing().is_none());
+        let titles: Vec<&str> = queue.pending().iter().map(|t| t.title.as_str()).collect();
+        assert_eq!(titles, ["b", "c"]);
+        assert_eq!(queue.len(), 2);
+    }
+
+    #[test]
     fn clear_current_keeps_pending_tracks() {
         let mut queue = GuildQueue::new();
         queue.start(queued_track_from_test("a"));
@@ -436,16 +509,46 @@ mod tests {
 
     #[test]
     fn decode_single_track_keeps_source_identifier() {
-        let tracks = decode_load_result(result(single_result(track_json(
+        let decoded = decode_load_result(result(single_result(track_json(
             "video123", "Song", "Artist", 210_000,
         ))))
         .expect("decodes");
+        assert_eq!(decoded.truncated, 0);
+        assert_eq!(decoded.skipped_live, 0);
+        let tracks = decoded.tracks;
         assert_eq!(tracks.len(), 1);
         assert_eq!(tracks[0].identifier, "video123");
         assert_eq!(tracks[0].source_name, "youtube");
         assert_eq!(tracks[0].title, "Song");
         assert_eq!(tracks[0].author, "Artist");
         assert_eq!(tracks[0].duration_ms, 210_000);
+    }
+
+    #[test]
+    fn decode_live_stream_is_rejected_with_a_clear_message() {
+        let mut live = track_json("live1", "LIVE NOW", "Streamer", 0);
+        live["info"]["isStream"] = serde_json::json!(true);
+        let message =
+            decode_load_result(result(single_result(live))).expect_err("a live stream is an error");
+        assert!(message.contains("Live streams"), "message was: {message}");
+        assert!(message.contains("LIVE NOW"), "message was: {message}");
+    }
+
+    #[test]
+    fn decode_playlist_drops_live_entries_and_counts_them() {
+        let mut live = source_track_json("youtube", "live1", "LIVE", "Streamer", 0);
+        live["info"]["isStream"] = serde_json::json!(true);
+        let value = serde_json::json!({
+            "loadType": "playlist",
+            "data": {
+                "info": { "name": "Mix", "selectedTrack": 0 },
+                "tracks": [track_json("a", "One", "x", 1), live],
+                "pluginInfo": {}
+            }
+        });
+        let decoded = decode_load_result(result(value)).expect("decodes");
+        assert_eq!(decoded.tracks.len(), 1);
+        assert_eq!(decoded.skipped_live, 1);
     }
 
     #[test]
@@ -457,7 +560,7 @@ mod tests {
                 track_json("b", "Two", "y", 2)
             ]
         });
-        let tracks = decode_load_result(result(value)).expect("decodes");
+        let tracks = decode_load_result(result(value)).expect("decodes").tracks;
         assert_eq!(tracks.len(), 1);
         assert_eq!(tracks[0].title, "One");
     }
@@ -475,7 +578,7 @@ mod tests {
                 "pluginInfo": {}
             }
         });
-        let tracks = decode_load_result(result(value)).expect("decodes");
+        let tracks = decode_load_result(result(value)).expect("decodes").tracks;
         assert_eq!(tracks.len(), 2);
         assert_eq!(tracks[0].identifier, "a");
         assert_eq!(tracks[1].identifier, "b");
@@ -495,7 +598,7 @@ mod tests {
                 "pluginInfo": {}
             }
         });
-        let tracks = decode_load_result(result(value)).expect("decodes");
+        let tracks = decode_load_result(result(value)).expect("decodes").tracks;
         assert_eq!(tracks.len(), 2);
         assert_eq!(tracks[0].identifier, "a");
         assert_eq!(tracks[1].identifier, "b");
@@ -512,7 +615,8 @@ mod tests {
 
     #[test]
     fn decode_playlist_is_capped_at_max_playlist_tracks() {
-        let tracks: Vec<_> = (0..MAX_PLAYLIST_TRACKS + 5)
+        let extra = 5;
+        let tracks: Vec<_> = (0..MAX_PLAYLIST_TRACKS + extra)
             .map(|i| track_json(&format!("t{i}"), "Song", "Artist", 1))
             .collect();
         let value = serde_json::json!({
@@ -523,8 +627,9 @@ mod tests {
                 "pluginInfo": {}
             }
         });
-        let tracks = decode_load_result(result(value)).expect("decodes");
-        assert_eq!(tracks.len(), MAX_PLAYLIST_TRACKS);
+        let decoded = decode_load_result(result(value)).expect("decodes");
+        assert_eq!(decoded.tracks.len(), MAX_PLAYLIST_TRACKS);
+        assert_eq!(decoded.truncated, extra);
     }
 
     #[test]

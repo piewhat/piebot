@@ -46,13 +46,16 @@ use fluxer_neptunium::{
     },
 };
 use livekit::{
-    prelude::{LocalAudioTrack, LocalTrack, Room, RoomOptions, TrackPublishOptions, TrackSource},
+    prelude::{
+        LocalAudioTrack, LocalTrack, Room, RoomEvent, RoomOptions, TrackPublishOptions, TrackSource,
+    },
     webrtc::{
         audio_frame::AudioFrame,
         audio_source::{AudioSourceOptions, RtcAudioSource, native::NativeAudioSource},
     },
 };
 use tokio::sync::{mpsc, oneshot};
+use tokio::task::AbortHandle;
 use tracing::{debug, info, warn};
 
 use crate::{
@@ -62,7 +65,8 @@ use crate::{
         lavalink::{LavalinkClient, normalize_identifier},
         livekit_connect::LiveKitConnectConfig,
         queue::{
-            GuildQueue, QueuedTrack, decode_load_result, format_duration, is_supported_source,
+            DecodedTracks, GuildQueue, MAX_PLAYLIST_TRACKS, QueuedTrack, decode_load_result,
+            format_duration, is_supported_source,
         },
         ytdlp::{MediaFile, YtdlpResolver},
     },
@@ -73,11 +77,22 @@ use crate::{
 /// lookup, or a LiveKit connect).
 const REPLY_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// How long one network step (a Lavalink lookup, a media-stream open, a
-/// LiveKit connect, a gateway op 4) may take before it is abandoned. Each
-/// guild has its own actor, so this bounds the actor's own latency without
-/// affecting any other guild.
+/// How long one network step (a media-stream open, a LiveKit connect, a
+/// gateway op 4) may take before it is abandoned. Each guild has its own
+/// actor, so this bounds the actor's own latency without affecting any other
+/// guild. Media fetches run in a prepare task off the actor, so a slow
+/// download no longer stalls the actor at all.
 const NETWORK_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long a Lavalink lookup for `!play` may occupy the actor. Kept below
+/// [`REPLY_TIMEOUT`] so a slow search cannot make `!play` report a timeout.
+const LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a pending join waits for its `VOICE_SERVER_UPDATE` grant before it
+/// is expired. Without this a lost grant leaves the guild wedged: every later
+/// `!play` only replaces the pending play and never sends op 4 again.
+const JOIN_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long posting a system note may take. The post runs in its own task, so
+/// this only bounds that task.
+const NOTE_TIMEOUT: Duration = Duration::from_secs(5);
 /// How many queued tracks may fail to start in a row before the actor stops
 /// trying and leaves the rest pending. One bad track must not stall the queue,
 /// but a broken media path must not hammer yt-dlp for every queued track
@@ -125,7 +140,9 @@ struct MusicRequest {
 /// A command from a text handler or a voice event to one guild's actor.
 /// Every command is implicitly scoped to the guild whose actor receives it,
 /// so no command can affect another guild's session.
-#[derive(Debug)]
+//
+// No `Debug` derive: `Prepared` carries a `MediaFile`, which is not `Debug`
+// (it owns a temp file).
 enum GuildCommand {
     /// A `!join` request.
     Join(Box<JoinRequest>),
@@ -163,6 +180,29 @@ enum GuildCommand {
     TrackFinished {
         /// The generation of the track that ended.
         generation: u64,
+    },
+    /// A prepare task finished resolving and downloading a track. `generation`
+    /// discards a result whose prepare was cancelled (`!skip`, `!stop`,
+    /// `!leave`) or replaced before it arrived.
+    Prepared {
+        /// The generation the prepare was spawned for.
+        generation: u64,
+        /// The fetched media, or why the fetch failed.
+        result: Result<MediaFile>,
+    },
+    /// The `VOICE_SERVER_UPDATE` grant for the pending join `join_id` never
+    /// arrived: expire it so the guild is not wedged.
+    JoinTimeout {
+        /// The pending join this deadline was armed for.
+        join_id: u64,
+    },
+    /// The LiveKit room of session `session_id` disconnected without the
+    /// actor asking for it: tear the session down.
+    RoomDisconnected {
+        /// The session the room belonged to.
+        session_id: u64,
+        /// A rendering of the SDK's disconnect reason, for the note/log.
+        reason: String,
     },
 }
 
@@ -385,7 +425,11 @@ async fn await_reply(reply_rx: oneshot::Receiver<String>) -> String {
 /// A live connection to a guild's voice channel: the gateway connection ID,
 /// the LiveKit room, and the published audio source every pump feeds.
 struct ActiveSession {
-    /// The gateway voice state's connection ID, needed to leave.
+    /// Identifies this session to the room-event watcher, so a disconnect from
+    /// a room that has already been replaced cannot tear down its successor.
+    id: u64,
+    /// The gateway voice state's connection ID, needed to leave. Refreshed
+    /// whenever a new grant arrives (a channel move mints a new connection).
     connection_id: String,
     /// The voice channel the session is in (for user-facing hints); `None`
     /// only if a grant arrived without a recorded join channel.
@@ -402,6 +446,9 @@ struct ActiveSession {
 /// A join whose op 4 was sent and whose grant has not arrived (or whose
 /// LiveKit connect is still running).
 struct PendingJoin {
+    /// Identifies this join to its expiry timer, so a timer for an older join
+    /// cannot expire a newer one.
+    id: u64,
     /// The channel being joined.
     channel_id: Id<ChannelMarker>,
     /// The configured command prefix, interpolated into the join reply.
@@ -409,6 +456,45 @@ struct PendingJoin {
     /// Whether the grant has arrived and the connect has started (so a
     /// duplicate grant does not reconnect).
     connecting: bool,
+    /// Whether this join is a move out of an existing session (changes the
+    /// reply text and means the replaced room must be closed on arrival).
+    moving: bool,
+}
+
+/// A track preparation running off the actor: the track is waiting for its
+/// media stream to be resolved and downloaded, and the actor is free to
+/// answer commands meanwhile.
+struct Preparing {
+    /// The generation this prepare was spawned for.
+    generation: u64,
+    /// The track being prepared (taken out of `GuildQueue::pending`; it is not
+    /// marked as playing until the media is actually ready).
+    track: QueuedTrack,
+    /// Aborted by `!skip`, `!stop`, `!leave`, or a newer start.
+    abort: AbortHandle,
+}
+
+/// What one start attempt did: the track whose preparation was launched, if
+/// any, and one user-facing message per track dropped on the way.
+#[derive(Debug, Default)]
+struct StartOutcome {
+    /// The track moved to the preparing state (its media is being fetched).
+    started: Option<QueuedTrack>,
+    /// Messages describing tracks dropped because they can never play.
+    failures: Vec<String>,
+}
+
+/// How a `!join` attempt ended.
+enum JoinStart {
+    /// A new join is pending; the caller owns the reply.
+    Pending,
+    /// The bot is already in the requested channel.
+    AlreadyThere,
+    /// op 4 was sent to move an existing session; the new grant will replace
+    /// it and the caller owns the reply until then.
+    Moving,
+    /// The op 4 could not be sent; the payload is the user-facing message.
+    Failed(String),
 }
 
 /// One guild's session state, owned by that guild's actor task (so no lock
@@ -425,11 +511,21 @@ struct GuildState {
     /// A `!play` request waiting on a pending join (auto-join): run as soon
     /// as the join completes, or answered with an error if it fails.
     pending_play: Option<MusicRequest>,
+    /// The in-flight track preparation, if any: the track is neither playing
+    /// nor queued waiting for a start — it is being fetched.
+    preparing: Option<Preparing>,
     /// The music queue for this guild.
     queue: GuildQueue,
-    /// Incremented every time a track starts; pump tasks carry their
-    /// generation so stale track-end notifications are discarded.
+    /// Incremented every time a track start (or prepare) is launched; pump
+    /// tasks and prepare results carry their generation so stale notifications
+    /// are discarded.
     track_generation: u64,
+    /// Incremented for every pending join, so an old join timer cannot expire
+    /// a newer join.
+    join_generation: u64,
+    /// Incremented for every live session, so a room-event watcher from a
+    /// replaced room cannot tear down its successor.
+    session_generation: u64,
 }
 
 impl GuildState {
@@ -443,17 +539,77 @@ impl GuildState {
         self.pending.is_some()
     }
 
+    /// Whether a track is being prepared off the actor.
+    fn is_preparing(&self) -> bool {
+        self.preparing.is_some()
+    }
+
     /// Starts a new track generation, invalidating any completion
-    /// notification from the previous pump.
+    /// notification from the previous pump and any in-flight prepare result.
     fn next_generation(&mut self) -> u64 {
         self.track_generation += 1;
         self.track_generation
     }
 
     /// Whether `generation` is the current track generation (a notification
-    /// from an older pump is stale and must not advance the queue).
+    /// from an older pump or prepare is stale and must not advance the queue).
     fn is_current_generation(&self, generation: u64) -> bool {
         generation == self.track_generation
+    }
+
+    /// Aborts the in-flight prepare (if any) and returns the track it was
+    /// fetching, so the caller can re-queue it. The generation is bumped so a
+    /// prepare result already queued for delivery is discarded.
+    fn cancel_prepare(&mut self) -> Option<QueuedTrack> {
+        let preparing = self.preparing.take()?;
+        preparing.abort.abort();
+        self.next_generation();
+        Some(preparing.track)
+    }
+
+    /// Puts any playing or preparing track back at the front of the queue (a
+    /// room-side disconnect or a channel move interrupted it) so it can be
+    /// restarted on the next/current room. Returns whether anything was put
+    /// back.
+    fn suspend_playback(&mut self) -> bool {
+        let mut resumed = false;
+        if let Some(now) = self.queue.now_playing().cloned() {
+            self.queue.clear_current();
+            self.queue.requeue_front(now);
+            resumed = true;
+        }
+        if let Some(track) = self.cancel_prepare() {
+            self.queue.requeue_front(track);
+            resumed = true;
+        }
+        // Invalidate the old pump: it belongs to a room that no longer exists.
+        self.next_generation();
+        resumed
+    }
+
+    /// Whether `join_id` is the current pending join.
+    fn is_current_join(&self, join_id: u64) -> bool {
+        self.pending.as_ref().is_some_and(|j| j.id == join_id)
+    }
+
+    /// Allocates the next pending join id and the next session id.
+    fn next_join_id(&mut self) -> u64 {
+        self.join_generation += 1;
+        self.join_generation
+    }
+
+    /// Allocates the next live-session id.
+    fn next_session_id(&mut self) -> u64 {
+        self.session_generation += 1;
+        self.session_generation
+    }
+
+    /// Whether `session_id` is the live session's id (a disconnect event from
+    /// a replaced room carries an older id and must be ignored).
+    fn is_current_session(&self, session_id: u64) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|session| session.id == session_id)
     }
 
     /// The `!leave` transition: drops the pending join and clears the queue,
@@ -465,6 +621,9 @@ impl GuildState {
         // `TrackFinished` already queued behind this `!leave` is discarded
         // rather than advancing a session that no longer exists.
         self.next_generation();
+        if let Some(preparing) = self.preparing.take() {
+            preparing.abort.abort();
+        }
         self.pending = None;
         self.queue = GuildQueue::new();
         (self.pending_reply.take(), self.pending_play.take())
@@ -509,7 +668,7 @@ impl GuildActor {
                 }
                 GuildCommand::Play(req) => self.handle_play(req).await,
                 GuildCommand::Skip { prefix, reply } => {
-                    let outcome = self.handle_skip(&prefix).await;
+                    let outcome = self.handle_skip(&prefix);
                     let _ = reply.send(outcome);
                 }
                 GuildCommand::Stop { prefix, reply } => {
@@ -519,7 +678,14 @@ impl GuildActor {
                     let _ = reply.send(self.handle_queue(&prefix));
                 }
                 GuildCommand::TrackFinished { generation } => {
-                    self.handle_track_finished(generation).await;
+                    self.handle_track_finished(generation);
+                }
+                GuildCommand::Prepared { generation, result } => {
+                    self.handle_prepared(generation, result);
+                }
+                GuildCommand::JoinTimeout { join_id } => self.handle_join_timeout(join_id),
+                GuildCommand::RoomDisconnected { session_id, reason } => {
+                    self.handle_room_disconnected(session_id, &reason)
                 }
             }
         }
@@ -529,39 +695,51 @@ impl GuildActor {
     /// when the session is live, when the join fails, or when a newer join
     /// replaces this one.
     async fn handle_join(&mut self, req: JoinRequest) {
-        let moved = self.state.is_live();
         match self.begin_join(req.channel_id, &req.prefix).await {
-            Ok(()) if moved => {
-                let _ = req.reply.send(format!("Moved to <#{}>.", req.channel_id));
+            JoinStart::AlreadyThere => {
+                let _ = req.reply.send(format!("Already in <#{}>.", req.channel_id));
             }
-            Ok(()) => self.state.pending_reply = Some(req.reply),
-            Err(msg) => {
+            JoinStart::Pending | JoinStart::Moving => self.state.pending_reply = Some(req.reply),
+            JoinStart::Failed(msg) => {
                 let _ = req.reply.send(msg);
             }
         }
     }
 
-    /// Starts (or moves to) a voice join through the gateway op 4 path. On
-    /// `Ok(())` either a new join is pending (in `state.pending`) — the caller
-    /// owns its reply — or a live session in this guild was moved.
-    async fn begin_join(
-        &mut self,
-        channel_id: Id<ChannelMarker>,
-        prefix: &str,
-    ) -> std::result::Result<(), String> {
-        let ctx = self
-            .ctx()
-            .ok_or_else(|| "Voice is not ready yet — try again in a moment.".to_string())?;
+    /// Starts (or moves to) a voice join through the gateway op 4 path.
+    async fn begin_join(&mut self, channel_id: Id<ChannelMarker>, prefix: &str) -> JoinStart {
+        let Some(ctx) = self.ctx() else {
+            return JoinStart::Failed(
+                "Voice is not ready yet — try again in a moment.".to_string(),
+            );
+        };
 
-        // If a session is already live in this guild, just move it.
-        if self.state.is_live() {
-            send_op4(&ctx, self.guild_id, Some(channel_id), None)
-                .await
-                .map_err(|err| format!("Failed to move to the voice channel: {err}"))?;
-            if let Some(session) = self.state.session.as_mut() {
-                session.channel_id = Some(channel_id);
+        // If a session is already live in this guild, move it: the gateway
+        // op 4 carries the connection id, and the grant that follows carries
+        // the connection id the next move/leave must use.
+        if let Some(session) = self.state.session.as_ref() {
+            if session.channel_id == Some(channel_id) {
+                return JoinStart::AlreadyThere;
             }
-            return Ok(());
+            // Moving: the gateway op 4 carries the session's current
+            // connection id. The old room keeps playing until the new grant
+            // arrives, which replaces it and refreshes the connection id.
+            let connection_id = session.connection_id.clone();
+            if let Err(err) =
+                send_op4(&ctx, self.guild_id, Some(channel_id), Some(&connection_id)).await
+            {
+                return JoinStart::Failed(format!("Failed to move to the voice channel: {err}"));
+            }
+            let id = self.state.next_join_id();
+            self.state.pending = Some(PendingJoin {
+                id,
+                channel_id,
+                prefix: prefix.to_string(),
+                connecting: false,
+                moving: true,
+            });
+            self.arm_join_timeout(id);
+            return JoinStart::Moving;
         }
 
         // A previous join may still be pending; drop its reply (it is replaced).
@@ -575,16 +753,64 @@ impl GuildActor {
         }
 
         // Send op 4: a channel with no connection ID opens a new connection.
-        send_op4(&ctx, self.guild_id, Some(channel_id), None)
-            .await
-            .map_err(|err| format!("Failed to join the voice channel: {err}"))?;
+        if let Err(err) = send_op4(&ctx, self.guild_id, Some(channel_id), None).await {
+            return JoinStart::Failed(format!("Failed to join the voice channel: {err}"));
+        }
 
+        let id = self.state.next_join_id();
         self.state.pending = Some(PendingJoin {
+            id,
             channel_id,
             prefix: prefix.to_string(),
             connecting: false,
+            moving: false,
         });
-        Ok(())
+        self.arm_join_timeout(id);
+        JoinStart::Pending
+    }
+
+    /// Arms the expiry deadline for pending join `join_id`: when it fires the
+    /// actor expires the join and answers its pending replies, so a lost
+    /// `VOICE_SERVER_UPDATE` cannot wedge the guild.
+    fn arm_join_timeout(&self, join_id: u64) {
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(JOIN_TIMEOUT).await;
+            let _ = tx.send(GuildCommand::JoinTimeout { join_id });
+        });
+    }
+
+    /// Expires the pending join `join_id` if it is still the current one.
+    fn handle_join_timeout(&mut self, join_id: u64) {
+        if !self.state.is_current_join(join_id) {
+            return;
+        }
+        warn!(
+            guild = %self.guild_id,
+            "No VOICE_SERVER_UPDATE arrived for the pending join; expiring it"
+        );
+        let channel_id = self.state.pending.as_ref().map(|j| j.channel_id);
+        let prefix = self
+            .state
+            .pending
+            .as_ref()
+            .map(|j| j.prefix.clone())
+            .unwrap_or_default();
+        self.state.pending = None;
+        let message = match channel_id {
+            Some(id) => {
+                format!("The voice server did not respond for <#{id}>. Try again in a moment.")
+            }
+            None => "The voice server did not respond. Try again in a moment.".to_string(),
+        };
+        if let Some(reply) = self.state.pending_reply.take() {
+            let _ = reply.send(message.clone());
+        }
+        if let Some(play) = self.state.pending_play.take() {
+            let _ = play
+                .reply
+                .send(format!("{message} Run `{prefix}play <query>` again."));
+        }
     }
 
     /// Handles a leave: stops playback, sends op 4 with the connection ID, and
@@ -672,26 +898,42 @@ impl GuildActor {
                     .as_ref()
                     .map(|p| p.prefix.clone())
                     .unwrap_or_default();
+                let moving = pending.as_ref().is_some_and(|p| p.moving);
                 let reply = self.state.pending_reply.take();
                 let play = self.state.pending_play.take();
+
+                // Replace any previous session: the grant is authoritative
+                // for the connection id and the room. If a track was playing
+                // or preparing, suspend it so it can be restarted on the new
+                // room instead of being silently lost.
+                let mut previous = self.state.session.take();
+                end_session(&mut previous);
+                let suspended = self.state.suspend_playback();
 
                 // The session is live but nothing is queued: publish silence
                 // until `!play` replaces it with music.
                 let pump = tokio::spawn(silence_pump(live.source.clone()));
+                let session_id = self.state.next_session_id();
                 self.state.session = Some(ActiveSession {
+                    id: session_id,
                     connection_id: live.connection_id,
                     channel_id,
                     room: live.room,
                     source: live.source,
                     pump,
                 });
+                // Watch the room's own events so a room-side disconnect (a
+                // kick, a server shutdown) is noticed instead of leaving the
+                // guild thinking it is still live.
+                tokio::spawn(watch_room(session_id, live.events, self.tx.clone()));
 
                 if let Some(reply) = reply {
-                    let _ = reply.send(match channel_id {
-                        Some(id) => format!(
+                    let _ = reply.send(match (channel_id, moving) {
+                        (Some(id), true) => format!("Moved to <#{id}>."),
+                        (Some(id), false) => format!(
                             "Joined <#{id}>. Use `{prefix}play <query>` to start music, `{prefix}leave` to disconnect."
                         ),
-                        None => {
+                        (None, _) => {
                             format!(
                                 "Joined the voice channel. Use `{prefix}play <query>` to start music."
                             )
@@ -699,9 +941,12 @@ impl GuildActor {
                     });
                 }
                 // A `!play` that triggered the auto-join runs now; its reply is
-                // the one the user is waiting for.
+                // the one the user is waiting for. Otherwise, resume any track
+                // that a move interrupted.
                 if let Some(play) = play {
                     self.handle_play(play).await;
+                } else if suspended {
+                    let _ = self.kick_start();
                 }
             }
             Err(err) => {
@@ -746,9 +991,17 @@ impl GuildActor {
                 ));
                 return;
             };
-            if let Err(msg) = self.begin_join(channel_id, &req.prefix).await {
-                let _ = req.reply.send(msg);
-                return;
+            match self.begin_join(channel_id, &req.prefix).await {
+                JoinStart::Failed(msg) => {
+                    let _ = req.reply.send(msg);
+                    return;
+                }
+                JoinStart::AlreadyThere => {
+                    // Already in that channel: no join is pending, so play now.
+                    self.do_play(req).await;
+                    return;
+                }
+                JoinStart::Pending | JoinStart::Moving => {}
             }
         }
         if let Some(previous) = self.state.pending_play.replace(req) {
@@ -761,6 +1014,10 @@ impl GuildActor {
 
     /// Resolves `req.query` through Lavalink, queues the tracks, and starts
     /// playback if nothing is playing. Requires a live session in this guild.
+    ///
+    /// The track start itself is asynchronous (the prepare task fetches the
+    /// media off this actor), so the reply names the track that is being
+    /// prepared instead of waiting for the download to finish.
     async fn do_play(&mut self, req: MusicRequest) {
         let Some(lavalink) = self.lavalink.clone() else {
             let _ = req
@@ -781,7 +1038,7 @@ impl GuildActor {
         // Resolve the query into tracks (search prefix for non-URLs).
         let identifier = normalize_identifier(&req.query);
         let body =
-            match tokio::time::timeout(NETWORK_TIMEOUT, lavalink.load_tracks(&identifier)).await {
+            match tokio::time::timeout(LOOKUP_TIMEOUT, lavalink.load_tracks(&identifier)).await {
                 Ok(Ok(body)) => body,
                 Ok(Err(err)) => {
                     let _ = req
@@ -796,25 +1053,35 @@ impl GuildActor {
                     return;
                 }
             };
-        let tracks = match decode_load_result(body) {
-            Ok(tracks) => tracks,
+        let decoded = match decode_load_result(body) {
+            Ok(decoded) => decoded,
             Err(msg) => {
                 let _ = req.reply.send(msg);
                 return;
             }
         };
+        let DecodedTracks {
+            tracks,
+            truncated,
+            skipped_live,
+        } = decoded;
         if tracks.is_empty() {
             let _ = req.reply.send("No results found.".to_string());
             return;
         }
+        let dropped_notes = format!(
+            "{}{}",
+            truncated_note(truncated),
+            skipped_live_note(skipped_live)
+        );
 
-        // If nothing is playing, start the first track now; otherwise everything
-        // queues behind the current track.
-        let started = self.state.queue.now_playing().is_none();
-        if started {
+        // If nothing is playing or being prepared, start the first track now;
+        // otherwise everything queues behind the current track.
+        let idle = self.state.queue.now_playing().is_none() && !self.state.is_preparing();
+        if idle {
             let dropped = self.state.queue.push(tracks).dropped;
-            let (started_track, failures) = self.start_next_pending().await;
-            let reply_msg = match started_track {
+            let outcome = self.kick_start();
+            let reply_msg = match outcome.started {
                 Some(track) => {
                     let extra = if self.state.queue.pending().is_empty() {
                         String::new()
@@ -822,23 +1089,23 @@ impl GuildActor {
                         format!(" (+{} more queued)", self.state.queue.pending().len())
                     };
                     format!(
-                        "Now playing: **{}** by {} (`{}`){extra}{}{}",
+                        "Starting: **{}** by {} (`{}`){extra}{}{}{dropped_notes}",
                         track.title,
                         track.author,
                         format_duration(track.duration_ms),
-                        failed_tracks_note(&failures),
-                        full_queue_note(dropped)
+                        failed_tracks_note(&outcome.failures),
+                        full_queue_note(dropped),
                     )
                 }
                 None => {
                     self.play_idle_silence();
-                    let reason = if failures.is_empty() {
+                    let reason = if outcome.failures.is_empty() {
                         "no playable tracks".to_string()
                     } else {
-                        failures.join("; ")
+                        outcome.failures.join("; ")
                     };
                     format!(
-                        "Failed to start playback: {reason}{}",
+                        "Failed to start playback: {reason}{}{dropped_notes}",
                         full_queue_note(dropped)
                     )
                 }
@@ -855,7 +1122,7 @@ impl GuildActor {
                 )
             } else {
                 format!(
-                    "{}{}",
+                    "{}{}{dropped_notes}",
                     match extra {
                         0 => format!("Queued: **{}** by {}.", first.title, first.author),
                         n => format!(
@@ -871,39 +1138,57 @@ impl GuildActor {
         }
     }
 
-    /// Handles `!skip`: aborts the current track and advances the queue,
-    /// starting the next track (or the silence when the queue empties). When
-    /// nothing is marked as playing but tracks are pending (a failed start no
-    /// longer pins a track as current), it starts the front of the queue.
-    async fn handle_skip(&mut self, prefix: &str) -> String {
+    /// Handles `!skip`: aborts whatever is playing or being prepared and
+    /// starts the next queued track. The reply names the track whose prepare
+    /// was just launched; if the queue is empty the silence takes over. When
+    /// nothing is playing but tracks are pending (a failed start no longer
+    /// pins a track as current), it starts the front of the queue.
+    fn handle_skip(&mut self, prefix: &str) -> String {
         if !self.state.is_live() {
             return "Not connected to voice in this server.".to_string();
         }
-        let skipped_title = self.state.queue.now_playing().map(|now| now.title.clone());
+        let skipped_title = self
+            .state
+            .preparing
+            .as_ref()
+            .map(|p| p.track.title.clone())
+            .or_else(|| self.state.queue.now_playing().map(|now| now.title.clone()));
         if skipped_title.is_none() && self.state.queue.pending().is_empty() {
             return format!(
                 "Nothing is playing. Start something with `{prefix}play <query>`, or `{prefix}leave` to disconnect."
             );
         };
 
-        let (started, failures) = self.start_next_pending().await;
-        let note = failed_tracks_note(&failures);
-        match (skipped_title, started) {
+        // Abort the in-flight prepare (its track is the one being skipped) and
+        // the current pump, and bump the generation so a prepare result already
+        // queued behind this `!skip` is discarded.
+        self.abort_prepare();
+        if let Some(session) = self.state.session.as_mut() {
+            session.pump.abort();
+            session.source.clear_buffer();
+        }
+        self.state.queue.clear_current();
+
+        let outcome = self.kick_start();
+        let note = failed_tracks_note(&outcome.failures);
+        match (skipped_title, outcome.started) {
             (Some(skipped), Some(track)) => format!(
-                "Skipped **{skipped}**. Now playing: **{}** by {}.{note}",
+                "Skipped **{skipped}**. Starting: **{}** by {}.{note}",
                 track.title, track.author
             ),
             (Some(skipped), None) => {
                 self.play_idle_silence();
                 format!("Skipped **{skipped}**. The queue is empty.{note}")
             }
-            (None, Some(track)) => format!(
-                "Now playing: **{}** by {}.{note}",
-                track.title, track.author
-            ),
+            (None, Some(track)) => {
+                format!("Starting: **{}** by {}.{note}", track.title, track.author)
+            }
             (None, None) => {
                 self.play_idle_silence();
-                format!("Failed to start the next track: {}", failures.join("; "))
+                format!(
+                    "Failed to start the next track: {}",
+                    outcome.failures.join("; ")
+                )
             }
         }
     }
@@ -914,13 +1199,16 @@ impl GuildActor {
         if !self.state.is_live() {
             return "Not connected to voice in this server.".to_string();
         }
-        if !self.state.queue.is_active() {
+        if !self.state.queue.is_active() && !self.state.is_preparing() {
             return format!(
                 "Nothing is playing. Start something with `{prefix}play <query>`, or `{prefix}leave` to disconnect."
             );
         }
 
-        let dropped = self.state.queue.clear();
+        let mut dropped = self.state.queue.clear();
+        if self.abort_prepare().is_some() {
+            dropped += 1;
+        }
         self.play_idle_silence();
         let where_is_bot = self
             .state
@@ -942,11 +1230,19 @@ impl GuildActor {
         if !self.state.is_live() {
             return "Not connected to voice in this server.".to_string();
         }
-        if self.state.queue.is_empty() {
+        if self.state.queue.is_empty() && !self.state.is_preparing() {
             return format!("The queue is empty. Use `{prefix}play <query>` to add tracks.");
         }
 
         let mut lines = Vec::new();
+        if let Some(preparing) = self.state.preparing.as_ref() {
+            lines.push(format!(
+                "Preparing: **{}** by {} (`{}`)",
+                preparing.track.title,
+                preparing.track.author,
+                format_duration(preparing.track.duration_ms)
+            ));
+        }
         if let Some(now) = self.state.queue.now_playing() {
             lines.push(format!(
                 "Now playing: **{}** by {} (`{}`)",
@@ -971,7 +1267,11 @@ impl GuildActor {
     /// the queue. If the queue is empty, the silence takes over (the session
     /// stays live). Stale generations (the pump was already replaced by a
     /// skip/stop/new track) are discarded.
-    async fn handle_track_finished(&mut self, generation: u64) {
+    ///
+    /// Failures during auto-advance are logged and also posted in the guild's
+    /// last command channel when one is known, so a listener sees why a track
+    /// was skipped.
+    fn handle_track_finished(&mut self, generation: u64) {
         if !self.state.is_current_generation(generation) {
             debug!(
                 guild = %self.guild_id,
@@ -980,11 +1280,11 @@ impl GuildActor {
             return;
         }
 
-        let (started, failures) = self.start_next_pending().await;
-        match started {
+        let outcome = self.kick_start();
+        match outcome.started {
             Some(track) => {
                 info!(guild = %self.guild_id, title = %track.title, "Advancing to the next track");
-                for failure in &failures {
+                for failure in &outcome.failures {
                     warn!(guild = %self.guild_id, %failure, "Dropped a track that failed to start");
                 }
             }
@@ -996,105 +1296,266 @@ impl GuildActor {
                 self.play_idle_silence();
             }
         }
+        if !outcome.failures.is_empty() {
+            let note = format!(
+                "Could not start the next track: {}",
+                outcome.failures.join("; ")
+            );
+            self.post_system_note(&note);
+        }
     }
 
-    /// Starts the next queued track, dropping any track that fails to start
-    /// and continuing to the next one so the queue cannot stall on a track
-    /// that can never be played. Gives up after `MAX_CONSECUTIVE_START_FAILURES`
-    /// so a broken media path does not hammer yt-dlp, leaving the remaining
-    /// tracks pending for a later `!skip`/track end to retry. Returns the
-    /// started track and one user-facing message per dropped track.
-    async fn start_next_pending(&mut self) -> (Option<QueuedTrack>, Vec<String>) {
+    /// Starts the next queued track: drops tracks that fail at the track level
+    /// (an unsupported source), keeps the track and stops on a systemic failure
+    /// (a broken yt-dlp or network), and launches the prepare task off the
+    /// actor for the first track that can be attempted. Returns the track whose
+    /// prepare was launched (if any) and one user-facing message per dropped
+    /// track.
+    fn kick_start(&mut self) -> StartOutcome {
+        if !self.state.is_live() {
+            return StartOutcome::default();
+        }
         let mut failures = Vec::new();
         loop {
             let Some(track) = self.state.queue.take_next() else {
                 self.state.queue.clear_current();
-                return (None, failures);
+                return StartOutcome {
+                    started: None,
+                    failures,
+                };
             };
-            match self.start_track(track.clone()).await {
-                Ok(()) => {
-                    self.state.queue.start(track.clone());
-                    return (Some(track), failures);
+            if !is_supported_source(&track.source_name) {
+                self.state.queue.clear_current();
+                let message = format!(
+                    "{}: the '{}' source is not supported; only YouTube tracks can be streamed",
+                    track.title, track.source_name
+                );
+                warn!(guild = %self.guild_id, title = %track.title, %message, "Dropping an unsupported track");
+                failures.push(message);
+                if failures.len() >= MAX_CONSECUTIVE_START_FAILURES {
+                    return StartOutcome {
+                        started: None,
+                        failures,
+                    };
                 }
-                Err(err) => {
-                    self.state.queue.clear_current();
-                    warn!(
-                        %err,
-                        guild = %self.guild_id,
-                        title = %track.title,
-                        "Failed to start a track; dropping it and trying the next one"
-                    );
-                    failures.push(format!("{}: {err}", track.title));
-                    if failures.len() >= MAX_CONSECUTIVE_START_FAILURES {
-                        return (None, failures);
-                    }
+                continue;
+            }
+            self.launch_prepare(track.clone());
+            return StartOutcome {
+                started: Some(track),
+                failures,
+            };
+        }
+    }
+
+    /// Spawns the prepare task for `track`: it resolves the media stream URL
+    /// with yt-dlp and fetches it, then sends the result back to this actor.
+    /// Nothing here awaits: the actor stays responsive to `!skip`/`!stop`/
+    /// `!leave` while the download runs.
+    fn launch_prepare(&mut self, track: QueuedTrack) {
+        if let Some(session) = self.state.session.as_mut() {
+            session.pump.abort();
+            session.source.clear_buffer();
+            // Keep the microphone alive while the media is fetched.
+            session.pump = tokio::spawn(silence_pump(session.source.clone()));
+        }
+        let generation = self.state.next_generation();
+        let ytdlp = self.ytdlp.clone();
+        let tx = self.tx.clone();
+        let identifier = track.identifier.clone();
+        let handle = tokio::spawn(async move {
+            let result =
+                match tokio::time::timeout(NETWORK_TIMEOUT, ytdlp.open_audio_stream(&identifier))
+                    .await
+                {
+                    Ok(result) => result,
+                    Err(_) => Err(exn::Exn::new(AppError::internal(
+                        "Timed out while opening the media stream.",
+                    ))),
+                };
+            let _ = tx.send(GuildCommand::Prepared { generation, result });
+        });
+        self.state.preparing = Some(Preparing {
+            generation,
+            track,
+            abort: handle.abort_handle(),
+        });
+    }
+
+    /// Aborts the in-flight prepare (if any) and returns the track it was
+    /// fetching. Bumps the generation so a result already queued for delivery
+    /// is discarded.
+    fn abort_prepare(&mut self) -> Option<QueuedTrack> {
+        self.state.cancel_prepare()
+    }
+
+    /// Handles the result of a prepare task. A result whose generation is stale
+    /// (the prepare was cancelled or replaced) is discarded, as is a result
+    /// that arrived while another prepare is in flight.
+    fn handle_prepared(&mut self, generation: u64, result: Result<MediaFile>) {
+        let Some(preparing) = self.state.preparing.as_ref() else {
+            debug!(
+                guild = %self.guild_id,
+                "Discarding a prepare result with no prepare in flight."
+            );
+            return;
+        };
+        if preparing.generation != generation || !self.state.is_current_generation(generation) {
+            debug!(
+                guild = %self.guild_id,
+                "Discarding a stale prepare result (generation {generation})."
+            );
+            return;
+        }
+        let Some(preparing) = self.state.preparing.take() else {
+            return;
+        };
+        let track = preparing.track;
+
+        // The session may have been torn down while the media was fetched.
+        if !self.state.is_live() {
+            debug!(
+                guild = %self.guild_id,
+                "Discarding a prepare result: the session is no longer live."
+            );
+            return;
+        }
+
+        match result {
+            Ok(media) => {
+                let Some(active) = self.state.session.as_mut() else {
+                    return;
+                };
+                active.pump = tokio::spawn(music_pump(
+                    self.guild_id,
+                    generation,
+                    active.source.clone(),
+                    media,
+                    self.ytdlp.clone(),
+                    track.clone(),
+                    self.tx.clone(),
+                ));
+                self.state.queue.start(track.clone());
+                info!(
+                    guild = %self.guild_id,
+                    title = %track.title,
+                    identifier = %track.identifier,
+                    "Started YouTube track decoding"
+                );
+            }
+            Err(err) if is_systemic_start_error(&err) => {
+                // Nothing is wrong with the track itself: put it back at the
+                // front of the queue and stop, so a broken yt-dlp does not
+                // burn through the tracks behind it.
+                warn!(
+                    %err,
+                    guild = %self.guild_id,
+                    title = %track.title,
+                    "A systemic failure prevented the track from starting; keeping it queued"
+                );
+                self.state.queue.clear_current();
+                self.state.queue.requeue_front(track);
+                self.play_idle_silence();
+                self.post_system_note(&format!(
+                    "Could not start the next track: system error ({err}); it is still queued."
+                ));
+            }
+            Err(err) => {
+                // A track-level failure: drop this track and try the next.
+                warn!(
+                    %err,
+                    guild = %self.guild_id,
+                    title = %track.title,
+                    "Failed to start a track; dropping it and trying the next one"
+                );
+                self.state.queue.clear_current();
+                let failure = format!("{}: {err}", track.title);
+                let outcome = self.kick_start();
+                if outcome.started.is_none() {
+                    self.play_idle_silence();
+                }
+                let mut failures = vec![failure];
+                failures.extend(outcome.failures);
+                if !failures.is_empty() {
+                    self.post_system_note(&format!(
+                        "Could not start the next track: {}",
+                        failures.join("; ")
+                    ));
                 }
             }
         }
     }
 
-    /// Starts a track by resolving its media stream URL with yt-dlp, opening
-    /// it, and decoding it through FFmpeg. The active pump is cancelled before
-    /// the replacement request so a previous track cannot continue after a
-    /// skip or failed transition.
-    async fn start_track(&mut self, track: QueuedTrack) -> Result<()> {
-        let ytdlp = self.ytdlp.clone();
-        let guild_id = self.guild_id;
-
-        if self.state.session.is_none() {
-            return Err(exn::Exn::new(crate::error::AppError::internal(
-                "No voice session is live.",
-            )));
+    /// Handles a room-side disconnect for session `session_id`: tears the
+    /// session down, notifies the guild when a channel is known, and leaves the
+    /// queue as it was so a later `!play` can continue. Stale notifications
+    /// (the room was already replaced) are ignored.
+    fn handle_room_disconnected(&mut self, session_id: u64, reason: &str) {
+        if !self.state.is_current_session(session_id) {
+            debug!(
+                guild = %self.guild_id,
+                "Discarding a disconnect event for a replaced room (session {session_id})."
+            );
+            return;
         }
-        if !is_supported_source(&track.source_name) {
-            return Err(exn::Exn::new(crate::error::AppError::internal(format!(
-                "The '{}' source is not supported by this playback adapter; only YouTube tracks can currently be streamed.",
-                track.source_name
-            ))));
+        warn!(
+            guild = %self.guild_id,
+            reason = %reason,
+            "The LiveKit room disconnected unexpectedly; tearing the session down"
+        );
+        let channel_id = self
+            .state
+            .session
+            .as_ref()
+            .and_then(|session| session.channel_id);
+        end_session(&mut self.state.session);
+        // A track that was playing or being prepared belongs to the dead room:
+        // put it back at the front of the queue so the next start retries it.
+        self.state.suspend_playback();
+        if let Some(channel_id) = channel_id {
+            self.post_system_note(&format!(
+                "The voice connection to <#{channel_id}> was lost ({reason}); the queue is kept, \
+                 run a command to reconnect."
+            ));
         }
+    }
 
-        // Cancel the current pump and invalidate its completion notification
-        // before doing network I/O. A late notification from the previous track
-        // must not advance the queue while this track is being prepared.
-        let generation = self.state.next_generation();
-        if let Some(active) = self.state.session.as_mut() {
-            active.pump.abort();
-            active.source.clear_buffer();
-        } else {
-            return Err(exn::Exn::new(crate::error::AppError::internal(
-                "The voice session ended before playback could start.",
-            )));
-        }
-
-        let title = track.title.clone();
-        let identifier = track.identifier.clone();
-        let media =
-            match tokio::time::timeout(NETWORK_TIMEOUT, ytdlp.open_audio_stream(&identifier)).await
-            {
-                Ok(result) => result?,
-                Err(_) => {
-                    return Err(exn::Exn::new(crate::error::AppError::internal(
-                        "Timed out while opening the media stream.",
-                    )));
+    /// Posts a short note where the guild can see it: the guild's system
+    /// channel, when the gateway cache knows one. Used for failures the user
+    /// did not ask for and so has no command reply to read (auto-advance, a
+    /// systemic start failure). Without a channel the event is only logged.
+    fn post_system_note(&self, message: &str) {
+        let Some(ctx) = self.ctx() else {
+            return;
+        };
+        let Some(channel_id) = ctx
+            .cache
+            .guilds
+            .get(&self.guild_id)
+            .and_then(|guild| guild.system_channel_id)
+        else {
+            return;
+        };
+        let message = message.to_string();
+        tokio::spawn(async move {
+            let body = fluxer_neptunium::http::endpoints::channel::CreateMessageBody::builder()
+                .content(message)
+                .allowed_mentions(crate::mentions::suppressed())
+                .build();
+            let request = fluxer_neptunium::http::endpoints::channel::CreateMessage::builder()
+                .channel_id(channel_id)
+                .message(body)
+                .build();
+            match tokio::time::timeout(NOTE_TIMEOUT, ctx.get_http_client().execute(request)).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(err)) => {
+                    debug!(%err, %channel_id, "Failed to post a voice system note");
                 }
-            };
-
-        let active = self.state.session.as_mut().ok_or_else(|| {
-            exn::Exn::new(crate::error::AppError::internal(
-                "The voice session ended before playback could start.",
-            ))
-        })?;
-        active.pump = tokio::spawn(music_pump(
-            guild_id,
-            generation,
-            active.source.clone(),
-            media,
-            ytdlp,
-            track,
-            self.tx.clone(),
-        ));
-        info!(guild = %guild_id, title = %title, identifier = %identifier, "Started YouTube track decoding");
-        Ok(())
+                Err(_) => {
+                    debug!(%channel_id, "Timed out posting a voice system note");
+                }
+            }
+        });
     }
 
     /// Keeps the published microphone track alive with silence while the bot is
@@ -1105,6 +1566,89 @@ impl GuildActor {
             active.source.clear_buffer();
             active.pump = tokio::spawn(silence_pump(active.source.clone()));
         }
+    }
+}
+
+/// Watches a LiveKit room's event stream and tells the guild actor when the
+/// room disconnects on its own. `session_id` lets the actor ignore a late event
+/// from a room that has already been replaced.
+async fn watch_room(
+    session_id: u64,
+    mut events: mpsc::UnboundedReceiver<RoomEvent>,
+    tx: mpsc::UnboundedSender<GuildCommand>,
+) {
+    while let Some(event) = events.recv().await {
+        if let RoomEvent::Disconnected { reason } = event {
+            let reason = format!("{reason:?}");
+            let _ = tx.send(GuildCommand::RoomDisconnected { session_id, reason });
+            return;
+        }
+    }
+}
+
+/// Whether a start failure says nothing about the track itself (a broken
+/// yt-dlp, a timeout, a network/HTTP failure). Such a failure must keep the
+/// track queued instead of burning through the queue: the next track would fail
+/// the same way.
+///
+/// The distinction is made on the error text because every failure on this
+/// path is an [`AppError::Internal`] or [`AppError::Http`] (see `ytdlp.rs`); a
+/// track-level failure (an unsupported source, a video that is unavailable) is
+/// reported in the media error itself. Unrecognised messages are treated as
+/// track-level so a genuinely broken track cannot wedge the queue forever.
+#[must_use]
+fn is_systemic_start_error(err: &AppError) -> bool {
+    match err {
+        AppError::Http(_) | AppError::Database(_) | AppError::Fluxer(_) => true,
+        AppError::Config(_) => true,
+        AppError::Internal(message) => {
+            let lower = message.to_ascii_lowercase();
+            const SYSTEMIC_MARKERS: &[&str] = &[
+                "timed out",
+                "timeout",
+                "failed to run yt-dlp",
+                "returned 403",
+                "returned 404",
+                "returned 429",
+                "returned 500",
+                "returned 502",
+                "returned 503",
+                "returned 504",
+                "size cap",
+                "failed to write the media temp file",
+                "failed to flush the media temp file",
+                "resolved media stream returned",
+                "temporary failure",
+                "connection",
+                "dns",
+            ];
+            SYSTEMIC_MARKERS.iter().any(|marker| lower.contains(marker))
+        }
+    }
+}
+
+/// Formats the note appended to a reply when a playlist was truncated at
+/// [`MAX_PLAYLIST_TRACKS`].
+fn truncated_note(truncated: usize) -> String {
+    if truncated == 0 {
+        String::new()
+    } else {
+        format!(
+            " (only the first {MAX_PLAYLIST_TRACKS} playlist tracks were queued; {truncated} more left out)"
+        )
+    }
+}
+
+/// Formats the note appended to a reply when live streams were dropped from
+/// the result.
+fn skipped_live_note(skipped: usize) -> String {
+    if skipped == 0 {
+        String::new()
+    } else {
+        format!(
+            " ({skipped} live stream{} skipped: live cannot be played)",
+            plural_s(skipped)
+        )
     }
 }
 
@@ -1185,6 +1729,8 @@ struct LiveRoom {
     room: Room,
     /// The published native audio source.
     source: NativeAudioSource,
+    /// The room's own event stream, watched for a room-side disconnect.
+    events: mpsc::UnboundedReceiver<RoomEvent>,
 }
 
 /// Connects to the LiveKit endpoint from the grant (or the operator's
@@ -1244,7 +1790,7 @@ async fn connect_room(
             resolved.source.as_str()
         ))
     })?;
-    let (room, _events) = connected.map_err(|err| {
+    let (room, events) = connected.map_err(|err| {
         AppError::internal(format!(
             "LiveKit connect failed: {err} (endpoint: {}, source: {})",
             resolved.url,
@@ -1273,15 +1819,29 @@ async fn connect_room(
         source: TrackSource::Microphone,
         ..Default::default()
     };
-    room.local_participant()
-        .publish_track(LocalTrack::Audio(track), publish_options)
-        .await
-        .map_err(|err| AppError::internal(format!("Failed to publish the audio track: {err}")))?;
+    // Bounded: a publish that never completes must not hold the actor (this
+    // runs inside the grant handler) past `NETWORK_TIMEOUT`.
+    let participant = room.local_participant();
+    let publish = participant.publish_track(LocalTrack::Audio(track), publish_options);
+    match tokio::time::timeout(NETWORK_TIMEOUT, publish).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(err)) => {
+            return Err(AppError::internal(format!(
+                "Failed to publish the audio track: {err}"
+            )));
+        }
+        Err(_) => {
+            return Err(AppError::internal(
+                "Publishing the audio track timed out.".to_string(),
+            ));
+        }
+    }
 
     Ok(LiveRoom {
         connection_id: event.connection_id.clone(),
         room,
         source,
+        events,
     })
 }
 
@@ -1326,18 +1886,33 @@ async fn music_pump(
     let should_advance = loop {
         let current = match pending_media.take() {
             Some(current) => current,
-            None => match ytdlp.open_audio_stream(&track.identifier).await {
-                Ok(current) => current,
-                Err(err) => {
-                    warn!(
-                        %err,
-                        guild = %guild_id,
-                        title = %track.title,
-                        "Failed to reopen the media stream for a retry; advancing the queue"
-                    );
-                    break true;
+            None => {
+                let reopened = tokio::time::timeout(
+                    NETWORK_TIMEOUT,
+                    ytdlp.open_audio_stream(&track.identifier),
+                )
+                .await;
+                match reopened {
+                    Ok(Ok(current)) => current,
+                    Ok(Err(err)) => {
+                        warn!(
+                            %err,
+                            guild = %guild_id,
+                            title = %track.title,
+                            "Failed to reopen the media stream for a retry; advancing the queue"
+                        );
+                        break true;
+                    }
+                    Err(_) => {
+                        warn!(
+                            guild = %guild_id,
+                            title = %track.title,
+                            "Timed out reopening the media stream for a retry; advancing the queue"
+                        );
+                        break true;
+                    }
                 }
-            },
+            }
         };
 
         match ffmpeg::pump_response(current, source.clone()).await {
@@ -1404,6 +1979,15 @@ fn end_session(session: &mut Option<ActiveSession>) {
 mod tests {
     use super::*;
 
+    /// An abort handle for a never-completing task, so a `Preparing` can be
+    /// built in a synchronous test.
+    fn pending_abort_handle() -> AbortHandle {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        runtime.spawn(std::future::pending::<()>()).abort_handle()
+    }
+
     fn track(title: &str) -> QueuedTrack {
         QueuedTrack {
             identifier: title.to_string(),
@@ -1443,9 +2027,11 @@ mod tests {
         state.queue.start(track("a"));
         state.queue.push([track("b")]);
         state.pending = Some(PendingJoin {
+            id: 1,
             channel_id: Id::new(10),
             prefix: "!".to_string(),
             connecting: false,
+            moving: false,
         });
         assert!(state.is_joining());
 
@@ -1480,6 +2066,155 @@ mod tests {
             failed_tracks_note(&two),
             " (dropped 2 tracks that failed to start: A: boom; B: bang)"
         );
+    }
+
+    #[test]
+    fn systemic_start_errors_keep_the_track_queued() {
+        // A missing/broken yt-dlp, a timeout, and an HTTP failure say nothing
+        // about the track itself.
+        assert!(is_systemic_start_error(&AppError::internal(
+            "Failed to run yt-dlp (`yt-dlp`): No such file or directory (not found)"
+        )));
+        assert!(is_systemic_start_error(&AppError::internal(
+            "yt-dlp timed out after 20 seconds resolving video `abc`"
+        )));
+        assert!(is_systemic_start_error(&AppError::internal(
+            "Timed out while opening the media stream."
+        )));
+        assert!(is_systemic_start_error(&AppError::internal(
+            "The resolved media stream returned 403 Forbidden"
+        )));
+        assert!(is_systemic_start_error(&AppError::internal(
+            "The media stream exceeded the 200 MiB size cap (999 bytes); refusing to fetch it"
+        )));
+    }
+
+    #[test]
+    fn track_level_start_errors_drop_the_track() {
+        // A track the adapter cannot play, or one the source refuses, is
+        // about the track: the next track may still play fine.
+        assert!(!is_systemic_start_error(&AppError::internal(
+            "yt-dlp exited with exit status: 1 resolving video `abc`: ERROR: Video unavailable"
+        )));
+        assert!(!is_systemic_start_error(&AppError::internal(
+            "The 'soundcloud' source is not supported by this playback adapter"
+        )));
+        assert!(!is_systemic_start_error(&AppError::internal(
+            "The YouTube track has an invalid video identifier `x`"
+        )));
+        // An unrecognised failure must not wedge the queue behind one track.
+        assert!(!is_systemic_start_error(&AppError::internal(
+            "something completely unexpected"
+        )));
+    }
+
+    #[test]
+    fn a_stale_prepare_result_is_discarded() {
+        let mut state = GuildState::default();
+        let generation = state.next_generation();
+        state.preparing = Some(Preparing {
+            generation,
+            track: track("a"),
+            abort: pending_abort_handle(),
+        });
+        assert!(state.is_preparing());
+
+        // Bumping the generation (a skip/stop/new track) invalidates the
+        // in-flight prepare, so its result is no longer current.
+        let stale = generation;
+        let current = state.next_generation();
+        assert!(!state.is_current_generation(stale));
+        assert!(state.is_current_generation(current));
+        assert!(
+            state
+                .preparing
+                .as_ref()
+                .is_some_and(|p| p.generation != current)
+        );
+    }
+
+    #[test]
+    fn cancel_prepare_returns_the_track_and_clears_the_slot() {
+        let mut state = GuildState::default();
+        let generation = state.next_generation();
+        state.preparing = Some(Preparing {
+            generation,
+            track: track("a"),
+            abort: pending_abort_handle(),
+        });
+
+        let cancelled = state.cancel_prepare().expect("returns the track");
+        assert_eq!(cancelled.title, "a");
+        assert!(!state.is_preparing());
+        assert!(state.cancel_prepare().is_none());
+        // The generation moved on, so a late result from the cancelled prepare
+        // cannot look current.
+        assert!(!state.is_current_generation(generation));
+    }
+
+    #[test]
+    fn join_ids_are_monotonic_and_only_the_current_join_expires() {
+        let mut state = GuildState::default();
+        let first = state.next_join_id();
+        state.pending = Some(PendingJoin {
+            id: first,
+            channel_id: Id::new(10),
+            prefix: "!".to_string(),
+            connecting: false,
+            moving: false,
+        });
+        assert!(state.is_current_join(first));
+
+        let second = state.next_join_id();
+        state.pending = Some(PendingJoin {
+            id: second,
+            channel_id: Id::new(11),
+            prefix: "!".to_string(),
+            connecting: false,
+            moving: true,
+        });
+        // A timer for the superseded join must not expire the newer one.
+        assert!(!state.is_current_join(first));
+        assert!(state.is_current_join(second));
+    }
+
+    #[test]
+    fn a_disconnect_from_a_replaced_session_is_ignored() {
+        let mut state = GuildState::default();
+        let first = state.next_session_id();
+        let second = state.next_session_id();
+        assert_ne!(first, second);
+        // No session live yet: neither id is current.
+        assert!(!state.is_current_session(first));
+        assert!(!state.is_current_session(second));
+    }
+
+    #[test]
+    fn suspend_playback_requeues_the_current_track() {
+        let mut state = GuildState::default();
+        state.queue.start(track("playing"));
+        state.queue.push([track("next")]);
+        assert!(state.suspend_playback());
+        assert!(state.queue.now_playing().is_none());
+        let titles: Vec<&str> = state
+            .queue
+            .pending()
+            .iter()
+            .map(|t| t.title.as_str())
+            .collect();
+        assert_eq!(titles, ["playing", "next"]);
+
+        // Nothing playing and nothing preparing: nothing to suspend.
+        assert!(!state.suspend_playback());
+    }
+
+    #[test]
+    fn truncated_and_live_notes_are_silent_at_zero() {
+        assert_eq!(truncated_note(0), "");
+        assert!(truncated_note(5).contains("5 more"));
+        assert_eq!(skipped_live_note(0), "");
+        assert!(skipped_live_note(1).contains("1 live stream skipped"));
+        assert!(skipped_live_note(2).contains("2 live streams skipped"));
     }
 
     #[test]
