@@ -189,6 +189,7 @@ async fn upsert_starboard_entry(
                 body: EditMessageBody::builder()
                     .content(message.content.clone())
                     .embeds(vec![embed])
+                    .allowed_mentions(crate::mentions::suppressed())
                     .build(),
             })
             .await
@@ -207,6 +208,7 @@ async fn upsert_starboard_entry(
             message: CreateMessageBody::builder()
                 .content(message.content.clone())
                 .embeds(vec![embed])
+                .allowed_mentions(crate::mentions::suppressed())
                 .build(),
         })
         .await
@@ -308,6 +310,7 @@ pub async fn handle_reaction_remove(
                 body: EditMessageBody::builder()
                     .content(message.content.clone())
                     .embeds(vec![embed])
+                    .allowed_mentions(crate::mentions::suppressed())
                     .build(),
             })
             .await

@@ -5,6 +5,7 @@ mod context;
 mod db;
 mod error;
 mod ids;
+mod mentions;
 mod starboard;
 mod voice;
 
@@ -67,8 +68,12 @@ async fn run() -> Result<()> {
     // Fluxer bot tokens are passed raw (no "Bot " prefix) and there are no
     // Discord-style gateway intents.
     let session_config = SessionConfig::builder().token(token).build();
+    // Untrusted text (track titles, wisdom phrases, quote names, unknown
+    // commands) is echoed back to Fluxer; never let it parse mentions unless
+    // a send explicitly opts in.
     let client_config = ClientConfig::builder()
         .instance_root(instance_root.as_str().to_string())
+        .default_allowed_mentions(mentions::suppressed())
         .build();
 
     let mut client = Client::create_with_config(session_config, client_config)

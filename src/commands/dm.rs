@@ -45,12 +45,19 @@ pub async fn send_listing(
     for message in messages {
         // A send failure mid-listing is not fatal: the first chunk already
         // carries the numbering the caller needs.
+        // Built and executed directly against the HTTP client, so the client's
+        // `default_allowed_mentions` hook is not applied — suppress mentions
+        // explicitly (the listing echoes stored wisdom/quote text).
+        let body = fluxer_neptunium::http::endpoints::channel::CreateMessageBody::builder()
+            .content(message.clone())
+            .allowed_mentions(crate::mentions::suppressed())
+            .build();
         if fluxer
             .get_http_client()
             .execute(
                 fluxer_neptunium::http::endpoints::channel::CreateMessage::builder()
                     .channel_id(channel_id)
-                    .message(message.clone().into())
+                    .message(body)
                     .build(),
             )
             .await

@@ -23,14 +23,17 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// would otherwise hold the decoder open until FFmpeg's own inactivity timeout;
 /// failing fast lets playback retry the track instead of hanging.
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
-/// YouTube's audio-only formats, in preference order: itag 140 (MP4/AAC,
-/// 44.1 kHz stereo, ~128 kbps) then itag 251 (WebM/Opus, ~160 kbps). Asking
-/// for one avoids the plugin's `getBestFormat()` pick, which can be a muxed
-/// video+audio format that downloads several times more bytes and widens the
-/// window for a mid-body truncation. The second entry covers plugin builds
-/// where adaptive AAC has no direct URL (SABR-only) but Opus does, and the
-/// unadorned request is kept as the last resort.
-const AUDIO_ONLY_ITAGS: [u32; 2] = [140, 251];
+/// YouTube stream formats to request, in preference order: audio-only itag
+/// 140 (MP4/AAC, 44.1 kHz stereo, ~128 kbps), then audio-only itag 251
+/// (WebM/Opus, ~160 kbps), then the muxed itag 18 (MP4 video+audio, 360p).
+/// Asking explicitly avoids the plugin's `getBestFormat()` pick, which can be
+/// a much larger muxed format that downloads several times more bytes and
+/// widens the window for a mid-body truncation. The second entry covers
+/// plugin builds where adaptive AAC has no direct URL (SABR-only) but Opus
+/// does; itag 18 is the last explicit candidate because it is often the only
+/// format the plugin can hand out a direct URL for. The unadorned request is
+/// kept as the final resort.
+const STREAM_ITAGS: [u32; 3] = [140, 251, 18];
 
 /// Piebot's Lavalink integration. The SDK client is retained for the
 /// lifetime of its node/WebSocket task; the exposed node HTTP client performs
@@ -144,11 +147,12 @@ impl LavalinkClient {
     /// official YouTube Source plugin. This is not Lavalink's `/v4/loadstream`
     /// route and does not return PCM; FFmpeg performs decoding/resampling.
     ///
-    /// The request asks for an audio-only format via `?itag=`, trying
-    /// [`AUDIO_ONLY_ITAGS`] in order. Older plugin builds and videos without
-    /// the requested format reject it with HTTP 400; the next candidate is then
-    /// tried, and if every candidate is rejected the request is repeated
-    /// without the query (the plugin's own best-format pick, usually muxed).
+    /// The request asks for an explicit format via `?itag=`, trying
+    /// [`STREAM_ITAGS`] in order (audio-only first, muxed itag 18 last). Older
+    /// plugin builds and videos without the requested format reject it with
+    /// HTTP 400; the next candidate is then tried, and if every candidate is
+    /// rejected the request is repeated without the query (the plugin's own
+    /// best-format pick, usually muxed).
     /// Which branch was taken is logged, because a muxed fallback plays but
     /// decodes badly and is otherwise invisible.
     pub async fn load_youtube_stream(&self, video_id: &str) -> Result<reqwest::Response> {
@@ -159,7 +163,7 @@ impl LavalinkClient {
         }
 
         let encoded_id = urlencoding::encode(video_id);
-        for itag in AUDIO_ONLY_ITAGS {
+        for itag in STREAM_ITAGS {
             let url = format!("{}/youtube/stream/{encoded_id}?itag={itag}", self.base_url);
             let response = self.send_stream_request(&url).await?;
             if response.status().is_success() {
@@ -296,7 +300,7 @@ fn truncate(text: &str, max_chars: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{AUDIO_ONLY_ITAGS, is_muxed_content_type, is_unknown_itag, normalize_identifier};
+    use super::{STREAM_ITAGS, is_muxed_content_type, is_unknown_itag, normalize_identifier};
 
     #[test]
     fn urls_pass_through() {
@@ -324,8 +328,8 @@ mod tests {
     }
 
     #[test]
-    fn audio_only_itags_prefer_aac_then_opus() {
-        assert_eq!(AUDIO_ONLY_ITAGS, [140, 251]);
+    fn stream_itags_prefer_aac_then_opus_then_muxed() {
+        assert_eq!(STREAM_ITAGS, [140, 251, 18]);
     }
 
     #[test]
