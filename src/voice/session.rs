@@ -63,7 +63,7 @@ use crate::{
     voice::{
         ffmpeg::{self, NUM_CHANNELS, PumpOutcome, SAMPLE_RATE},
         lavalink::{LavalinkClient, normalize_identifier},
-        livekit_connect::LiveKitConnectConfig,
+        livekit_connect::{self, LiveKitConnectConfig},
         queue::{
             DecodedTracks, GuildQueue, MAX_PLAYLIST_TRACKS, QueuedTrack, decode_load_result,
             format_duration, is_supported_source,
@@ -83,6 +83,10 @@ const REPLY_TIMEOUT: Duration = Duration::from_secs(15);
 /// guild. Media fetches run in a prepare task off the actor, so a slow
 /// download no longer stalls the actor at all.
 const NETWORK_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long a media prepare may take: `open_audio_stream` resolves the stream
+/// URL with yt-dlp, and an extractor-failure retry may run a 60 s self-update
+/// first. Kept above that so an update+retry is not reported as a timeout.
+const MEDIA_OPEN_TIMEOUT: Duration = Duration::from_secs(120);
 /// How long a Lavalink lookup for `!play` may occupy the actor. Kept below
 /// [`REPLY_TIMEOUT`] so a slow search cannot make `!play` report a timeout.
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -107,7 +111,7 @@ pub struct JoinRequest {
     /// The voice channel to join.
     pub channel_id: Id<ChannelMarker>,
     /// The user who asked (kept for future permission checks).
-    #[allow(dead_code)]
+    #[expect(dead_code, reason = "kept for upcoming permission checks")]
     pub user_id: Id<UserMarker>,
     /// The configured command prefix, interpolated into user-facing hints.
     pub prefix: String,
@@ -1238,16 +1242,16 @@ impl GuildActor {
         if let Some(preparing) = self.state.preparing.as_ref() {
             lines.push(format!(
                 "Preparing: **{}** by {} (`{}`)",
-                preparing.track.title,
-                preparing.track.author,
+                escape_markdown(&preparing.track.title),
+                escape_markdown(&preparing.track.author),
                 format_duration(preparing.track.duration_ms)
             ));
         }
         if let Some(now) = self.state.queue.now_playing() {
             lines.push(format!(
                 "Now playing: **{}** by {} (`{}`)",
-                now.title,
-                now.author,
+                escape_markdown(&now.title),
+                escape_markdown(&now.author),
                 format_duration(now.duration_ms)
             ));
         }
@@ -1255,12 +1259,12 @@ impl GuildActor {
             lines.push(format!(
                 "{}. {} by {} (`{}`)",
                 index + 1,
-                track.title,
-                track.author,
+                escape_markdown(&track.title),
+                escape_markdown(&track.author),
                 format_duration(track.duration_ms)
             ));
         }
-        lines.join("\n")
+        truncate_queue_lines(&lines)
     }
 
     /// Handles a track ending (stream EOF or an unrecoverable failure): advances
@@ -1364,15 +1368,17 @@ impl GuildActor {
         let tx = self.tx.clone();
         let identifier = track.identifier.clone();
         let handle = tokio::spawn(async move {
-            let result =
-                match tokio::time::timeout(NETWORK_TIMEOUT, ytdlp.open_audio_stream(&identifier))
-                    .await
-                {
-                    Ok(result) => result,
-                    Err(_) => Err(exn::Exn::new(AppError::internal(
-                        "Timed out while opening the media stream.",
-                    ))),
-                };
+            let result = match tokio::time::timeout(
+                MEDIA_OPEN_TIMEOUT,
+                ytdlp.open_audio_stream(&identifier),
+            )
+            .await
+            {
+                Ok(result) => result,
+                Err(_) => Err(exn::Exn::new(AppError::internal(
+                    "Timed out while opening the media stream.",
+                ))),
+            };
             let _ = tx.send(GuildCommand::Prepared { generation, result });
         });
         self.state.preparing = Some(Preparing {
@@ -1687,6 +1693,57 @@ fn plural_s(count: usize) -> &'static str {
     if count == 1 { "" } else { "s" }
 }
 
+/// The maximum length of a single message on Fluxer, matching the platform
+/// limit. Mirrors `commands::listing::MESSAGE_CHAR_LIMIT`; kept local so the
+/// voice module does not depend on a command module.
+const QUEUE_MESSAGE_CHAR_LIMIT: usize = 2000;
+
+/// Escapes markdown syntax characters in untrusted text (track titles and
+/// authors come from Lavalink): bold/italic/strikethrough markers, code and
+/// spoiler fences, table pipes, quote markers, and link brackets. A stray
+/// `**` would otherwise swallow the rest of the reply's formatting.
+fn escape_markdown(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if matches!(ch, '*' | '_' | '~' | '`' | '|' | '>' | '\\' | '[' | ']') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Joins the `!queue` lines under [`QUEUE_MESSAGE_CHAR_LIMIT`], replacing the
+/// tail with a "…and N more" summary when the listing would overflow the
+/// platform's message limit.
+fn truncate_queue_lines(lines: &[String]) -> String {
+    let full = lines.join("\n");
+    if full.chars().count() <= QUEUE_MESSAGE_CHAR_LIMIT {
+        return full;
+    }
+    // Leave room for the summary line, which is at most a few dozen chars.
+    let summary_reserve = 40;
+    let budget = QUEUE_MESSAGE_CHAR_LIMIT.saturating_sub(summary_reserve);
+    let mut kept = Vec::new();
+    let mut used = 0usize;
+    for (index, line) in lines.iter().enumerate() {
+        // +1 for the newline joining this line to the previous ones.
+        let line_chars = line.chars().count();
+        let cost = line_chars + usize::from(!kept.is_empty());
+        if used + cost > budget {
+            let remaining = lines.len() - index;
+            kept.push(format!(
+                "…and {remaining} more track{}",
+                plural_s(remaining)
+            ));
+            return kept.join("\n");
+        }
+        used += cost;
+        kept.push(line.clone());
+    }
+    kept.join("\n")
+}
+
 /// Sends gateway op 4 (`VoiceStateUpdateOutgoing`).
 async fn send_op4(
     ctx: &Context,
@@ -1746,21 +1803,33 @@ async fn connect_room(
     // the gateway grant token.
     let token = match resolved.minted {
         Some(creds) => {
+            // The room name is not a field of the gateway grant: Fluxer puts
+            // it in the grant token's video grant, so read it from there.
+            // Without it there is nothing to pin to - fall back to an
+            // all-rooms grant and say so, rather than guessing a room the
+            // humans are not in.
+            let room = livekit_connect::room_from_grant_token(&event.token).unwrap_or_else(|| {
+                warn!(
+                    guild = ?event.guild_id,
+                    "The gateway grant token carries no room; minting an unscoped join token"
+                );
+                "*".to_string()
+            });
+            // One participant identity per guild session, not a shared
+            // constant: two guilds connected at once must not collide.
+            let identity = match event.guild_id {
+                Some(guild_id) => format!("piebot-{guild_id}"),
+                None => "piebot".to_string(),
+            };
             info!(
                 url = resolved.url,
+                %identity,
+                %room,
                 "Minting a LiveKit join token from LIVEKIT_API_KEY/SECRET"
             );
-            livekit_token::AccessToken::with_api_key(&creds.api_key, &creds.api_secret)
-                .with_identity("piebot")
-                .with_grants(livekit_token::VideoGrants {
-                    room_join: true,
-                    room: "*".to_string(),
-                    ..Default::default()
-                })
-                .to_jwt()
-                .map_err(|err| {
-                    AppError::config(format!("Failed to mint a LiveKit join token: {err}"))
-                })?
+            livekit_connect::mint_join_token(creds, &identity, &room).map_err(|err| {
+                AppError::config(format!("Failed to mint a LiveKit join token: {err}"))
+            })?
         }
         None => resolved.token.unwrap_or_default().to_string(),
     };
@@ -1888,7 +1957,7 @@ async fn music_pump(
             Some(current) => current,
             None => {
                 let reopened = tokio::time::timeout(
-                    NETWORK_TIMEOUT,
+                    MEDIA_OPEN_TIMEOUT,
                     ytdlp.open_audio_stream(&track.identifier),
                 )
                 .await;
@@ -2045,6 +2114,43 @@ mod tests {
         let generation = state.next_generation();
         state.clear_for_leave();
         assert!(!state.is_current_generation(generation));
+    }
+
+    #[test]
+    fn markdown_in_titles_is_escaped() {
+        assert_eq!(escape_markdown("plain title"), "plain title");
+        assert_eq!(
+            escape_markdown("**bold** and _italic_"),
+            "\\*\\*bold\\*\\* and \\_italic\\_"
+        );
+        assert_eq!(
+            escape_markdown("a `code` | quote > ~s~"),
+            "a \\`code\\` \\| quote \\> \\~s\\~"
+        );
+        assert_eq!(escape_markdown("[link](x) 1\\"), "\\[link\\](x) 1\\\\");
+    }
+
+    #[test]
+    fn queue_lines_are_capped_with_a_more_summary() {
+        let short = vec!["a".to_string(), "b".to_string()];
+        assert_eq!(truncate_queue_lines(&short), "a\nb");
+
+        // Many long lines must not exceed the message limit and must end
+        // with an "…and N more" line.
+        let many: Vec<String> = (0..200)
+            .map(|i| format!("{i}. {}", "x".repeat(40)))
+            .collect();
+        let out = truncate_queue_lines(&many);
+        assert!(
+            out.chars().count() <= QUEUE_MESSAGE_CHAR_LIMIT,
+            "output is {} chars",
+            out.chars().count()
+        );
+        let last = out.lines().last().unwrap_or_default();
+        assert!(last.starts_with("…and "), "last line was {last:?}");
+        assert!(last.ends_with(" more track") || last.ends_with(" more tracks"));
+        // The first line is kept intact.
+        assert!(out.starts_with(&many[0]));
     }
 
     #[test]

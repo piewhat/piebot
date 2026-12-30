@@ -41,11 +41,23 @@ pub struct VoiceStateTracker {
 impl VoiceStateTracker {
     /// Folds a `VOICE_STATE_UPDATE` event into the map.
     ///
-    /// `channel_id: None` means the user left voice (or a DM call, which
-    /// the bot does not track), so the user is removed.
+    /// A guild-less event with a channel is a DM/group call, which this
+    /// tracker does not follow - but it must not erase the user's tracked
+    /// guild channel either (a DM call and a guild voice channel are
+    /// independent). The user is removed only when they actually left voice.
     pub fn apply(&self, event: &VoiceStateUpdateIncoming) {
-        let (Some(guild_id), Some(channel_id)) = (event.guild_id, event.channel_id) else {
-            // Left voice, or a DM/group call we do not track.
+        let Some(guild_id) = event.guild_id else {
+            if event.channel_id.is_some() {
+                // A DM/group call update: keep the guild entry as-is.
+                return;
+            }
+            // Guild-less and channel-less: the user left voice everywhere
+            // we could have tracked them.
+            self.states.remove(&event.user_id);
+            return;
+        };
+        let Some(channel_id) = event.channel_id else {
+            // Left the guild's voice channel.
             self.states.remove(&event.user_id);
             return;
         };
@@ -214,6 +226,46 @@ mod tests {
         left.channel_id = None;
         registry.voice_state_update(&left);
         assert!(registry.channel_of(user(42)).is_none());
+    }
+
+    fn update_event(
+        guild_id: Option<Id<GuildMarker>>,
+        channel_id: Option<Id<ChannelMarker>>,
+        user_id: Id<UserMarker>,
+    ) -> VoiceStateUpdateIncoming {
+        VoiceStateUpdateIncoming {
+            guild_id,
+            channel_id,
+            user_id,
+            connection_id: "conn".to_string(),
+            session_id: None,
+            member: None,
+            deaf: false,
+            mute: false,
+            self_deaf: false,
+            self_mute: false,
+            self_video: false,
+            self_stream: false,
+            is_mobile: false,
+            viewer_stream_keys: None,
+            version: 1,
+        }
+    }
+
+    #[test]
+    fn a_dm_call_update_does_not_drop_the_guild_entry() {
+        let registry = VoiceStateRegistry::new();
+        registry.voice_state_update(&update_event(Some(guild(1)), Some(channel(10)), user(42)));
+        let before = registry.channel_of(user(42));
+        assert!(before.is_some());
+
+        // DM call: no guild, but a channel. The guild entry must survive.
+        registry.voice_state_update(&update_event(None, Some(channel(99)), user(42)));
+        assert_eq!(registry.channel_of(user(42)), before);
+
+        // A guild-less leave (no channel either) does remove the entry.
+        registry.voice_state_update(&update_event(None, None, user(42)));
+        assert_eq!(registry.channel_of(user(42)), None);
     }
 
     #[test]

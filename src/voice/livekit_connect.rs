@@ -17,6 +17,13 @@
 //! A `LIVEKIT_URL` with only one of the two credential halves is a
 //! configuration error and is rejected rather than silently ignored.
 
+use std::time::Duration;
+
+/// How long a minted join token stays valid. The bot connects immediately
+/// and re-mints on every reconnect/rehandshake, so the token only has to
+/// cover the connect handshake - not hours of session lifetime.
+pub const MINTED_TOKEN_TTL: Duration = Duration::from_secs(300);
+
 /// Environment-backed connection settings, read once at startup.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LiveKitConnectConfig {
@@ -80,7 +87,9 @@ impl LiveKitConnectConfig {
         match (&self.url, &self.credentials) {
             (Some(url), Some(creds)) => ResolvedConnection {
                 url,
-                token: Some(grant_token),
+                // The minted token takes precedence; leave `token` empty so
+                // the type enforces it.
+                token: None,
                 minted: Some(creds),
                 source,
             },
@@ -98,6 +107,46 @@ impl LiveKitConnectConfig {
             },
         }
     }
+}
+
+/// The room name encoded in a gateway grant token, if the token is a
+/// decodable LiveKit JWT that names a room.
+///
+/// `VOICE_SERVER_UPDATE` has no room field: for Fluxer the room lives in the
+/// video grant of the grant token itself. Decoding it (unsigned - the
+/// gateway issued it and we only read a routing name from it, never trusting
+/// it for authorisation) is the only way to pin a minted token to the room
+/// the humans are in.
+#[must_use]
+pub fn room_from_grant_token(grant_token: &str) -> Option<String> {
+    livekit_token::Claims::from_unverified(grant_token)
+        .ok()
+        .map(|claims| claims.video.room)
+        .filter(|room| !room.is_empty())
+}
+
+/// Mints a join token for `room` with the least privilege the bot needs:
+/// it publishes microphone audio and nothing else (no subscription, no data).
+/// The identity must be unique per session so two guilds can be connected at
+/// once without colliding as the same participant.
+pub fn mint_join_token(
+    creds: &LiveKitCredentials,
+    identity: &str,
+    room: &str,
+) -> std::result::Result<String, livekit_token::AccessTokenError> {
+    livekit_token::AccessToken::with_api_key(&creds.api_key, &creds.api_secret)
+        .with_identity(identity)
+        .with_ttl(MINTED_TOKEN_TTL)
+        .with_grants(livekit_token::VideoGrants {
+            room_join: true,
+            room: room.to_string(),
+            can_publish: Some(true),
+            can_subscribe: Some(false),
+            can_publish_data: Some(false),
+            can_publish_sources: vec!["microphone".to_string()],
+            ..Default::default()
+        })
+        .to_jwt()
 }
 
 /// The endpoint and credential the connect call should use.
@@ -190,6 +239,10 @@ mod tests {
         let resolved = cfg.resolve("wss://relay.fluxer.example", "grant-token");
         assert_eq!(resolved.url, "wss://lk.local:7880");
         assert_eq!(resolved.minted, cfg.credentials.as_ref());
+        // The grant token is meaningless against a foreign server: the
+        // resolved connection carries no token so the mint path is the only
+        // one a caller can follow.
+        assert_eq!(resolved.token, None);
     }
 
     #[test]
@@ -213,5 +266,43 @@ mod tests {
     fn url_source_labels() {
         assert_eq!(UrlSource::EnvOverride.as_str(), "LIVEKIT_URL");
         assert_eq!(UrlSource::GatewayGrant.as_str(), "gateway grant");
+    }
+
+    fn creds() -> LiveKitCredentials {
+        LiveKitCredentials {
+            api_key: "key".into(),
+            api_secret: "secret".into(),
+        }
+    }
+
+    #[test]
+    fn minted_token_is_scoped_to_room_identity_and_short_ttl() {
+        let jwt = mint_join_token(&creds(), "piebot-123", "room-abc").expect("mint");
+        let verifier = livekit_token::TokenVerifier::with_api_key("key", "secret");
+        let claims = verifier.verify(&jwt).expect("verify");
+        assert_eq!(claims.sub, "piebot-123");
+        assert_eq!(claims.video.room, "room-abc");
+        assert!(claims.video.room_join);
+        assert_eq!(claims.video.can_publish, Some(true));
+        assert_eq!(claims.video.can_subscribe, Some(false));
+        assert_eq!(claims.video.can_publish_data, Some(false));
+        assert_eq!(
+            claims.video.can_publish_sources,
+            vec!["microphone".to_string()]
+        );
+        // The token must not outlive the handshake by hours.
+        let ttl = claims.exp.saturating_sub(claims.nbf);
+        assert!(
+            ttl <= MINTED_TOKEN_TTL.as_secs() as usize + 1,
+            "ttl {ttl}s exceeds MINTED_TOKEN_TTL"
+        );
+    }
+
+    #[test]
+    fn room_from_grant_token_reads_the_room_claim() {
+        let jwt = mint_join_token(&creds(), "piebot-1", "room-xyz").expect("mint");
+        assert_eq!(room_from_grant_token(&jwt).as_deref(), Some("room-xyz"));
+        assert_eq!(room_from_grant_token("not-a-jwt"), None);
+        assert_eq!(room_from_grant_token(""), None);
     }
 }

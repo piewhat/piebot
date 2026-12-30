@@ -15,9 +15,3 @@ pub mod voice_states;
 pub mod ytdlp;
 
 pub use session::VoiceSessionManager;
-
-/// The LiveKit grant lifetime announced by the design research. The grant is
-/// refreshed on every (re)handshake, so the supervisor only needs a margin
-/// for the case where no new event arrives.
-#[allow(dead_code)]
-pub(crate) const GRANT_TTL: std::time::Duration = std::time::Duration::from_secs(600);
