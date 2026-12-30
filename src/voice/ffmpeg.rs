@@ -1,21 +1,23 @@
-//! Streaming FFmpeg decoder for the compressed media fetched from the
+//! Streaming FFmpeg decoder for the compressed media downloaded from the
 //! googlevideo stream URL that yt-dlp resolves for a YouTube video.
 //!
-//! The HTTP response body is piped to FFmpeg stdin while decoded s16le PCM is
+//! The fetched media file is piped to FFmpeg stdin while decoded s16le PCM is
 //! read concurrently from stdout. Complete 20 ms stereo frames are handed to
-//! the LiveKit native source; neither the source stream nor decoded track is
+//! the LiveKit native source; neither the media file nor the decoded track is
 //! buffered in full memory.
 
 use std::{collections::VecDeque, process::Stdio, time::Duration};
 
-use futures_util::StreamExt;
 use livekit::webrtc::{audio_frame::AudioFrame, audio_source::native::NativeAudioSource};
 use tokio::{
+    fs::File,
     io::{AsyncReadExt, AsyncWriteExt},
     process::{Child, ChildStderr, Command},
     task::JoinHandle,
 };
 use tracing::{debug, warn};
+
+use crate::voice::ytdlp::MediaFile;
 
 pub(crate) const SAMPLE_RATE: u32 = 48_000;
 pub(crate) const NUM_CHANNELS: u32 = 2;
@@ -23,10 +25,10 @@ pub(crate) const FRAME_SAMPLES: usize = 960;
 pub(crate) const FRAME_BYTES: usize = FRAME_SAMPLES * NUM_CHANNELS as usize * 2;
 const READ_BUFFER_BYTES: usize = FRAME_BYTES * 4;
 const READ_INACTIVITY_TIMEOUT: Duration = Duration::from_secs(60);
-/// How long the HTTP feeder and FFmpeg get to finish after FFmpeg closed its
-/// stdout. Without this bound a body that trickles without ever reaching EOF
-/// keeps the pump alive forever after stdout EOF, so the track never reports
-/// finished and the queue freezes.
+/// How long the file feeder and FFmpeg get to finish after FFmpeg closed its
+/// stdout. Without this bound a decoder that never drains stdin keeps the pump
+/// alive forever after stdout EOF, so the track never reports finished and the
+/// queue freezes.
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// How many trailing bytes of FFmpeg stderr are kept for error messages.
 const STDERR_TAIL_BYTES: usize = 4096;
@@ -46,10 +48,10 @@ pub(crate) enum PumpOutcome {
     Interrupted(String),
 }
 
-/// How the HTTP feeder ended. `Complete` means the whole body reached FFmpeg
-/// and its stdin was closed; `Interrupted` means the upstream body was cut
-/// short (a stream error, a read timeout, or fewer bytes than the declared
-/// `Content-Length`).
+/// How the file feeder ended. `Complete` means the whole media file reached
+/// FFmpeg and its stdin was closed; `Interrupted` means the download was cut
+/// short (a read error partway through, or fewer bytes than the declared
+/// `Content-Length` / `206` `Content-Range` total).
 enum FeedOutcome {
     Complete,
     Interrupted(String),
@@ -159,7 +161,10 @@ fn with_stderr_tail(err: String, tail: &str) -> String {
     }
 }
 
-/// Decodes one compressed HTTP response to LiveKit PCM frames.
+/// Decodes one downloaded media file to LiveKit PCM frames.
+///
+/// The media was fetched up front by [`crate::voice::ytdlp`] to a temp file;
+/// `media` owns that file and deletes it when this function returns.
 ///
 /// Every wait on the FFmpeg side process is bounded: the stdout read loop by
 /// `READ_INACTIVITY_TIMEOUT`, the post-EOF feeder/exit-status settlement by
@@ -167,7 +172,7 @@ fn with_stderr_tail(err: String, tail: &str) -> String {
 /// pump returns without having reaped it itself, so no `ffmpeg` outlives the
 /// pump or lingers in tokio's orphan queue.
 pub(crate) async fn pump_response(
-    response: reqwest::Response,
+    media: MediaFile,
     source: NativeAudioSource,
 ) -> Result<PumpOutcome, String> {
     let mut child = spawn_ffmpeg()?;
@@ -177,7 +182,7 @@ pub(crate) async fn pump_response(
         .map(StderrTail::spawn)
         .ok_or_else(|| "FFmpeg stderr pipe was not created".to_string())?;
 
-    let result = run_pump(&mut child, response, &source).await;
+    let result = run_pump(&mut child, media, &source).await;
 
     // Deterministic teardown on every path: the happy path already reaped the
     // child in `run_pump`, everything else (a timeout, an error, a closed
@@ -199,7 +204,7 @@ pub(crate) async fn pump_response(
 /// The pump proper; [`pump_response`] owns FFmpeg's lifetime around it.
 async fn run_pump(
     child: &mut Child,
-    response: reqwest::Response,
+    mut media: MediaFile,
     source: &NativeAudioSource,
 ) -> Result<PumpOutcome, String> {
     let mut ffmpeg_stdin = child
@@ -211,28 +216,43 @@ async fn run_pump(
         .take()
         .ok_or_else(|| "FFmpeg stdout pipe was not created".to_string())?;
 
-    // yt-dlp's googlevideo response sets `Content-Length` from the format's
-    // claimed size, so a body that ends before this many bytes was truncated
-    // upstream even when reqwest reported a clean end of stream (an upstream
-    // short read aborts the response and hyper surfaces it only sometimes as
-    // an error).
-    let expected_len = known_content_length(&response);
+    // The download announced a full size (`Content-Length`, or the total from
+    // a `206` `Content-Range`); a file shorter than that was truncated upstream
+    // and is treated as an interrupted stream rather than a finished track.
+    let expected_len = media.expected_len();
+    // A read failure during the download (a reset after a partial body) makes
+    // the file incomplete even when no length was announced.
+    let download_failure = media.take_interrupted();
+
+    // Open the downloaded file for feeding. Opened before the task so a
+    // missing file is a plain error rather than a silently empty track.
+    let mut file = File::open(media.path())
+        .await
+        .map_err(|err| format!("Failed to open the downloaded media file: {err}"))?;
 
     // Feed compressed bytes independently so FFmpeg stdout is drained at the
-    // same time. Awaiting the HTTP body first can deadlock when stdout fills.
+    // same time. Awaiting the whole file first can deadlock when stdout fills.
     let feeder = tokio::spawn(async move {
-        let mut body = response.bytes_stream();
+        let mut buffer = [0u8; READ_BUFFER_BYTES];
         let mut fed: u64 = 0;
-        while let Some(chunk) = body.next().await {
-            let chunk = match chunk {
-                Ok(chunk) => chunk,
-                Err(err) => return Ok(FeedOutcome::Interrupted(stream_failure(&err))),
+        loop {
+            let read = match file.read(&mut buffer).await {
+                Ok(0) => break,
+                Ok(read) => read,
+                Err(err) => {
+                    return Ok(FeedOutcome::Interrupted(format!(
+                        "Failed to read the downloaded media file: {err}"
+                    )));
+                }
             };
             ffmpeg_stdin
-                .write_all(&chunk)
+                .write_all(&buffer[..read])
                 .await
                 .map_err(|err| format!("Failed to feed media to FFmpeg: {err}"))?;
-            fed += chunk.len() as u64;
+            fed += read as u64;
+        }
+        if let Some(reason) = download_failure {
+            return Ok(FeedOutcome::Interrupted(reason));
         }
         if let Some(reason) = truncation_reason(expected_len, fed) {
             return Ok(FeedOutcome::Interrupted(reason));
@@ -359,59 +379,12 @@ async fn run_pump(
     Ok(PumpOutcome::TrackFinished)
 }
 
-/// A `Content-Length` at or above this is an "unknown length" sentinel rather
-/// than a real body size. googlevideo reports `i64::MAX` (`Long.MAX_VALUE`)
-/// for muxed itag 18 streams, so treating it as a real size would classify
-/// every clean EOF as a truncation.
-const UNKNOWN_LENGTH_THRESHOLD: u64 = 1 << 40;
-
-/// Returns the response's declared body length when it is plausible. Sentinel
-/// or absurdly large values are reported as unknown (`None`).
-fn known_content_length(response: &reqwest::Response) -> Option<u64> {
-    known_length(response.content_length())
-}
-
-/// Filters a declared length down to a plausible one, mapping sentinel values
-/// to `None`.
-fn known_length(expected_len: Option<u64>) -> Option<u64> {
-    expected_len.filter(|&len| len < UNKNOWN_LENGTH_THRESHOLD)
-}
-
-/// Reports a body that ended before its declared length. Returns `None` when
-/// the length was unknown or fully delivered.
+/// Reports a media file that ended before its declared length. Returns `None`
+/// when the length was unknown or fully delivered.
 fn truncation_reason(expected_len: Option<u64>, fed: u64) -> Option<String> {
     expected_len
         .filter(|expected| fed < *expected)
         .map(|expected| format!("HTTP media stream ended early: fed {fed} of {expected} bytes"))
-}
-
-/// Describes a failure reading the upstream body, flagging read timeouts.
-fn stream_failure(err: &reqwest::Error) -> String {
-    let described = describe_error(err);
-    if err.is_timeout() {
-        format!("HTTP media stream timed out: {described}")
-    } else {
-        format!("HTTP media stream failed: {described}")
-    }
-}
-
-/// Formats an error together with its `source()` chain. `reqwest::Error`'s
-/// `Display` prints only the outer kind (`error decoding response body`), so
-/// the hyper/io cause behind it would otherwise be lost from the logs.
-fn describe_error(err: &dyn std::error::Error) -> String {
-    let mut described = err.to_string();
-    let mut last = described.clone();
-    let mut source = err.source();
-    while let Some(cause) = source {
-        let text = cause.to_string();
-        if text != last {
-            described.push_str(": ");
-            described.push_str(&text);
-            last = text;
-        }
-        source = cause.source();
-    }
-    described
 }
 
 fn spawn_ffmpeg() -> Result<Child, String> {
@@ -468,12 +441,11 @@ async fn capture_pcm(source: &NativeAudioSource, frame_bytes: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::VecDeque, error::Error, fmt};
-
     use super::{
-        FRAME_BYTES, FRAME_SAMPLES, NUM_CHANNELS, SAMPLE_RATE, STDERR_TAIL_BYTES, describe_error,
-        known_length, push_tail, truncation_reason, with_stderr_tail,
+        FRAME_BYTES, FRAME_SAMPLES, NUM_CHANNELS, SAMPLE_RATE, STDERR_TAIL_BYTES, push_tail,
+        truncation_reason, with_stderr_tail,
     };
+    use std::collections::VecDeque;
 
     #[test]
     fn frame_size_is_twenty_ms_of_stereo_s16le() {
@@ -496,51 +468,6 @@ mod tests {
         assert_eq!(truncation_reason(Some(1_000), 1_000), None);
         assert_eq!(truncation_reason(Some(1_000), 1_001), None);
         assert_eq!(truncation_reason(None, 0), None);
-    }
-
-    #[test]
-    fn sentinel_content_length_is_treated_as_unknown() {
-        // googlevideo sends i64::MAX for muxed itag 18 bodies.
-        assert_eq!(known_length(Some(i64::MAX as u64)), None);
-        assert_eq!(
-            truncation_reason(known_length(Some(i64::MAX as u64)), 7_872_264),
-            None
-        );
-        assert_eq!(known_length(Some(1_000)), Some(1_000));
-    }
-
-    #[derive(Debug)]
-    struct Cause;
-
-    impl fmt::Display for Cause {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("IncompleteBody")
-        }
-    }
-
-    impl Error for Cause {}
-
-    #[derive(Debug)]
-    struct Outer(Cause);
-
-    impl fmt::Display for Outer {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("error decoding response body")
-        }
-    }
-
-    impl Error for Outer {
-        fn source(&self) -> Option<&(dyn Error + 'static)> {
-            Some(&self.0)
-        }
-    }
-
-    #[test]
-    fn error_description_includes_the_source_chain() {
-        assert_eq!(
-            describe_error(&Outer(Cause)),
-            "error decoding response body: IncompleteBody"
-        );
     }
 
     #[test]

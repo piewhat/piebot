@@ -64,7 +64,7 @@ use crate::{
         queue::{
             GuildQueue, QueuedTrack, decode_load_result, format_duration, is_supported_source,
         },
-        ytdlp::YtdlpResolver,
+        ytdlp::{MediaFile, YtdlpResolver},
     },
 };
 
@@ -1068,7 +1068,7 @@ impl GuildActor {
 
         let title = track.title.clone();
         let identifier = track.identifier.clone();
-        let response =
+        let media =
             match tokio::time::timeout(NETWORK_TIMEOUT, ytdlp.open_audio_stream(&identifier)).await
             {
                 Ok(result) => result?,
@@ -1088,7 +1088,7 @@ impl GuildActor {
             guild_id,
             generation,
             active.source.clone(),
-            response,
+            media,
             ytdlp,
             track,
             self.tx.clone(),
@@ -1306,24 +1306,25 @@ async fn silence_pump(source: NativeAudioSource) {
 
 /// Decodes one compressed track through FFmpeg and notifies the guild's actor
 /// when playback finishes. A mid-stream interruption (a truncated upstream
-/// body, a read timeout, or a decoder stall) is retried once from the start of
-/// the track; the stream URL is resolved again with yt-dlp because googlevideo
-/// URLs expire. Only a second failure advances the queue, so the queue can
-/// never wedge. Cancellation by skip/stop/leave aborts this task; the FFmpeg
-/// module also kills its child and cancels the HTTP feeder.
+/// body, a download that failed partway, or a decoder stall) is retried once
+/// from the start of the track; the media is resolved and fetched again with
+/// yt-dlp because googlevideo URLs expire. Only a second failure advances the
+/// queue, so the queue can never wedge. Cancellation by skip/stop/leave aborts
+/// this task; the FFmpeg module also kills its child and cancels the feeder,
+/// and the downloaded temp file is removed when its [`MediaFile`] is dropped.
 async fn music_pump(
     guild_id: Id<GuildMarker>,
     generation: u64,
     source: NativeAudioSource,
-    response: reqwest::Response,
+    media: MediaFile,
     ytdlp: YtdlpResolver,
     track: QueuedTrack,
     tx: mpsc::UnboundedSender<GuildCommand>,
 ) {
-    let mut pending_response = Some(response);
+    let mut pending_media = Some(media);
     let mut retried = false;
     let should_advance = loop {
-        let current = match pending_response.take() {
+        let current = match pending_media.take() {
             Some(current) => current,
             None => match ytdlp.open_audio_stream(&track.identifier).await {
                 Ok(current) => current,
