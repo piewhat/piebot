@@ -10,13 +10,14 @@ mod starboard;
 mod voice;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use exn::ResultExt;
 use fluxer_neptunium::{
     client::{Client, ClientConfig},
     prelude::*,
 };
-use tracing::info;
+use tracing::{info, warn};
 use tracing_subscriber::{EnvFilter, fmt, prelude::*};
 
 use crate::{
@@ -24,6 +25,11 @@ use crate::{
     context::{BotContext, Config, Services},
     error::{AppError, Result},
 };
+
+/// How long to wait for the `yt-dlp --version` probe at startup.
+const YTDLP_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long to wait for the voice sessions to close during shutdown.
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -42,6 +48,59 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+/// Resolves when the process is asked to stop: SIGINT (Ctrl-C) on every
+/// platform, plus SIGTERM on Unix (the signal containers and service managers
+/// send). The resolved value is the signal name, for logging.
+async fn shutdown_signal() -> &'static str {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+
+        let mut terminate = match signal(SignalKind::terminate()) {
+            Ok(terminate) => terminate,
+            Err(err) => {
+                warn!(
+                    %err,
+                    "Failed to install a SIGTERM handler; only SIGINT will shut down gracefully."
+                );
+                let _ = tokio::signal::ctrl_c().await;
+                return "SIGINT";
+            }
+        };
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => "SIGINT",
+            _ = terminate.recv() => "SIGTERM",
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+        "SIGINT"
+    }
+}
+
+/// Whether `path` is a usable yt-dlp binary (it answers `--version`).
+async fn yt_dlp_usable(path: &std::path::Path) -> bool {
+    let mut command = tokio::process::Command::new(path);
+    command
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    match tokio::time::timeout(YTDLP_PROBE_TIMEOUT, command.status()).await {
+        Ok(Ok(status)) => status.success(),
+        Ok(Err(err)) => {
+            warn!(%err, binary = %path.display(), "yt-dlp is not runnable");
+            false
+        }
+        Err(_) => {
+            warn!(binary = %path.display(), "yt-dlp did not answer `--version` in time");
+            false
+        }
+    }
+}
+
 async fn run() -> Result<()> {
     let token = std::env::var("FLUXER_TOKEN")
         .map_err(|_| AppError::config("FLUXER_TOKEN environment variable is missing"))?;
@@ -58,12 +117,12 @@ async fn run() -> Result<()> {
 
     let db = sqlx::PgPool::connect(&db_url)
         .await
-        .map_err(|err| AppError::Internal(format!("Failed to connect to the database: {err}")))?;
+        .map_err(crate::db::database_error)?;
 
     sqlx::migrate!("./migrations")
         .run(&db)
         .await
-        .map_err(|err| AppError::Internal(format!("Failed to run database migrations: {err}")))?;
+        .map_err(|err| crate::db::database_error(sqlx::Error::from(err)))?;
 
     // Fluxer bot tokens are passed raw (no "Bot " prefix) and there are no
     // Discord-style gateway intents.
@@ -101,13 +160,13 @@ async fn run() -> Result<()> {
     let lavalink_url = std::env::var("LAVALINK_URL")
         .ok()
         .or_else(|| std::env::var("NODELINK_URL").ok());
-    let lavalink = if let Some(url) = lavalink_url {
+    let mut lavalink = if let Some(url) = lavalink_url {
         let password = std::env::var("LAVALINK_PASSWORD")
             .ok()
             .or_else(|| std::env::var("NODELINK_PASSWORD").ok())
             .unwrap_or_default();
         if password.is_empty() {
-            tracing::warn!("LAVALINK_PASSWORD is empty; Lavalink requests may be rejected.");
+            warn!("LAVALINK_PASSWORD is empty; Lavalink requests may be rejected.");
         }
         Some(crate::voice::lavalink::LavalinkClient::new(url, password, u64::from(user_id)).await?)
     } else {
@@ -118,13 +177,27 @@ async fn run() -> Result<()> {
     // Voice transport override: when set, the bot connects to the operator's
     // LiveKit server (LIVEKIT_URL) instead of the endpoint from the Fluxer
     // voice grant; with API credentials it mints its own join tokens.
+    //
+    // `YtdlpResolver::from_env` only builds an HTTP client and records the
+    // binary path — it never runs yt-dlp — and `Services::new` requires a
+    // resolver, so it is constructed either way. The binary is probed only
+    // when music is configured: a missing or unusable yt-dlp disables music
+    // with a warning instead of preventing the bot from booting.
     let ytdlp = crate::voice::ytdlp::YtdlpResolver::from_env()
-        .map_err(|err| AppError::config(err.to_string()))?;
+        .map_err(|err| err.raise(AppError::config("Failed to initialize the yt-dlp resolver")))?;
     if lavalink.is_some() {
-        info!(
-            ytdlp = %ytdlp.path().display(),
-            "Music media will be resolved with yt-dlp"
-        );
+        if yt_dlp_usable(ytdlp.path()).await {
+            info!(
+                ytdlp = %ytdlp.path().display(),
+                "Music media will be resolved with yt-dlp"
+            );
+        } else {
+            warn!(
+                ytdlp = %ytdlp.path().display(),
+                "yt-dlp is not usable; music playback is disabled."
+            );
+            lavalink = None;
+        }
     }
 
     let livekit_config = crate::voice::livekit_connect::LiveKitConnectConfig::from_env()
@@ -146,9 +219,38 @@ async fn run() -> Result<()> {
     client.register_event_handler(handler);
 
     info!("Bot context initialized; connecting to the Fluxer gateway.");
-    // `start` runs until the process exits; its Ok variant is uninhabited.
-    match client.start().await {
-        Err(err) => Err(AppError::Fluxer(err))?,
-        Ok(infallible) => match infallible {},
+    // `start_cancellable` runs the gateway until the shutdown signal resolves,
+    // stops the gateway cleanly, and returns the future's value (the signal
+    // name) alongside the resume info.
+    let (_, signal) = crate::error::fluxer(client.start_cancellable(shutdown_signal()).await)?;
+    info!(%signal, "Shutdown signal received; closing voice sessions and the database pool.");
+
+    // Best-effort voice teardown. The voice manager has no bulk shutdown API,
+    // so leave each guild the gateway cache knows about: that sends the
+    // gateway op 4 (which fails fast below because the client is gone),
+    // aborts the guild's pump (killing its FFmpeg child) and closes the
+    // LiveKit room. Dropping the client first releases the gateway.
+    let guild_ids: Vec<_> = client
+        .context()
+        .cache
+        .guilds
+        .iter()
+        .map(|entry| *entry.key())
+        .collect();
+    drop(client);
+
+    let close_voice = async {
+        for guild_id in guild_ids {
+            let _ = ctx.services.voice.leave(guild_id).await;
+        }
+    };
+    if tokio::time::timeout(SHUTDOWN_TIMEOUT, close_voice)
+        .await
+        .is_err()
+    {
+        warn!("Timed out waiting for the voice sessions to close; continuing shutdown.");
     }
+
+    ctx.services.db.close().await;
+    Ok(())
 }
