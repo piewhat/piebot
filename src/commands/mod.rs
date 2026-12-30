@@ -9,6 +9,7 @@ mod image;
 mod listing;
 mod parse;
 mod ping;
+mod playlist;
 mod remove;
 mod voice;
 mod wisdom;
@@ -254,6 +255,9 @@ impl Handler {
             parse::Command::Volume(args) => {
                 voice::handle_volume(self.ctx.as_ref(), fluxer, message, guild_id, args).await
             }
+            parse::Command::Playlist(args) => {
+                playlist::handle(self.ctx.as_ref(), fluxer, message, guild_id, args).await
+            }
             parse::Command::Help(topic) => {
                 help::handle(fluxer, message, &self.ctx.config.prefix, topic.as_deref()).await
             }
@@ -364,6 +368,8 @@ mod tests {
             "join",
             "skip",
             "queue",
+            "playlist save x",
+            "pl list",
         ] {
             assert_eq!(
                 dm_outcome(&parse::parse(input)),

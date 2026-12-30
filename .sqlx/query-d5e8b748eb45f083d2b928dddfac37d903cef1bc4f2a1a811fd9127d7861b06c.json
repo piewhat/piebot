@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT p.name, count(t.position) AS track_count FROM saved_playlists p LEFT JOIN saved_playlist_tracks t ON t.guild_id = p.guild_id AND t.owner_id = p.owner_id AND t.playlist_name = p.name WHERE p.guild_id = $1 AND p.owner_id = $2 GROUP BY p.name, p.created_at ORDER BY p.created_at ASC, p.name ASC",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "name",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "track_count",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "d5e8b748eb45f083d2b928dddfac37d903cef1bc4f2a1a811fd9127d7861b06c"
+}

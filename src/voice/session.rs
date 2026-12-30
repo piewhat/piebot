@@ -156,6 +156,95 @@ struct MusicRequest {
     reply: oneshot::Sender<String>,
 }
 
+/// The what/who for one `!playlist play`: the already-resolved tracks of a
+/// saved playlist, queued like a `!play` result without a Lavalink lookup.
+struct PlayTracksRequest {
+    /// The saved playlist's name (for the reply).
+    playlist_name: String,
+    /// The playlist's tracks, in saved order.
+    tracks: Vec<QueuedTrack>,
+    /// The voice channel the requesting user is in, if any: used to
+    /// auto-join when the bot is not connected, and to move the bot to the
+    /// caller's channel when it is connected elsewhere.
+    author_channel: Option<Id<ChannelMarker>>,
+    /// The display name of the requesting user, shown on the now-playing
+    /// message.
+    requester: Option<String>,
+    /// The channel the command message arrived in: the now-playing message is
+    /// posted (and later edited) there.
+    notify_channel: Option<Id<ChannelMarker>>,
+    /// The configured command prefix, interpolated into user-facing hints.
+    prefix: String,
+    /// Where to send the reply.
+    reply: oneshot::Sender<String>,
+}
+
+/// The arguments of [`VoiceSessionManager::play_tracks`]: a saved playlist's
+/// tracks plus who asked for them and where to report. The manager owns the
+/// reply channel.
+#[derive(Debug)]
+pub struct TrackPlayback {
+    /// The saved playlist's name (for the reply).
+    pub playlist_name: String,
+    /// The playlist's tracks, in saved order.
+    pub tracks: Vec<QueuedTrack>,
+    /// The voice channel the requesting user is in, if any.
+    pub author_channel: Option<Id<ChannelMarker>>,
+    /// The display name of the requesting user, shown on the now-playing
+    /// message.
+    pub requester: Option<String>,
+    /// The channel the command message arrived in.
+    pub notify_channel: Option<Id<ChannelMarker>>,
+}
+
+/// Something to play once the caller's voice channel is available: either a
+/// `!play` query to resolve through Lavalink or a saved playlist's tracks.
+///
+/// Both share the join/move plumbing (`handle_play`): they are held while a
+/// join or channel move completes and run as soon as the grant arrives.
+enum PendingPlay {
+    /// `!play <query>` waiting for its voice session.
+    Query(MusicRequest),
+    /// `!playlist play <name>` waiting for its voice session.
+    Tracks(PlayTracksRequest),
+}
+
+impl PendingPlay {
+    /// The configured prefix, for supersede/delay replies.
+    fn prefix(&self) -> &str {
+        match self {
+            Self::Query(req) => &req.prefix,
+            Self::Tracks(req) => &req.prefix,
+        }
+    }
+
+    /// The channel the command arrived in, where the now-playing message
+    /// belongs.
+    fn notify_channel(&self) -> Option<Id<ChannelMarker>> {
+        match self {
+            Self::Query(req) => req.notify_channel,
+            Self::Tracks(req) => req.notify_channel,
+        }
+    }
+
+    /// The voice channel the caller is in, when known.
+    fn author_channel(&self) -> Option<Id<ChannelMarker>> {
+        match self {
+            Self::Query(req) => req.author_channel,
+            Self::Tracks(req) => req.author_channel,
+        }
+    }
+
+    /// Answers the waiting command handler.
+    fn send_reply(self, message: String) {
+        let reply = match self {
+            Self::Query(req) => req.reply,
+            Self::Tracks(req) => req.reply,
+        };
+        let _ = reply.send(message);
+    }
+}
+
 /// A command from a text handler or a voice event to one guild's actor.
 /// Every command is implicitly scoped to the guild whose actor receives it,
 /// so no command can affect another guild's session.
@@ -171,6 +260,15 @@ enum GuildCommand {
     VoiceServerUpdate(Arc<VoiceServerUpdate>),
     /// `!play <query>`: resolve and queue, start if idle.
     Play(MusicRequest),
+    /// `!playlist play <name>`: queue the saved tracks, start if idle.
+    PlayTracks(PlayTracksRequest),
+    /// `!playlist save <name>`: snapshot the queue (now-playing first, then
+    /// pending) so the command can store it.
+    QueueSnapshot {
+        /// Answers with the snapshot, or `None` when the guild has no live
+        /// voice session or nothing is playing/queued.
+        reply: oneshot::Sender<Option<Vec<QueuedTrack>>>,
+    },
     /// `!skip`: finish the current track, advance the queue.
     Skip {
         /// The configured command prefix, interpolated into user-facing hints.
@@ -487,6 +585,62 @@ impl VoiceSessionManager {
         await_reply(reply_rx).await
     }
 
+    /// Asks the supervisor for the current queue of `guild_id`: the track
+    /// playing (or being prepared) first, then the pending tracks in queue
+    /// order. Answers `None` when the guild has no live voice session or
+    /// nothing is playing/queued. Used by `!playlist save`.
+    ///
+    /// An actor for a guild that has never been voiced in is not spawned: the
+    /// answer is `None` (there is nothing to save).
+    pub async fn queue_snapshot(&self, guild_id: Id<GuildMarker>) -> Option<Vec<QueuedTrack>> {
+        let tx = self.existing_sender(guild_id)?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if tx
+            .send(GuildCommand::QueueSnapshot { reply: reply_tx })
+            .is_err()
+        {
+            return None;
+        }
+        match tokio::time::timeout(REPLY_TIMEOUT, reply_rx).await {
+            Ok(Ok(snapshot)) => snapshot,
+            _ => None,
+        }
+    }
+
+    /// Asks the supervisor to enqueue the tracks of a saved playlist in
+    /// `guild_id` and waits for the reply (`!playlist play <name>`).
+    ///
+    /// `tracks` are built by the command handler from the stored playlist
+    /// rows (their YouTube `identifier` plus the saved display metadata); the
+    /// supervisor queues them exactly like a `!play` result and starts
+    /// playback when nothing is playing. The caller's voice channel is
+    /// resolved and required by the command handler before reaching here, as
+    /// for [`Self::play`].
+    pub async fn play_tracks(
+        &self,
+        guild_id: Id<GuildMarker>,
+        request: TrackPlayback,
+        prefix: &str,
+    ) -> String {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let tx = self.sender_for(guild_id);
+        if tx
+            .send(GuildCommand::PlayTracks(PlayTracksRequest {
+                playlist_name: request.playlist_name,
+                tracks: request.tracks,
+                author_channel: request.author_channel,
+                requester: request.requester,
+                notify_channel: request.notify_channel,
+                prefix: prefix.to_string(),
+                reply: reply_tx,
+            }))
+            .is_err()
+        {
+            return "The voice supervisor is not running.".to_string();
+        }
+        await_reply(reply_rx).await
+    }
+
     /// Forwards a reaction on a message to the guild's actor and reports
     /// whether the actor accepted it as a now-playing control.
     ///
@@ -739,9 +893,10 @@ struct GuildState {
     /// The reply for the pending join, kept separate so the actor can take it
     /// while `pending` is still borrowed.
     pending_reply: Option<oneshot::Sender<String>>,
-    /// A `!play` request waiting on a pending join (auto-join): run as soon
-    /// as the join completes, or answered with an error if it fails.
-    pending_play: Option<MusicRequest>,
+    /// A `!play` or `!playlist play` request waiting on a pending join
+    /// (auto-join): run as soon as the join completes, or answered with an
+    /// error if it fails.
+    pending_play: Option<PendingPlay>,
     /// The in-flight track preparation, if any: the track is neither playing
     /// nor queued waiting for a start — it is being fetched.
     preparing: Option<Preparing>,
@@ -921,7 +1076,7 @@ impl GuildState {
     /// returning the pending join/play replies so the caller can signal that
     /// the join was cancelled. The live session (if any) is ended by the
     /// caller, because closing the LiveKit room is async.
-    fn clear_for_leave(&mut self) -> (Option<oneshot::Sender<String>>, Option<MusicRequest>) {
+    fn clear_for_leave(&mut self) -> (Option<oneshot::Sender<String>>, Option<PendingPlay>) {
         // Invalidate any in-flight track before the queue is dropped, so a
         // `TrackFinished` already queued behind this `!leave` is discarded
         // rather than advancing a session that no longer exists.
@@ -940,6 +1095,30 @@ impl GuildState {
         self.now_playing_message = None;
         self.now_playing_rendered = NowPlayingShown::Nothing;
         (self.pending_reply.take(), self.pending_play.take())
+    }
+
+    /// The queue snapshot `!playlist save` stores: the track playing now (or
+    /// the one being prepared, when nothing is playing yet) first, then the
+    /// pending tracks in queue order. `None` when the queue is empty — there
+    /// is nothing to save.
+    ///
+    /// The snapshot is intentionally taken from the queue state alone (not
+    /// the live session): after a room-side disconnect the queue is kept, and
+    /// saving it is still useful. A guild that never had a voice actor has no
+    /// queue at all and yields `None` at the manager level.
+    fn queue_snapshot(&self) -> Option<Vec<QueuedTrack>> {
+        let mut tracks = Vec::new();
+        if let Some(now) = self.queue.now_playing() {
+            tracks.push(now.clone());
+        } else if let Some(preparing) = self.preparing.as_ref() {
+            tracks.push(preparing.track.clone());
+        }
+        tracks.extend(self.queue.pending().iter().cloned());
+        if tracks.is_empty() {
+            None
+        } else {
+            Some(tracks)
+        }
     }
 
     /// Builds the now-playing view from the current state: the paused track if
@@ -1017,8 +1196,15 @@ impl GuildActor {
                     self.sync_now_playing().await;
                 }
                 GuildCommand::Play(req) => {
-                    self.handle_play(req).await;
+                    self.handle_play(PendingPlay::Query(req)).await;
                     self.sync_now_playing().await;
+                }
+                GuildCommand::PlayTracks(req) => {
+                    self.handle_play(PendingPlay::Tracks(req)).await;
+                    self.sync_now_playing().await;
+                }
+                GuildCommand::QueueSnapshot { reply } => {
+                    let _ = reply.send(self.handle_queue_snapshot());
                 }
                 GuildCommand::Skip { prefix, reply } => {
                     self.remember_prefix(&prefix);
@@ -1160,9 +1346,7 @@ impl GuildActor {
             let _ = reply.send("Superseded by a newer join request.".to_string());
         }
         if let Some(play) = self.state.pending_play.take() {
-            let _ = play
-                .reply
-                .send("Superseded by a newer join request.".to_string());
+            play.send_reply("Superseded by a newer join request.".to_string());
         }
 
         // Send op 4: a channel with no connection ID opens a new connection.
@@ -1220,9 +1404,7 @@ impl GuildActor {
             let _ = reply.send(message.clone());
         }
         if let Some(play) = self.state.pending_play.take() {
-            let _ = play
-                .reply
-                .send(format!("{message} Run `{prefix}play <query>` again."));
+            play.send_reply(format!("{message} Run `{prefix}play <query>` again."));
         }
     }
 
@@ -1256,9 +1438,7 @@ impl GuildActor {
             let _ = reply.send("Join cancelled: left the voice channel.".to_string());
         }
         if let Some(play) = play {
-            let _ = play
-                .reply
-                .send("Join cancelled: left the voice channel.".to_string());
+            play.send_reply("Join cancelled: left the voice channel.".to_string());
         }
         let _ = req.reply.send("Left the voice channel.".to_string());
     }
@@ -1474,9 +1654,7 @@ impl GuildActor {
                 let _ = reply.send("Voice is not ready yet — try again in a moment.".to_string());
             }
             if let Some(play) = self.state.pending_play.take() {
-                let _ = play
-                    .reply
-                    .send("Voice is not ready yet — try again in a moment.".to_string());
+                play.send_reply("Voice is not ready yet — try again in a moment.".to_string());
             }
             self.state.pending = None;
             return;
@@ -1541,7 +1719,7 @@ impl GuildActor {
                     // held aside so the requested track starts immediately; the
                     // held tracks follow it.
                     let held = self.state.queue.drain_pending();
-                    self.do_play(play).await;
+                    self.do_pending_play(play).await;
                     if !held.is_empty() {
                         self.state.queue.push(held);
                     }
@@ -1563,87 +1741,97 @@ impl GuildActor {
                     let _ = reply.send(format!("Failed to connect to the voice server: {err}"));
                 }
                 if let Some(play) = play {
-                    let _ = play
-                        .reply
-                        .send(format!("Failed to connect to the voice server: {err}"));
+                    play.send_reply(format!("Failed to connect to the voice server: {err}"));
                 }
             }
         }
     }
 
-    /// Handles `!play`: joins the author's voice channel if the bot is not
-    /// connected there, then resolves the query through Lavalink, queues the
-    /// tracks, and starts playback if nothing is playing.
-    async fn handle_play(&mut self, req: MusicRequest) {
+    /// Handles `!play` / `!playlist play`: joins the author's voice channel if
+    /// the bot is not connected there, then queues the tracks and starts
+    /// playback if nothing is playing. Both request kinds share this
+    /// join/move/supersede plumbing; only the queueing step differs
+    /// ([`Self::do_play`] resolves a query through Lavalink,
+    /// [`Self::do_play_tracks`] uses the saved playlist's tracks as-is).
+    async fn handle_play(&mut self, req: PendingPlay) {
         // Remember where this request came from: the now-playing message is
         // posted (and edited) in that channel.
-        if req.notify_channel.is_some() {
-            self.state.notify_channel = req.notify_channel;
+        if let Some(channel) = req.notify_channel() {
+            self.state.notify_channel = Some(channel);
         }
-        if !req.prefix.is_empty() {
-            self.state.prefix = req.prefix.clone();
+        let prefix = req.prefix().to_string();
+        if !prefix.is_empty() {
+            self.state.prefix = prefix.clone();
         }
         if self.state.is_live() {
             // Connected, but the caller is in a different voice channel: move
             // the bot to the caller's channel, then play there (the play runs
             // when the move's grant arrives).
-            if let Some(author_channel) = req.author_channel
+            if let Some(author_channel) = req.author_channel()
                 && self.state.session.as_ref().and_then(|s| s.channel_id) != Some(author_channel)
             {
-                match self.begin_join(author_channel, &req.prefix).await {
+                match self.begin_join(author_channel, &prefix).await {
                     JoinStart::AlreadyThere => {
                         // Already in the caller's channel (raced with a move):
                         // there is no grant coming, so play now.
-                        self.do_play(req).await;
+                        self.do_pending_play(req).await;
                         return;
                     }
                     JoinStart::Failed(msg) => {
-                        let _ = req.reply.send(msg);
+                        req.send_reply(msg);
                         return;
                     }
                     JoinStart::Pending | JoinStart::Moving => {}
                 }
                 if let Some(previous) = self.state.pending_play.replace(req) {
-                    let _ = previous.reply.send(format!(
-                        "Superseded by a newer play request; please run `{}play <query>` again in a moment.",
-                        previous.prefix
+                    let previous_prefix = previous.prefix().to_string();
+                    previous.send_reply(format!(
+                        "Superseded by a newer play request; please run `{previous_prefix}play <query>` again in a moment."
                     ));
                 }
                 return;
             }
-            self.do_play(req).await;
+            self.do_pending_play(req).await;
             return;
         }
 
         // Reuse a join that is already in flight for this guild: the play
         // request runs as soon as the grant arrives.
         if !self.state.is_joining() {
-            let Some(channel_id) = req.author_channel else {
-                let _ = req.reply.send(format!(
+            let Some(channel_id) = req.author_channel() else {
+                req.send_reply(format!(
                     "Not connected to voice. Join a voice channel first, or name one: \
-                     `{}join <#channel>`.",
-                    req.prefix
+                     `{prefix}join <#channel>`."
                 ));
                 return;
             };
-            match self.begin_join(channel_id, &req.prefix).await {
+            match self.begin_join(channel_id, &prefix).await {
                 JoinStart::Failed(msg) => {
-                    let _ = req.reply.send(msg);
+                    req.send_reply(msg);
                     return;
                 }
                 JoinStart::AlreadyThere => {
                     // Already in that channel: no join is pending, so play now.
-                    self.do_play(req).await;
+                    self.do_pending_play(req).await;
                     return;
                 }
                 JoinStart::Pending | JoinStart::Moving => {}
             }
         }
         if let Some(previous) = self.state.pending_play.replace(req) {
-            let _ = previous.reply.send(format!(
-                "Superseded by a newer play request; please run `{}play <query>` again in a moment.",
-                previous.prefix
+            let previous_prefix = previous.prefix().to_string();
+            previous.send_reply(format!(
+                "Superseded by a newer play request; please run `{previous_prefix}play <query>` again in a moment."
             ));
+        }
+    }
+
+    /// Runs a play request once the guild has a live session: a query is
+    /// resolved through Lavalink, a saved playlist's tracks are queued as-is.
+    async fn do_pending_play(&mut self, req: PendingPlay) {
+        match req {
+            PendingPlay::Query(req) => self.do_play(req).await,
+            PendingPlay::Tracks(req) => self.do_play_tracks(req).await,
         }
     }
 
@@ -1720,13 +1908,57 @@ impl GuildActor {
             skipped_live_note(skipped_live)
         );
 
+        let reply_msg = self.queue_tracks_and_reply(tracks, &dropped_notes);
+        let _ = req.reply.send(reply_msg);
+    }
+
+    /// Queues a saved playlist's tracks (`!playlist play <name>`): the same
+    /// queue-and-start path as a `!play` result, without the Lavalink lookup.
+    /// The identifiers were resolved and stored when the playlist was saved;
+    /// the prepare task resolves each one with yt-dlp when it starts.
+    async fn do_play_tracks(&mut self, req: PlayTracksRequest) {
+        if !self.state.is_live() {
+            let _ = req.reply.send(format!(
+                "Not connected to voice. Join a voice channel first, or name one: \
+                 `{}join <#channel>`.",
+                req.prefix
+            ));
+            return;
+        }
+
+        let requester = req.requester.clone();
+        let tracks: Vec<QueuedTrack> = req
+            .tracks
+            .into_iter()
+            .map(|track| QueuedTrack {
+                requester: requester.clone(),
+                ..track
+            })
+            .collect();
+        if tracks.is_empty() {
+            let _ = req
+                .reply
+                .send(format!("The playlist `{}` is empty.", req.playlist_name));
+            return;
+        }
+
+        let reply_msg = self.queue_tracks_and_reply(tracks, "");
+        let _ = req.reply.send(reply_msg);
+    }
+
+    /// Pushes `tracks` into this guild's queue and builds the reply: starts
+    /// playback immediately when nothing is playing or being prepared,
+    /// otherwise queues behind the current track. `extra_notes` is appended to
+    /// the reply (the `!play` decode notes). Returns the reply text; the caller
+    /// answers the waiting command handler.
+    fn queue_tracks_and_reply(&mut self, tracks: Vec<QueuedTrack>, extra_notes: &str) -> String {
         // If nothing is playing or being prepared, start the first track now;
         // otherwise everything queues behind the current track.
         let idle = self.state.queue.now_playing().is_none() && !self.state.is_preparing();
         if idle {
             let dropped = self.state.queue.push(tracks).dropped;
             let outcome = self.kick_start();
-            let reply_msg = match outcome.started {
+            match outcome.started {
                 Some(track) => {
                     let extra = if self.state.queue.pending().is_empty() {
                         String::new()
@@ -1734,7 +1966,7 @@ impl GuildActor {
                         format!(" (+{} more queued)", self.state.queue.pending().len())
                     };
                     format!(
-                        "Starting: **{}** by {} (`{}`){extra}{}{}{dropped_notes}",
+                        "Starting: **{}** by {} (`{}`){extra}{}{}{extra_notes}",
                         track.title,
                         track.author,
                         format_duration(track.duration_ms),
@@ -1750,24 +1982,23 @@ impl GuildActor {
                         outcome.failures.join("; ")
                     };
                     format!(
-                        "Failed to start playback: {reason}{}{dropped_notes}",
+                        "Failed to start playback: {reason}{}{extra_notes}",
                         full_queue_note(dropped)
                     )
                 }
-            };
-            let _ = req.reply.send(reply_msg);
+            }
         } else {
             let first = tracks[0].clone();
             let extra = tracks.len() - 1;
             let outcome = self.state.queue.push(tracks);
-            let _ = req.reply.send(if outcome.accepted == 0 {
+            if outcome.accepted == 0 {
                 format!(
                     "The queue is full ({} tracks); nothing was added.",
                     self.state.queue.pending().len()
                 )
             } else {
                 format!(
-                    "{}{}{dropped_notes}",
+                    "{}{}{extra_notes}",
                     match extra {
                         0 => format!("Queued: **{}** by {}.", first.title, first.author),
                         n => format!(
@@ -1779,7 +2010,7 @@ impl GuildActor {
                     },
                     full_queue_note(outcome.dropped)
                 )
-            });
+            }
         }
     }
 
@@ -1881,6 +2112,14 @@ impl GuildActor {
             "Stopped and cleared {dropped} track{}. {where_is_bot} — `{prefix}leave` to disconnect.",
             if dropped == 1 { "" } else { "s" }
         )
+    }
+
+    /// Builds the queue snapshot for `!playlist save`: the track playing (or
+    /// being prepared, when nothing is playing yet) first, then the pending
+    /// tracks in queue order. `None` when the session is not live or the queue
+    /// is empty — there is nothing to save.
+    fn handle_queue_snapshot(&mut self) -> Option<Vec<QueuedTrack>> {
+        self.state.queue_snapshot()
     }
 
     /// Handles `!queue`: lists the current track and the queue.
@@ -3224,6 +3463,44 @@ mod tests {
         // No session live yet: neither id is current.
         assert!(!state.is_current_session(first));
         assert!(!state.is_current_session(second));
+    }
+
+    #[test]
+    fn queue_snapshot_is_now_playing_then_pending() {
+        let mut state = GuildState::default();
+        // An empty state has nothing to save.
+        assert!(state.queue_snapshot().is_none());
+
+        state.queue.start(track("now"));
+        state.queue.push([track("next"), track("later")]);
+        let snapshot = state.queue_snapshot().expect("a snapshot");
+        let titles: Vec<&str> = snapshot.iter().map(|t| t.title.as_str()).collect();
+        assert_eq!(titles, ["now", "next", "later"]);
+    }
+
+    #[test]
+    fn queue_snapshot_falls_back_to_the_preparing_track() {
+        let mut state = GuildState::default();
+        let generation = state.next_generation();
+        state.preparing = Some(Preparing {
+            generation,
+            track: track("fetching"),
+            spec: PlaybackSpec::default(),
+            abort: pending_abort_handle(),
+        });
+        state.queue.push([track("next")]);
+        let snapshot = state.queue_snapshot().expect("a snapshot");
+        let titles: Vec<&str> = snapshot.iter().map(|t| t.title.as_str()).collect();
+        assert_eq!(titles, ["fetching", "next"]);
+    }
+
+    #[test]
+    fn queue_snapshot_of_a_pending_only_queue_has_no_current() {
+        let mut state = GuildState::default();
+        state.queue.push([track("only")]);
+        let snapshot = state.queue_snapshot().expect("a snapshot");
+        assert_eq!(snapshot.len(), 1);
+        assert_eq!(snapshot[0].title, "only");
     }
 
     #[test]

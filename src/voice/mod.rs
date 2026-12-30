@@ -15,4 +15,4 @@ pub mod target;
 pub mod voice_states;
 pub mod ytdlp;
 
-pub use session::{ReactionOutcome, VoiceSessionManager, VolumeRequest};
+pub use session::{ReactionOutcome, TrackPlayback, VoiceSessionManager, VolumeRequest};

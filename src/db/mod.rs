@@ -20,6 +20,7 @@
 //! expected failure — a duplicate key on insert — is turned into
 //! [`InsertOutcome::AlreadyExists`] instead of an error.
 
+pub mod playlist;
 pub mod quote;
 pub mod starboard;
 pub mod wisdom;

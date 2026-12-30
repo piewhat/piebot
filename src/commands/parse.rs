@@ -50,6 +50,8 @@ pub enum Command {
     Prev,
     /// `!volume [0-200]`
     Volume(VolumeArgs),
+    /// `!playlist save|play|list|show|delete ...` (alias `!pl`)
+    Playlist(PlaylistArgs),
     /// `!help [command]`
     Help(Option<String>),
     /// An unrecognized command.
@@ -163,6 +165,44 @@ pub struct PlayArgs {
     /// The search query or media URL (`ytsearch:`-prefixed by the client
     /// when it is not a URL).
     pub query: String,
+}
+
+/// The longest saved-playlist name `!playlist save` accepts.
+pub const MAX_PLAYLIST_NAME_CHARS: usize = 50;
+
+/// Typed arguments for the `!playlist` command (alias `!pl`).
+///
+/// The handler owns the subcommand behaviour; this enum only carries the
+/// parsed shape, so a malformed invocation can be answered with a usage reply
+/// instead of reaching the database. Every name-carrying arm keeps the trimmed
+/// remainder of the input (empty when no name was given): a playlist name may
+/// contain spaces.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlaylistArgs {
+    /// `!playlist save <name>`: save the current queue as `name`.
+    Save { name: String },
+    /// `!playlist play <name>`: enqueue every track of `name`.
+    Play { name: String },
+    /// `!playlist show <name>`: list the tracks of `name`.
+    Show { name: String },
+    /// `!playlist delete <name>`: delete `name`.
+    Delete { name: String },
+    /// `!playlist list` (also `!playlist` with no subcommand): list the
+    /// caller's playlists.
+    List,
+    /// An unknown subcommand (e.g. `!playlist frobnicate`); empty when none was
+    /// given.
+    Unknown { subcommand: String },
+}
+
+/// The usage hint for `!playlist`, prefix-aware.
+#[must_use]
+pub fn playlist_usage(prefix: &str) -> String {
+    format!(
+        "`{prefix}playlist save <name>` | `{prefix}playlist play <name>` | \
+         `{prefix}playlist list` | `{prefix}playlist show <name>` | \
+         `{prefix}playlist delete <name>`"
+    )
 }
 
 /// Typed arguments for the `!volume` command.
@@ -398,6 +438,26 @@ pub const COMMANDS: &[CommandInfo] = &[
                   resets when the bot restarts.",
     },
     CommandInfo {
+        name: "playlist",
+        aliases: &["pl"],
+        category: Category::Music,
+        description: "Save and play named playlists of the queue.",
+        usage: "{prefix}playlist save|play|list|show|delete <name>",
+        details: "`{prefix}playlist save <name>` — saves the current queue (the track playing \
+                  now, then everything queued behind it) as your own playlist called `name`. \
+                  Saving over an existing name replaces its tracks.\n\
+                  `{prefix}playlist play <name>` — enqueues every track of your playlist and \
+                  starts playback when nothing is playing.\n\
+                  `{prefix}playlist list` — lists your playlists in this server and how many \
+                  tracks each holds.\n\
+                  `{prefix}playlist show <name>` — lists the tracks of one playlist.\n\
+                  `{prefix}playlist delete <name>` — deletes one of your playlists.\n\
+                  Playlists are per user: only you can list, play, or delete yours. Each \
+                  playlist holds up to 100 tracks, and you can keep up to 20 playlists per \
+                  server. `{prefix}pl` is a shorthand for `{prefix}playlist`.\n\
+                  Example: `{prefix}playlist save lo-fi`",
+    },
+    CommandInfo {
         name: "join",
         aliases: &["j"],
         category: Category::Music,
@@ -575,6 +635,7 @@ pub fn parse(input: &str) -> Command {
         "restart" => Command::Restart,
         "prev" => Command::Prev,
         "volume" => Command::Volume(parse_volume_args(args)),
+        "playlist" => Command::Playlist(parse_playlist_args(args)),
         "help" => Command::Help(args.next().map(str::to_string)),
         _ => Command::Unknown(name),
     }
@@ -677,6 +738,28 @@ fn parse_volume_args(mut args: Args<'_>) -> VolumeArgs {
     VolumeArgs::Set {
         percent: u8::try_from(percent).expect("volume is capped at MAX_VOLUME_PERCENT (200)"),
         clamped,
+    }
+}
+
+/// Parses the `!playlist` subcommand and its `<name>` argument.
+///
+/// The name is the trimmed remainder of the input, so a playlist may be
+/// called `lo-fi beats`. A missing subcommand means `list` (the friendliest
+/// default: it only ever reads). A name-carrying subcommand with no name
+/// keeps an empty name so the handler can answer with a prefix-aware usage
+/// reply.
+fn parse_playlist_args(mut args: Args<'_>) -> PlaylistArgs {
+    let Some(subcommand) = args.next_lower() else {
+        return PlaylistArgs::List;
+    };
+    let name = args.rest().trim().to_string();
+    match subcommand.as_str() {
+        "save" => PlaylistArgs::Save { name },
+        "play" => PlaylistArgs::Play { name },
+        "show" => PlaylistArgs::Show { name },
+        "delete" => PlaylistArgs::Delete { name },
+        "list" => PlaylistArgs::List,
+        _ => PlaylistArgs::Unknown { subcommand },
     }
 }
 
@@ -1245,6 +1328,81 @@ mod tests {
     }
 
     #[test]
+    fn parses_playlist_subcommands() {
+        assert_eq!(
+            parse("playlist save lo-fi"),
+            Command::Playlist(PlaylistArgs::Save {
+                name: "lo-fi".to_string()
+            })
+        );
+        // A name may contain spaces; the whole remainder is the name.
+        assert_eq!(
+            parse("playlist save  lo-fi   beats  "),
+            Command::Playlist(PlaylistArgs::Save {
+                name: "lo-fi   beats".to_string()
+            })
+        );
+        assert_eq!(
+            parse("playlist play lo-fi"),
+            Command::Playlist(PlaylistArgs::Play {
+                name: "lo-fi".to_string()
+            })
+        );
+        assert_eq!(
+            parse("playlist show lo-fi"),
+            Command::Playlist(PlaylistArgs::Show {
+                name: "lo-fi".to_string()
+            })
+        );
+        assert_eq!(
+            parse("playlist delete lo-fi"),
+            Command::Playlist(PlaylistArgs::Delete {
+                name: "lo-fi".to_string()
+            })
+        );
+        // `list` and a bare `!playlist` both list.
+        assert_eq!(
+            parse("playlist list"),
+            Command::Playlist(PlaylistArgs::List)
+        );
+        assert_eq!(parse("playlist"), Command::Playlist(PlaylistArgs::List));
+        // A missing name is kept empty for the handler's usage reply.
+        assert_eq!(
+            parse("playlist save"),
+            Command::Playlist(PlaylistArgs::Save {
+                name: String::new()
+            })
+        );
+        assert_eq!(
+            parse("playlist delete"),
+            Command::Playlist(PlaylistArgs::Delete {
+                name: String::new()
+            })
+        );
+        // An unknown subcommand is reported back verbatim (case-folded).
+        assert_eq!(
+            parse("playlist frobnicate x"),
+            Command::Playlist(PlaylistArgs::Unknown {
+                subcommand: "frobnicate".to_string()
+            })
+        );
+        // The `pl` alias parses exactly like `playlist`.
+        assert_eq!(
+            parse("pl play lo-fi"),
+            Command::Playlist(PlaylistArgs::Play {
+                name: "lo-fi".to_string()
+            })
+        );
+        assert_eq!(parse("pl"), Command::Playlist(PlaylistArgs::List));
+        assert_eq!(
+            parse("PL save morning mix"),
+            Command::Playlist(PlaylistArgs::Save {
+                name: "morning mix".to_string()
+            })
+        );
+    }
+
+    #[test]
     fn parses_browse_commands() {
         assert_eq!(
             parse("wisdoms"),
@@ -1316,6 +1474,7 @@ mod tests {
         assert!(names.contains(&"restart"));
         assert!(names.contains(&"prev"));
         assert!(names.contains(&"volume"));
+        assert!(names.contains(&"playlist"));
         assert!(names.contains(&"help"));
     }
 
@@ -1339,6 +1498,7 @@ mod tests {
             "replay",
             "previous",
             "back",
+            "pl",
         ];
         for alias in aliases {
             assert!(

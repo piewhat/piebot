@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM saved_playlists WHERE guild_id = $1 AND owner_id = $2 AND name = $3",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e654c50ba1d88e95662912bff5e167859e048c9915f9ddedcb79fc49b7e78a79"
+}
