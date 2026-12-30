@@ -20,7 +20,13 @@ pub enum Command {
     Add(AddArgs),
     /// `!remove wisdom <phrase>` or `!remove quote <name>`
     Remove(RemoveArgs),
-    /// `!clear <n>`
+    /// `!wisdoms [page]`
+    Wisdoms(PageArgs),
+    /// `!quotes [page]`
+    Quotes(PageArgs),
+    /// `!quote <name>`
+    Quote(QuoteArgs),
+    /// `!clear [n|all]`
     Clear(ClearArgs),
     /// `!join [voice channel]`
     Join(JoinArgs),
@@ -98,18 +104,38 @@ pub enum RemoveArgs {
 /// maximally cheap bound for a single `!clear`.
 pub const MAX_CLEAR_COUNT: u8 = 100;
 
+/// The count `!clear` uses when no argument is given.
+pub const DEFAULT_CLEAR_COUNT: u8 = 10;
+
 /// Typed arguments for the `!clear` command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClearArgs {
-    /// `!clear <n>`: delete the last `n` messages (`1..=MAX_CLEAR_COUNT`).
+    /// `!clear`, `!clear <n>` or `!clear all`: delete the last `count` messages
+    /// (`1..=MAX_CLEAR_COUNT`). No argument means [`DEFAULT_CLEAR_COUNT`] and
+    /// `all` means [`MAX_CLEAR_COUNT`].
     Count { count: u8 },
-    /// `!clear` with no count.
-    Missing,
-    /// `!clear <token>` where the token is not a whole number (e.g. `!clear all`).
+    /// `!clear <token>` where the token is neither a whole number nor `all`.
     NotANumber { token: String },
     /// `!clear <n>` where `n` is outside `1..=MAX_CLEAR_COUNT` (including
     /// values too large to parse). The raw token is kept for the error message.
     OutOfRange { token: String },
+}
+
+/// Typed arguments for the `!wisdoms [page]` and `!quotes [page]` commands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PageArgs {
+    /// A 1-based page number; `None` in the input means page 1.
+    Page { page: u32 },
+    /// A page token that is not a positive whole number (e.g. `!wisdoms abc`
+    /// or `!wisdoms 0`). The raw token is kept for the error message.
+    Invalid { token: String },
+}
+
+/// Typed arguments for the `!quote <name>` command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuoteArgs {
+    /// The quote name to show (empty when no name was given).
+    pub name: String,
 }
 
 /// Typed arguments for the `!join` command.
@@ -149,129 +175,280 @@ impl Kind {
     }
 }
 
+/// A help category: `!help` groups commands under their category instead of
+/// listing them flat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Category {
+    /// Music and voice playback.
+    Music,
+    /// Saved content (wisdom and quotes).
+    Saved,
+    /// Moderation tools.
+    Moderation,
+    /// Everything else.
+    Misc,
+}
+
+impl Category {
+    /// Every category, in the order `!help` lists them.
+    pub const ALL: &[Category] = &[
+        Category::Music,
+        Category::Saved,
+        Category::Moderation,
+        Category::Misc,
+    ];
+
+    /// The heading shown in `!help`.
+    #[must_use]
+    pub fn title(self) -> &'static str {
+        match self {
+            Category::Music => "Music",
+            Category::Saved => "Saved content",
+            Category::Moderation => "Moderation",
+            Category::Misc => "Misc",
+        }
+    }
+}
+
+/// The placeholder standing in for the configured command prefix in registry
+/// text (`usage` and `details`). It is substituted by [`CommandInfo::usage_with`]
+/// and [`CommandInfo::details_with`] so help never hardcodes `!`.
+pub const PREFIX_PLACEHOLDER: &str = "{prefix}";
+
 /// A command registry entry for help text generation.
 #[derive(Debug, Clone, Copy)]
 pub struct CommandInfo {
-    /// The command name (without prefix).
+    /// The canonical command name (without prefix). Aliases are never listed
+    /// as their own registry rows.
     pub name: &'static str,
+    /// Alternative names that parse to this command (without prefix).
+    pub aliases: &'static [&'static str],
+    /// The group `!help` lists this command under.
+    pub category: Category,
     /// A one-line description.
     pub description: &'static str,
-    /// Usage syntax.
+    /// Usage syntax. `{prefix}` stands for the configured command prefix — see
+    /// [`CommandInfo::usage_with`].
     pub usage: &'static str,
-    /// Longer explanation shown by `!help <name>`; `None` keeps help terse.
+    /// Longer explanation shown by `!help <name>`. `{prefix}` is substituted as
+    /// in `usage`.
     pub details: &'static str,
 }
 
-/// The command registry, used to generate help text.
+impl CommandInfo {
+    /// The usage syntax with `{prefix}` replaced by the configured prefix.
+    #[must_use]
+    pub fn usage_with(&self, prefix: &str) -> String {
+        with_prefix(self.usage, prefix)
+    }
+
+    /// The details text with `{prefix}` replaced by the configured prefix.
+    #[must_use]
+    pub fn details_with(&self, prefix: &str) -> String {
+        with_prefix(self.details, prefix)
+    }
+
+    /// Whether the command takes arguments: i.e. whether its usage is more
+    /// than the bare `{prefix}{name}` invocation.
+    #[must_use]
+    pub fn takes_arguments(&self, prefix: &str) -> bool {
+        self.usage_with(prefix) != format!("{prefix}{}", self.name)
+    }
+}
+
+/// Replaces the `{prefix}` placeholder in registry text with the configured
+/// command prefix.
+fn with_prefix(text: &str, prefix: &str) -> String {
+    text.replace(PREFIX_PLACEHOLDER, prefix)
+}
+
+/// Resolves a command token (a canonical name or an alias, case-insensitive)
+/// to the registry entry it names.
+#[must_use]
+pub fn resolve_command(name: &str) -> Option<&'static CommandInfo> {
+    COMMANDS.iter().find(|cmd| {
+        cmd.name.eq_ignore_ascii_case(name)
+            || cmd
+                .aliases
+                .iter()
+                .any(|alias| alias.eq_ignore_ascii_case(name))
+    })
+}
+
+/// The command registry, used to generate help text. Commands are grouped in
+/// the order their categories appear in [`Category::ALL`].
 pub const COMMANDS: &[CommandInfo] = &[
     CommandInfo {
-        name: "ping",
-        description: "Check bot responsiveness.",
-        usage: "!ping",
-        details: "Checks that the bot is running and responding.",
-    },
-    CommandInfo {
-        name: "image",
-        description: "Search for an image.",
-        usage: "!image <query>",
-        details: "Searches Google Images for the query and posts the best result.\n\
-                  Example: `!image cute cat`",
-    },
-    CommandInfo {
-        name: "wisdom",
-        description: "Show a random wisdom, or search for one.",
-        usage: "!wisdom [query]",
-        details: "Without a query, shows a random wisdom from this server.\n\
-                  With a query, shows the first wisdom whose phrase partially matches.\n\
-                  Example: `!wisdom be excellent`",
-    },
-    CommandInfo {
-        name: "add",
-        description: "Add a piece of wisdom or a quote.",
-        usage: "!add wisdom <phrase> | !add quote <name> [url]",
-        details: "`!add wisdom <phrase>` — saves a quote of your wisdom for this server.\n\
-                  `!add quote <name> [url]` — saves a linkable quote (e.g. a video or image).\n\
-                  The URL is optional for quotes: reply to a message with a file/image \
-                  attachment and run `!add quote <name>` (or attach the file to the command \
-                  message itself) and the attachment's URL is used. If both an explicit URL \
-                  and an attachment are available, the explicit URL wins.",
-    },
-    CommandInfo {
-        name: "remove",
-        description: "Remove one of your wisdoms or a quote.",
-        usage: "!remove wisdom [phrase|#] | !remove quote [name|#]",
-        details: "Removes an entry by exact name: `!remove wisdom <phrase>` or \
-                  `!remove quote <name>`. Only the entry's owner (or an administrator) \
-                  may remove it.\n\
-                  With no name (`!remove wisdom` / `!remove quote`) the bot DMs you a \
-                  numbered list of your own entries for this server; remove one with \
-                  its number: `!remove wisdom 3` or `!remove quote 3`. Numbers map to \
-                  the current ordered list, so list again if entries changed.",
-    },
-    CommandInfo {
-        name: "clear",
-        description: "Delete the last few messages in this channel.",
-        usage: "!clear <n>",
-        details: "Deletes the last `n` messages in the current channel (most recent \
-                  first), where `n` is between 1 and 100. Requires the Manage Messages \
-                  permission or administrator. The `!clear` command message itself is kept \
-                  so the summary can reply to it, and messages that cannot be deleted \
-                  (e.g. system messages) are skipped.\n\
-                  Example: `!clear 20`",
-    },
-    CommandInfo {
-        name: "join",
-        description: "Join one of the server's voice channels.",
-        usage: "!join [#voice-channel] or !join <voice-channel-id>",
-        details: "Joins the voice channel given as a channel mention (`!join <#123>`) or a \n\
-                  channel ID (`!join 123456789012345678`). Channel names are not supported \n\
-                  yet. With no argument the bot joins the voice channel you are in right now \n\
-                  (so join one first, then run `!join` again). The bot joins and stays \n\
-                  connected until `!leave`.\n\
-                  Example: `!join <#1427764813854588940>`",
-    },
-    CommandInfo {
-        name: "leave",
-        description: "Leave the current voice channel.",
-        usage: "!leave",
-        details: "Disconnects the bot from the voice channel it is currently in.",
-    },
-    CommandInfo {
         name: "play",
+        aliases: &["p"],
+        category: Category::Music,
         description: "Play a song or playlist from the music server.",
-        usage: "!play <query or URL>",
+        usage: "{prefix}play <query or URL>",
         details: "Searches Lavalink for the query and plays the top YouTube result, or plays \
                   a YouTube URL directly. Other media sources can be resolved but are not yet \
-                  supported by the stream adapter. The bot must be in a voice channel (`!join`). \
-                  Additional `!play` calls queue behind the current track.\n\
-                  Example: `!play never gonna give you up`",
+                  supported by the stream adapter. The bot must be in a voice channel \
+                  (`{prefix}join`). Additional `{prefix}play` calls queue behind the current \
+                  track.\n\
+                  Example: `{prefix}play never gonna give you up`",
     },
     CommandInfo {
         name: "skip",
+        aliases: &["s", "next"],
+        category: Category::Music,
         description: "Skip the current track.",
-        usage: "!skip",
+        usage: "{prefix}skip",
         details: "Ends the current track and plays the next one in the queue. When the queue \
                   is empty, the bot stays connected and publishes silence.",
     },
     CommandInfo {
         name: "stop",
+        aliases: &[],
+        category: Category::Music,
         description: "Stop playback and clear the queue.",
-        usage: "!stop",
+        usage: "{prefix}stop",
         details: "Stops the current track and removes every queued track. The bot stays in \
-                  the voice channel and publishes silence until `!leave` or a new `!play`.",
+                  the voice channel and publishes silence until `{prefix}leave` or a new \
+                  `{prefix}play`.",
     },
     CommandInfo {
         name: "queue",
+        aliases: &["q", "np"],
+        category: Category::Music,
         description: "Show the current track and the queue.",
-        usage: "!queue",
+        usage: "{prefix}queue",
         details: "Lists what is playing right now and the tracks queued behind it.",
     },
     CommandInfo {
+        name: "join",
+        aliases: &["j"],
+        category: Category::Music,
+        description: "Join one of the server's voice channels.",
+        usage: "{prefix}join [#voice-channel] or {prefix}join <voice-channel-id>",
+        details: "Joins the voice channel given as a channel mention (`{prefix}join <#123>`) or a \n\
+                  channel ID (`{prefix}join 123456789012345678`). Channel names are not \n\
+                  supported yet. With no argument the bot joins the voice channel you are in \n\
+                  right now (so join one first, then run `{prefix}join` again). The bot joins \n\
+                  and stays connected until `{prefix}leave`.\n\
+                  Example: `{prefix}join <#1427764813854588940>`",
+    },
+    CommandInfo {
+        name: "leave",
+        aliases: &["dc", "disconnect"],
+        category: Category::Music,
+        description: "Leave the current voice channel.",
+        usage: "{prefix}leave",
+        details: "Disconnects the bot from the voice channel it is currently in.",
+    },
+    CommandInfo {
+        name: "wisdom",
+        aliases: &["w"],
+        category: Category::Saved,
+        description: "Show a random wisdom, or search for one.",
+        usage: "{prefix}wisdom [query]",
+        details: "Without a query, shows a random wisdom from this server.\n\
+                  With a query, shows the first wisdom whose phrase partially matches.\n\
+                  Example: `{prefix}wisdom be excellent`",
+    },
+    CommandInfo {
+        name: "wisdoms",
+        aliases: &[],
+        category: Category::Saved,
+        description: "List the wisdom saved in this server.",
+        usage: "{prefix}wisdoms [page]",
+        details: "Lists this server's saved wisdom phrases, oldest first, one page at a \
+                  time. Use `{prefix}wisdoms <page>` to see another page.\n\
+                  Example: `{prefix}wisdoms 2`",
+    },
+    CommandInfo {
+        name: "add",
+        aliases: &[],
+        category: Category::Saved,
+        description: "Add a piece of wisdom or a quote.",
+        usage: "{prefix}add wisdom <phrase> | {prefix}add quote <name> [url]",
+        details: "`{prefix}add wisdom <phrase>` — saves a quote of your wisdom for this \
+                  server.\n\
+                  `{prefix}add quote <name> [url]` — saves a linkable quote (e.g. a video or \
+                  image).\n\
+                  The URL is optional for quotes: reply to a message with a file/image \
+                  attachment and run `{prefix}add quote <name>` (or attach the file to the \
+                  command message itself) and the attachment's URL is used. If both an \
+                  explicit URL and an attachment are available, the explicit URL wins.",
+    },
+    CommandInfo {
+        name: "remove",
+        aliases: &[],
+        category: Category::Saved,
+        description: "Remove one of your wisdoms or a quote.",
+        usage: "{prefix}remove wisdom [phrase|#] | {prefix}remove quote [name|#]",
+        details: "Removes an entry by exact name: `{prefix}remove wisdom <phrase>` or \
+                  `{prefix}remove quote <name>`. Only the entry's owner (or an \
+                  administrator) may remove it.\n\
+                  With no name (`{prefix}remove wisdom` / `{prefix}remove quote`) the bot DMs \
+                  you a numbered list of your own entries for this server; remove one with \
+                  its number: `{prefix}remove wisdom 3` or `{prefix}remove quote 3`. Numbers \
+                  map to the current ordered list, so list again if entries changed.",
+    },
+    CommandInfo {
+        name: "quotes",
+        aliases: &[],
+        category: Category::Saved,
+        description: "List the quotes saved in this server.",
+        usage: "{prefix}quotes [page]",
+        details: "Lists this server's saved quote names, oldest first, one page at a time. \
+                  Use `{prefix}quote <name>` to show one and `{prefix}quotes <page>` to see \
+                  another page.\n\
+                  Example: `{prefix}quotes 2`",
+    },
+    CommandInfo {
+        name: "quote",
+        aliases: &[],
+        category: Category::Saved,
+        description: "Show a quote by name.",
+        usage: "{prefix}quote <name>",
+        details: "Shows the link saved under `name` in this server, and who added it. Quote \
+                  names are matched exactly (case-sensitively).\n\
+                  Example: `{prefix}quote pie`",
+    },
+    CommandInfo {
+        name: "clear",
+        aliases: &["c"],
+        category: Category::Moderation,
+        description: "Delete the last few messages in this channel.",
+        usage: "{prefix}clear [n|all]",
+        details: "Deletes the last `n` messages in the current channel (most recent \
+                  first). With no argument it deletes the last 10; `{prefix}clear all` \
+                  deletes 100; otherwise `n` is between 1 and 100. Requires the Manage \
+                  Messages permission or administrator. The `{prefix}clear` command message \
+                  itself is kept so the summary can reply to it, and messages that cannot \
+                  be deleted (e.g. system messages) are skipped.\n\
+                  Example: `{prefix}clear 20`",
+    },
+    CommandInfo {
+        name: "ping",
+        aliases: &[],
+        category: Category::Misc,
+        description: "Check bot responsiveness.",
+        usage: "{prefix}ping",
+        details: "Checks that the bot is running and responding. Works in DMs too.",
+    },
+    CommandInfo {
+        name: "image",
+        aliases: &["i"],
+        category: Category::Misc,
+        description: "Search for an image.",
+        usage: "{prefix}image <query>",
+        details: "Searches Google Images for the query and posts the best result.\n\
+                  Example: `{prefix}image cute cat`",
+    },
+    CommandInfo {
         name: "help",
+        aliases: &["h"],
+        category: Category::Misc,
         description: "Show this help message.",
-        usage: "!help [command]",
-        details: "With no argument, lists all commands. With a command name, shows that \
-                  command's usage details (e.g. `!help remove`).",
+        usage: "{prefix}help [command]",
+        details: "With no argument, lists all commands grouped by category. With a command \
+                  name (or alias), shows that command's usage details (e.g. \
+                  `{prefix}help remove`). Works in DMs too.",
     },
 ];
 
@@ -284,7 +461,11 @@ pub fn parse(input: &str) -> Command {
         return Command::Unknown(String::new());
     };
 
-    match name.as_str() {
+    // Aliases resolve to their canonical name via the registry, so an alias
+    // can never drift from the command it names (or go missing from help).
+    let canonical = resolve_command(&name).map_or(name.as_str(), |cmd| cmd.name);
+
+    match canonical {
         "ping" => Command::Ping,
         "image" => Command::Image(ImageArgs {
             query: args.rest().to_string(),
@@ -294,6 +475,11 @@ pub fn parse(input: &str) -> Command {
         }),
         "add" => Command::Add(parse_add_args(args)),
         "remove" => Command::Remove(parse_remove_args(args)),
+        "wisdoms" => Command::Wisdoms(parse_page_args(args)),
+        "quotes" => Command::Quotes(parse_page_args(args)),
+        "quote" => Command::Quote(QuoteArgs {
+            name: args.next().unwrap_or_default().to_string(),
+        }),
         "clear" => Command::Clear(parse_clear_args(args)),
         "join" => Command::Join(JoinArgs {
             target: args.next().map(str::to_string),
@@ -384,12 +570,37 @@ fn parse_remove_args(mut args: Args<'_>) -> RemoveArgs {
     }
 }
 
+/// Parses the optional `<page>` argument of `!wisdoms` / `!quotes`.
+fn parse_page_args(mut args: Args<'_>) -> PageArgs {
+    let Some(token) = args.next() else {
+        return PageArgs::Page { page: 1 };
+    };
+    match parse_number(token) {
+        // `parse_number` accepts 1..=999; that is ample for a page index and
+        // rejects `0`, `#2`, `1000` and any non-numeric token.
+        Some(page) => PageArgs::Page { page },
+        None => PageArgs::Invalid {
+            token: token.to_string(),
+        },
+    }
+}
+
 fn parse_clear_args(mut args: Args<'_>) -> ClearArgs {
     let Some(token) = args.next() else {
-        return ClearArgs::Missing;
+        // No count: delete the default number of messages rather than failing
+        // with a usage error.
+        return ClearArgs::Count {
+            count: DEFAULT_CLEAR_COUNT,
+        };
     };
-    // Only a purely-digit token is a count: anything else (`all`, `-3`, `5x`)
-    // is reported back to the caller as not a number.
+    // `all` is the explicit "as many as allowed" form.
+    if token.eq_ignore_ascii_case("all") {
+        return ClearArgs::Count {
+            count: MAX_CLEAR_COUNT,
+        };
+    }
+    // Only a purely-digit token is a count: anything else (`-3`, `5x`) is
+    // reported back to the caller as not a number.
     if !token.bytes().all(|b| b.is_ascii_digit()) {
         return ClearArgs::NotANumber {
             token: token.to_string(),
@@ -660,15 +871,21 @@ mod tests {
             parse("clear 100"),
             Command::Clear(ClearArgs::Count { count: 100 })
         );
-        // No count: the handler replies with usage help.
-        assert_eq!(parse("clear"), Command::Clear(ClearArgs::Missing));
-        // Non-numeric arguments are rejected with a clear user-facing message.
+        // No count: the handler deletes the default number of messages.
+        assert_eq!(
+            parse("clear"),
+            Command::Clear(ClearArgs::Count { count: 10 })
+        );
+        // `all` is the explicit maximum, case-insensitively.
         assert_eq!(
             parse("clear all"),
-            Command::Clear(ClearArgs::NotANumber {
-                token: "all".to_string()
-            })
+            Command::Clear(ClearArgs::Count { count: 100 })
         );
+        assert_eq!(
+            parse("clear ALL"),
+            Command::Clear(ClearArgs::Count { count: 100 })
+        );
+        // Non-numeric arguments are rejected with a clear user-facing message.
         assert_eq!(
             parse("clear -3"),
             Command::Clear(ClearArgs::NotANumber {
@@ -775,13 +992,108 @@ mod tests {
     }
 
     #[test]
+    fn parses_aliases() {
+        // Single-letter and short aliases map to their canonical commands.
+        assert_eq!(
+            parse("p never gonna give you up"),
+            Command::Play(PlayArgs {
+                query: "never gonna give you up".to_string()
+            })
+        );
+        assert_eq!(parse("s"), Command::Skip);
+        assert_eq!(parse("next"), Command::Skip);
+        assert_eq!(parse("q"), Command::Queue);
+        assert_eq!(parse("np"), Command::Queue);
+        assert_eq!(parse("dc"), Command::Leave);
+        assert_eq!(parse("disconnect"), Command::Leave);
+        assert_eq!(parse("h"), Command::Help(None));
+        assert_eq!(parse("h remove"), Command::Help(Some("remove".to_string())));
+        assert_eq!(
+            parse("w be excellent"),
+            Command::Wisdom(WisdomArgs {
+                query: "be excellent".to_string()
+            })
+        );
+        assert_eq!(
+            parse("i cute cat"),
+            Command::Image(ImageArgs {
+                query: "cute cat".to_string()
+            })
+        );
+        assert_eq!(parse("c 5"), Command::Clear(ClearArgs::Count { count: 5 }));
+        // Aliases take arguments exactly like their canonical command.
+        assert_eq!(
+            parse("j <#123456789012345678>"),
+            Command::Join(JoinArgs {
+                target: Some("<#123456789012345678>".to_string())
+            })
+        );
+        // Case-insensitivity covers aliases too.
+        assert_eq!(parse("NEXT"), Command::Skip);
+        assert_eq!(parse("Dc"), Command::Leave);
+        assert_eq!(parse("NP"), Command::Queue);
+    }
+
+    #[test]
+    fn parses_browse_commands() {
+        assert_eq!(
+            parse("wisdoms"),
+            Command::Wisdoms(PageArgs::Page { page: 1 })
+        );
+        assert_eq!(
+            parse("wisdoms 2"),
+            Command::Wisdoms(PageArgs::Page { page: 2 })
+        );
+        assert_eq!(
+            parse("wisdoms abc"),
+            Command::Wisdoms(PageArgs::Invalid {
+                token: "abc".to_string()
+            })
+        );
+        // Zero and out-of-range numbers are not page numbers.
+        assert_eq!(
+            parse("wisdoms 0"),
+            Command::Wisdoms(PageArgs::Invalid {
+                token: "0".to_string()
+            })
+        );
+        assert_eq!(
+            parse("wisdoms 1000"),
+            Command::Wisdoms(PageArgs::Invalid {
+                token: "1000".to_string()
+            })
+        );
+        assert_eq!(parse("quotes"), Command::Quotes(PageArgs::Page { page: 1 }));
+        assert_eq!(
+            parse("quotes 3"),
+            Command::Quotes(PageArgs::Page { page: 3 })
+        );
+        assert_eq!(
+            parse("quote pie"),
+            Command::Quote(QuoteArgs {
+                name: "pie".to_string()
+            })
+        );
+        // No name: kept empty so the handler can reply with usage.
+        assert_eq!(
+            parse("quote"),
+            Command::Quote(QuoteArgs {
+                name: String::new()
+            })
+        );
+    }
+
+    #[test]
     fn registry_has_all_commands() {
         let names: Vec<_> = COMMANDS.iter().map(|c| c.name).collect();
         assert!(names.contains(&"ping"));
         assert!(names.contains(&"image"));
         assert!(names.contains(&"wisdom"));
+        assert!(names.contains(&"wisdoms"));
         assert!(names.contains(&"add"));
         assert!(names.contains(&"remove"));
+        assert!(names.contains(&"quotes"));
+        assert!(names.contains(&"quote"));
         assert!(names.contains(&"clear"));
         assert!(names.contains(&"join"));
         assert!(names.contains(&"leave"));
@@ -790,5 +1102,73 @@ mod tests {
         assert!(names.contains(&"stop"));
         assert!(names.contains(&"queue"));
         assert!(names.contains(&"help"));
+    }
+
+    #[test]
+    fn registry_lists_each_aliased_command_once() {
+        // Aliases are notes on the canonical row, never separate list rows.
+        let aliases = [
+            "p",
+            "s",
+            "next",
+            "q",
+            "np",
+            "j",
+            "dc",
+            "disconnect",
+            "h",
+            "w",
+            "i",
+            "c",
+        ];
+        for alias in aliases {
+            assert!(
+                !COMMANDS.iter().any(|cmd| cmd.name == alias),
+                "alias {alias} must not be its own registry row"
+            );
+            assert!(
+                resolve_command(alias).is_some(),
+                "alias {alias} must resolve to a command"
+            );
+        }
+        // Every canonical name also resolves to itself.
+        for cmd in COMMANDS {
+            assert_eq!(resolve_command(cmd.name).map(|c| c.name), Some(cmd.name));
+        }
+        // Aliases are unique across the registry and never shadow a canonical
+        // name.
+        let mut all: Vec<&str> = COMMANDS
+            .iter()
+            .flat_map(|cmd| cmd.aliases)
+            .copied()
+            .collect();
+        let total = all.len();
+        all.sort_unstable();
+        all.dedup();
+        assert_eq!(all.len(), total, "duplicate alias in registry");
+        for alias in &all {
+            assert!(
+                !COMMANDS.iter().any(|cmd| cmd.name == *alias),
+                "alias {alias} shadows a canonical command name"
+            );
+        }
+    }
+
+    #[test]
+    fn registry_usage_is_prefix_relative() {
+        // Registry text never hardcodes the default prefix: `{prefix}` is
+        // substituted with whatever prefix the bot is configured with.
+        for cmd in COMMANDS {
+            assert!(
+                !cmd.usage.contains("!") && !cmd.details.contains("`!"),
+                "{} hardcodes `!` in its help text",
+                cmd.name
+            );
+            assert!(
+                cmd.usage_with("?").starts_with('?'),
+                "usage for {} ignores the configured prefix",
+                cmd.name
+            );
+        }
     }
 }

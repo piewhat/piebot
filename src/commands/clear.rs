@@ -1,10 +1,11 @@
-//! The `!clear <n>` command: delete the last `n` messages in the channel.
+//! The `!clear [n|all]` command: delete the last `n` messages in the channel.
 //!
-//! Flow: parse `n` (`1..=100`, see [`MAX_CLEAR_COUNT`]), check the caller may
-//! manage messages, fetch up to `n` messages *older than the command message*
-//! with `ListChannelMessages` (`before = <command message id>`), filter out
-//! message types the API refuses to delete (`MessageType::can_be_deleted`),
-//! then delete the rest.
+//! Flow: parse `n` (`1..=100`, see [`MAX_CLEAR_COUNT`]; no argument means
+//! [`DEFAULT_CLEAR_COUNT`] and `all` means `MAX_CLEAR_COUNT`), check the caller
+//! may manage messages, fetch up to `n` messages *older than the command
+//! message* with `ListChannelMessages` (`before = <command message id>`),
+//! filter out message types the API refuses to delete
+//! (`MessageType::can_be_deleted`), then delete the rest.
 //!
 //! Deletion uses the bulk endpoint (`ChannelExt::bulk_delete_messages`) first
 //! — the API caps a bulk delete at 100 ids (`CannotDeleteMoreThan100Messages`),
@@ -44,22 +45,13 @@ pub async fn handle(
 ) -> Result<()> {
     let count = match args {
         ClearArgs::Count { count } => count,
-        ClearArgs::Missing => {
-            let msg = format!(
-                "How many messages should I delete? Usage: `!clear <n>` (1-{MAX_CLEAR_COUNT})."
-            );
-            crate::error::fluxer(message.reply(fluxer, msg).await)?;
-            return Ok(());
-        }
         ClearArgs::NotANumber { token } => {
-            let msg =
-                format!("`{token}` is not a number. Usage: `!clear <n>` (1-{MAX_CLEAR_COUNT}).");
+            let msg = arg_error(&token, ctx.config.prefix.as_str());
             crate::error::fluxer(message.reply(fluxer, msg).await)?;
             return Ok(());
         }
         ClearArgs::OutOfRange { token } => {
-            let msg =
-                format!("`{token}` is out of range: `!clear <n>` accepts 1 to {MAX_CLEAR_COUNT}.");
+            let msg = range_error(&token, ctx.config.prefix.as_str());
             crate::error::fluxer(message.reply(fluxer, msg).await)?;
             return Ok(());
         }
@@ -75,7 +67,10 @@ pub async fn handle(
             message
                 .reply(
                     fluxer,
-                    "You need the Manage Messages permission to use `!clear`.",
+                    format!(
+                        "You need the Manage Messages permission to use `{}clear`.",
+                        ctx.config.prefix
+                    ),
                 )
                 .await,
         )?;
@@ -121,6 +116,18 @@ pub async fn handle(
     };
     crate::error::fluxer(message.reply(fluxer, report.render()).await)?;
     Ok(())
+}
+
+/// The reply to `!clear <non-number>`: names the offending token and shows the
+/// usage with the configured prefix.
+fn arg_error(token: &str, prefix: &str) -> String {
+    format!("`{token}` is not a number. Usage: `{prefix}clear [n|all]` (1-{MAX_CLEAR_COUNT}).")
+}
+
+/// The reply to `!clear <out-of-range number>`: shows the accepted range with
+/// the configured prefix.
+fn range_error(token: &str, prefix: &str) -> String {
+    format!("`{token}` is out of range: `{prefix}clear` accepts 1 to {MAX_CLEAR_COUNT} (or `all`).")
 }
 
 /// Deletes `messages` in `channel_id`, most recent first, returning
@@ -293,5 +300,19 @@ mod tests {
             report.render(),
             "No messages were deleted. 2 messages could not be deleted."
         );
+    }
+
+    #[test]
+    fn arg_errors_use_the_configured_prefix_and_mention_all() {
+        let msg = arg_error("abc", "?");
+        assert!(msg.contains("`abc` is not a number"));
+        assert!(msg.contains("`?clear [n|all]`"));
+        assert!(!msg.contains("!clear"));
+
+        let msg = range_error("0", "?");
+        assert!(msg.contains("`0` is out of range"));
+        assert!(msg.contains("`?clear`"));
+        assert!(msg.contains("`all`"));
+        assert!(!msg.contains("!clear"));
     }
 }

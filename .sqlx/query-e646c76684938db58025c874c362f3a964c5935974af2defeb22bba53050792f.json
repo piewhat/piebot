@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT phrase FROM wisdom WHERE guild_id = $1 ORDER BY created_at ASC, phrase ASC",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "phrase",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "e646c76684938db58025c874c362f3a964c5935974af2defeb22bba53050792f"
+}

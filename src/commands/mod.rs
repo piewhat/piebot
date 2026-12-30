@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 mod add;
+mod browse;
 mod clear;
 mod dm;
 mod help;
@@ -118,15 +119,14 @@ impl EventHandler for Handler {
             return Ok(());
         };
 
-        // Commands are guild-scoped (the database is keyed by guild).
-        let Some(guild_id) = event.guild_id else {
-            let _ = message
-                .reply(&ctx, "This command can only be used in a server.")
-                .await;
-            return Ok(());
+        // Commands are guild-scoped (the database is keyed by guild), except
+        // for the handful that do not need a guild: `!help` and `!ping`.
+        // Refuse only the guild-scoped ones in DMs.
+        let result = match event.guild_id {
+            Some(guild_id) => self.dispatch(&ctx, guild_id, &message, input).await,
+            None => self.dispatch_dm(&ctx, &message, input).await,
         };
-
-        if let Err(err) = self.dispatch(&ctx, guild_id, &message, input).await {
+        if let Err(err) = result {
             tracing::error!(%err, "Failed to handle command");
             let _ = message
                 .reply(&ctx, "Something went wrong handling that command.")
@@ -186,6 +186,15 @@ impl Handler {
             parse::Command::Remove(args) => {
                 remove::handle(self.ctx.as_ref(), fluxer, message, guild_id, args).await
             }
+            parse::Command::Wisdoms(args) => {
+                browse::handle_wisdoms(self.ctx.as_ref(), fluxer, message, guild_id, args).await
+            }
+            parse::Command::Quotes(args) => {
+                browse::handle_quotes(self.ctx.as_ref(), fluxer, message, guild_id, args).await
+            }
+            parse::Command::Quote(args) => {
+                browse::handle_quote(self.ctx.as_ref(), fluxer, message, guild_id, args).await
+            }
             parse::Command::Clear(args) => {
                 clear::handle(self.ctx.as_ref(), fluxer, message, guild_id, args).await
             }
@@ -210,21 +219,123 @@ impl Handler {
             parse::Command::Help(topic) => {
                 help::handle(fluxer, message, &self.ctx.config.prefix, topic.as_deref()).await
             }
-            parse::Command::Unknown(name) => {
-                let msg = if name.is_empty() {
-                    format!(
-                        "Try `{}help` for a list of commands.",
-                        self.ctx.config.prefix
-                    )
-                } else {
-                    format!(
-                        "Unknown command: `{name}`. Try `{}help`.",
-                        self.ctx.config.prefix
-                    )
-                };
-                crate::error::fluxer(message.reply(fluxer, msg).await)?;
+            parse::Command::Unknown(name) => self.reply_unknown(fluxer, message, &name).await,
+        }
+    }
+
+    /// Runs the subset of commands that work outside a guild (DMs): `!help`
+    /// and `!ping`. Everything else is refused with a "server only" reply; an
+    /// unknown command still gets the unknown-command note (it is not
+    /// guild-scoped, it simply does not exist).
+    async fn dispatch_dm(
+        &self,
+        fluxer: &Context,
+        message: &fluxer_neptunium::cache::CachedMessage,
+        input: &str,
+    ) -> Result<()> {
+        let command = parse::parse(input);
+        match dm_outcome(&command) {
+            DmOutcome::Handle => match command {
+                parse::Command::Ping => ping::handle(fluxer, message).await,
+                parse::Command::Help(topic) => {
+                    help::handle(fluxer, message, &self.ctx.config.prefix, topic.as_deref()).await
+                }
+                // `dm_outcome` only returns `Handle` for the two arms above.
+                _ => Ok(()),
+            },
+            DmOutcome::Unknown => match command {
+                parse::Command::Unknown(name) => self.reply_unknown(fluxer, message, &name).await,
+                // `dm_outcome` only returns `Unknown` for `Unknown`.
+                _ => Ok(()),
+            },
+            DmOutcome::Refuse => {
+                crate::error::fluxer(
+                    message
+                        .reply(fluxer, "This command can only be used in a server.")
+                        .await,
+                )?;
                 Ok(())
             }
         }
+    }
+
+    /// Replies to an unrecognized command with the `!help` pointer.
+    async fn reply_unknown(
+        &self,
+        fluxer: &Context,
+        message: &fluxer_neptunium::cache::CachedMessage,
+        name: &str,
+    ) -> Result<()> {
+        let prefix = &self.ctx.config.prefix;
+        let msg = if name.is_empty() {
+            format!("Try `{prefix}help` for a list of commands.")
+        } else {
+            format!("Unknown command: `{name}`. Try `{prefix}help`.")
+        };
+        crate::error::fluxer(message.reply(fluxer, msg).await)?;
+        Ok(())
+    }
+}
+
+/// What to do with a command that arrives in a DM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DmOutcome {
+    /// Run it: the command does not need a guild (`!help`, `!ping`).
+    Handle,
+    /// Answer with the unknown-command note (`!foobar`).
+    Unknown,
+    /// Refuse: the command is guild-scoped.
+    Refuse,
+}
+
+/// Classifies a command received in a DM. Only the commands that do not need
+/// a guild (`!help`, `!ping`) are allowed there; every other real command is
+/// refused with a "server only" reply. An unknown command is not guild-scoped
+/// — it just does not exist — so it gets the unknown-command note instead of a
+/// misleading "server only" refusal.
+fn dm_outcome(command: &parse::Command) -> DmOutcome {
+    match command {
+        parse::Command::Help(_) | parse::Command::Ping => DmOutcome::Handle,
+        parse::Command::Unknown(_) => DmOutcome::Unknown,
+        _ => DmOutcome::Refuse,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dm_allows_only_help_and_ping() {
+        assert_eq!(dm_outcome(&parse::parse("help")), DmOutcome::Handle);
+        assert_eq!(dm_outcome(&parse::parse("h")), DmOutcome::Handle);
+        assert_eq!(dm_outcome(&parse::parse("help clear")), DmOutcome::Handle);
+        assert_eq!(dm_outcome(&parse::parse("ping")), DmOutcome::Handle);
+
+        // Guild-scoped commands are refused in DMs.
+        for input in [
+            "wisdom",
+            "wisdoms",
+            "quotes",
+            "quote pie",
+            "clear 5",
+            "play",
+            "image cat",
+            "add wisdom x",
+            "remove quote pie",
+            "join",
+            "skip",
+            "queue",
+        ] {
+            assert_eq!(
+                dm_outcome(&parse::parse(input)),
+                DmOutcome::Refuse,
+                "{input} should be refused in DMs"
+            );
+        }
+
+        // Unknown commands get the unknown-command note, not "server only".
+        assert_eq!(dm_outcome(&parse::parse("foobar")), DmOutcome::Unknown);
+        assert_eq!(dm_outcome(&parse::parse("")), DmOutcome::Unknown);
     }
 }
