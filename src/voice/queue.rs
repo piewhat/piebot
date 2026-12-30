@@ -38,6 +38,10 @@ pub struct QueuedTrack {
     pub author: String,
     /// The track duration in milliseconds (0 for live streams).
     pub duration_ms: u64,
+    /// The display name of the user who queued the track, when known. Carried
+    /// so the now-playing embed can credit the requester; it survives `!prev`
+    /// and queue reshuffles because it travels with the track.
+    pub requester: Option<String>,
 }
 
 /// Formats a duration in milliseconds as `m:ss` (or `h:mm:ss` for long
@@ -132,6 +136,13 @@ impl GuildQueue {
     /// and it must keep its place ahead of the tracks queued behind it.
     pub fn requeue_front(&mut self, track: QueuedTrack) {
         self.pending.insert(0, track);
+    }
+
+    /// Removes every pending track, in queue order, leaving the current track
+    /// untouched. Used to hold the queue aside while a fresh `!play` is
+    /// started ahead of it (a channel move with a pending play).
+    pub fn drain_pending(&mut self) -> Vec<QueuedTrack> {
+        std::mem::take(&mut self.pending)
     }
 
     /// Removes and returns the front pending track without marking it as
@@ -373,6 +384,7 @@ fn queued_track(track: TrackData) -> QueuedTrack {
         title: track.info.title,
         author: track.info.author,
         duration_ms: track.info.length,
+        requester: None,
     }
 }
 
@@ -488,6 +500,7 @@ mod tests {
             title: title.to_string(),
             author: "author".to_string(),
             duration_ms: 60_000,
+            requester: None,
         }
     }
 
@@ -507,6 +520,20 @@ mod tests {
         assert!(queue.advance().is_none());
         assert!(queue.is_empty());
         assert!(!queue.is_active());
+    }
+
+    #[test]
+    fn drain_pending_returns_the_queue_and_leaves_the_current_track() {
+        let mut queue = GuildQueue::new();
+        queue.start(queued_track_from_test("a"));
+        queue.push([queued_track_from_test("b"), queued_track_from_test("c")]);
+        let drained: Vec<String> = queue.drain_pending().into_iter().map(|t| t.title).collect();
+        assert_eq!(drained, ["b", "c"]);
+        assert!(queue.pending().is_empty());
+        // The current track is untouched.
+        assert_eq!(queue.now_playing().map(|t| t.title.as_str()), Some("a"));
+        // Draining an empty queue is harmless.
+        assert!(queue.drain_pending().is_empty());
     }
 
     #[test]

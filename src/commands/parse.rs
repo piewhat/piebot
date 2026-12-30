@@ -313,9 +313,12 @@ pub const COMMANDS: &[CommandInfo] = &[
         usage: "{prefix}play <query or URL>",
         details: "Searches Lavalink for the query and plays the top YouTube result, or plays \
                   a YouTube URL directly. Other media sources can be resolved but are not yet \
-                  supported by the stream adapter. The bot must be in a voice channel \
-                  (`{prefix}join`). Additional `{prefix}play` calls queue behind the current \
-                  track.\n\
+                  supported by the stream adapter. You must be in a voice channel: the bot \
+                  joins your channel if it is not connected, moves there if it is connected \
+                  elsewhere, and plays as-is if it is already there. Additional \
+                  `{prefix}play` calls queue behind the current track.\n\
+                  A now-playing message is posted in this channel and edited in place; react \
+                  to it with ⏯ pause/resume, ⏭ skip, ⏮ previous, 🔁 restart, or ⏹ stop.\n\
                   Example: `{prefix}play never gonna give you up`",
     },
     CommandInfo {

@@ -34,13 +34,15 @@ use std::{
 use fluxer_neptunium::{
     events::context::Context,
     model::{
+        channel::message::embed::RichEmbed,
         gateway::payload::{
             incoming::VoiceServerUpdate,
             outgoing::{OutgoingGatewayMessage, VoiceStateUpdateOutgoing},
         },
+        guild::Emoji,
         id::{
             Id,
-            marker::{ChannelMarker, GuildMarker, UserMarker},
+            marker::{ChannelMarker, GuildMarker, MessageMarker, UserMarker},
         },
         misc::MissingOrNull,
     },
@@ -67,6 +69,7 @@ use crate::{
         },
         lavalink::{LavalinkClient, normalize_identifier},
         livekit_connect::{self, LiveKitConnectConfig},
+        now_playing::{self, ControlAction, NowPlayingMessage, NowPlayingView},
         queue::{
             DecodedTracks, GuildQueue, MAX_PLAYLIST_TRACKS, QueuedTrack, TrackHistory,
             decode_load_result, format_duration, is_supported_source,
@@ -130,14 +133,23 @@ pub struct LeaveRequest {
     pub reply: oneshot::Sender<String>,
 }
 
-/// A music request from a command handler (`!play`).
-#[derive(Debug)]
+/// The what/who for one `!play`: the raw query and the human who asked,
+/// resolved in the command handler before the actor is entered.
 struct MusicRequest {
     /// The raw query or URL the user typed.
     query: String,
     /// The voice channel the requesting user is in, if any: used to
-    /// auto-join when the bot is not connected.
+    /// auto-join when the bot is not connected, and to move the bot to the
+    /// caller's channel when it is connected elsewhere.
     author_channel: Option<Id<ChannelMarker>>,
+    /// The display name of the requesting user, shown on the now-playing
+    /// message.
+    requester: Option<String>,
+    /// The channel the `!play` command message arrived in: the now-playing
+    /// message is posted (and later edited) there. `None` when the command
+    /// arrived from a DM or a context without a channel, in which case no
+    /// now-playing message is posted.
+    notify_channel: Option<Id<ChannelMarker>>,
     /// The configured command prefix, interpolated into user-facing hints.
     prefix: String,
     /// Where to send the reply.
@@ -248,6 +260,37 @@ enum GuildCommand {
         /// A rendering of the SDK's disconnect reason, for the note/log.
         reason: String,
     },
+    /// A reaction was added to a now-playing message somewhere. The manager
+    /// forwards it here only when the guild has a voice actor; the actor
+    /// checks that the message is the current now-playing message, maps the
+    /// emoji to a control action, and performs it. `user_id` is needed to
+    /// clear the user's reaction afterwards; the handler on the reaction side
+    /// clears it once the actor has acted (or ignores it meanwhile).
+    ReactionControl {
+        /// The message the reaction was added to.
+        message_id: Id<MessageMarker>,
+        /// The channel the message is in.
+        channel_id: Id<ChannelMarker>,
+        /// The user who reacted (guaranteed not the bot).
+        user_id: Id<UserMarker>,
+        /// The reaction emoji as the gateway reported it.
+        emoji: Emoji,
+        /// Whether the actor accepted the reaction as its control surface, or
+        /// why it declined (for the debug log).
+        reply: oneshot::Sender<ReactionOutcome>,
+    },
+}
+
+/// What the actor did with a reaction on a message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReactionOutcome {
+    /// The reaction was on the current now-playing message and a control
+    /// action was performed; the reaction handler should clear the user's
+    /// reaction so the control can be tapped again.
+    Handled,
+    /// The reaction was not a now-playing control (another message, another
+    /// emoji, or no now-playing message): leave the reaction alone.
+    Ignored,
 }
 
 /// Shared handle used by command handlers and the event handler to drive the
@@ -409,14 +452,21 @@ impl VoiceSessionManager {
     /// Asks the supervisor to play `query` (a search query or media URL)
     /// in `guild_id`, and waits for the reply.
     ///
-    /// `author_channel` is the voice channel the requesting user is in, if
-    /// any: when the bot is not connected, the supervisor auto-joins it
-    /// and then plays.
+    /// `author_channel` is the voice channel the requesting user is in: the
+    /// supervisor auto-joins it when the bot is not connected, and moves the
+    /// bot there when it is connected elsewhere. If the caller is not in a
+    /// voice channel the command handler refuses before reaching here.
+    ///
+    /// `requester` is the caller's display name, credited on the now-playing
+    /// message; `notify_channel` is the text channel the command arrived in,
+    /// where that message is posted and edited.
     pub async fn play(
         &self,
         guild_id: Id<GuildMarker>,
         author_channel: Option<Id<ChannelMarker>>,
         query: String,
+        requester: Option<String>,
+        notify_channel: Option<Id<ChannelMarker>>,
         prefix: &str,
     ) -> String {
         let (reply_tx, reply_rx) = oneshot::channel();
@@ -425,6 +475,8 @@ impl VoiceSessionManager {
             .send(GuildCommand::Play(MusicRequest {
                 query,
                 author_channel,
+                requester,
+                notify_channel,
                 prefix: prefix.to_string(),
                 reply: reply_tx,
             }))
@@ -433,6 +485,44 @@ impl VoiceSessionManager {
             return "The voice supervisor is not running.".to_string();
         }
         await_reply(reply_rx).await
+    }
+
+    /// Forwards a reaction on a message to the guild's actor and reports
+    /// whether the actor accepted it as a now-playing control.
+    ///
+    /// Reaction events are dispatched on their own tasks, so this is how the
+    /// reaction handler reaches the guild actor that owns the voice state. A
+    /// guild with no voice actor, or a reaction that is not on the current
+    /// now-playing message, yields `Ignored` and no action. The reply is bounded
+    /// by [`REPLY_TIMEOUT`] so a busy actor cannot hold a reaction handler.
+    pub async fn reaction_control(
+        &self,
+        guild_id: Id<GuildMarker>,
+        message_id: Id<MessageMarker>,
+        channel_id: Id<ChannelMarker>,
+        user_id: Id<UserMarker>,
+        emoji: Emoji,
+    ) -> ReactionOutcome {
+        let Some(tx) = self.existing_sender(guild_id) else {
+            return ReactionOutcome::Ignored;
+        };
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if tx
+            .send(GuildCommand::ReactionControl {
+                message_id,
+                channel_id,
+                user_id,
+                emoji,
+                reply: reply_tx,
+            })
+            .is_err()
+        {
+            return ReactionOutcome::Ignored;
+        }
+        match tokio::time::timeout(REPLY_TIMEOUT, reply_rx).await {
+            Ok(Ok(outcome)) => outcome,
+            _ => ReactionOutcome::Ignored,
+        }
     }
 
     /// Asks the supervisor to skip the current track in `guild_id`.
@@ -679,6 +769,41 @@ struct GuildState {
     /// Incremented for every live session, so a room-event watcher from a
     /// replaced room cannot tear down its successor.
     session_generation: u64,
+    /// The text channel the last `!play` command arrived in: the guild's
+    /// now-playing message is posted there. `None` until a `!play` names one,
+    /// or after a leave.
+    notify_channel: Option<Id<ChannelMarker>>,
+    /// The now-playing message currently posted for this guild, if any.
+    now_playing_message: Option<NowPlayingMessage>,
+    /// What the now-playing message currently shows (compared against the
+    /// wanted state so an unchanged view does not cause an edit).
+    now_playing_rendered: NowPlayingShown,
+    /// The prefix of the last command seen in this guild, used in
+    /// reaction-control replies and the idle card. Set on the first `!play`.
+    prefix: String,
+}
+
+/// What a guild's now-playing message currently shows.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+enum NowPlayingShown {
+    /// No message exists yet (never posted, or deleted on leave).
+    #[default]
+    Nothing,
+    /// The message shows the idle/stopped card (nothing is playing).
+    Idle,
+    /// The message shows a track.
+    Track(NowPlayingView),
+}
+
+impl NowPlayingShown {
+    /// The embed for this state, if the bot is connected and the message exists.
+    fn embed(&self, prefix: &str) -> Option<RichEmbed> {
+        match self {
+            Self::Nothing => None,
+            Self::Idle => Some(now_playing::build_idle_embed(prefix)),
+            Self::Track(view) => Some(now_playing::build_embed(view)),
+        }
+    }
 }
 
 impl GuildState {
@@ -809,7 +934,48 @@ impl GuildState {
         self.history.clear();
         self.paused = None;
         self.progress = None;
+        // The now-playing message belongs to the session that is ending: the
+        // caller deletes it and these slots start fresh.
+        self.notify_channel = None;
+        self.now_playing_message = None;
+        self.now_playing_rendered = NowPlayingShown::Nothing;
         (self.pending_reply.take(), self.pending_play.take())
+    }
+
+    /// Builds the now-playing view from the current state: the paused track if
+    /// paused, the track being prepared if loading, otherwise the playing
+    /// track. `None` when nothing is playing or loading (the idle view).
+    fn now_playing_view(&self) -> Option<NowPlayingView> {
+        let (track, paused_position_ms) = if let Some(paused) = self.paused {
+            let track = self.queue.now_playing()?.clone();
+            (track, Some(paused.position_ms))
+        } else if let Some(preparing) = self.preparing.as_ref() {
+            (preparing.track.clone(), None)
+        } else {
+            (self.queue.now_playing()?.clone(), None)
+        };
+        Some(NowPlayingView {
+            track,
+            paused: paused_position_ms.is_some(),
+            loading: paused_position_ms.is_none() && self.preparing.is_some(),
+            paused_position_ms,
+            volume_percent: self.volume.percent(),
+            queue_depth: self.queue.pending().len(),
+        })
+    }
+
+    /// The content the now-playing message should show right now: the track
+    /// view while something is playing or loading, the idle card while the
+    /// bot is connected with nothing to play, and `Nothing` (no message) when
+    /// the bot is not connected or no channel is known.
+    fn wanted_now_playing(&self) -> NowPlayingShown {
+        if !self.is_live() || self.notify_channel.is_none() {
+            return NowPlayingShown::Nothing;
+        }
+        match self.now_playing_view() {
+            Some(view) => NowPlayingShown::Track(view),
+            None => NowPlayingShown::Idle,
+        }
     }
 }
 
@@ -848,46 +1014,88 @@ impl GuildActor {
                 GuildCommand::Leave(req) => self.handle_leave(req).await,
                 GuildCommand::VoiceServerUpdate(event) => {
                     self.handle_voice_server_update(&event).await;
+                    self.sync_now_playing().await;
                 }
-                GuildCommand::Play(req) => self.handle_play(req).await,
+                GuildCommand::Play(req) => {
+                    self.handle_play(req).await;
+                    self.sync_now_playing().await;
+                }
                 GuildCommand::Skip { prefix, reply } => {
+                    self.remember_prefix(&prefix);
                     let outcome = self.handle_skip(&prefix);
                     let _ = reply.send(outcome);
+                    self.sync_now_playing().await;
                 }
                 GuildCommand::Stop { prefix, reply } => {
-                    let _ = reply.send(self.handle_stop(&prefix));
+                    self.remember_prefix(&prefix);
+                    let outcome = self.handle_stop(&prefix);
+                    let _ = reply.send(outcome);
+                    self.sync_now_playing().await;
                 }
                 GuildCommand::Queue { prefix, reply } => {
+                    self.remember_prefix(&prefix);
                     let _ = reply.send(self.handle_queue(&prefix));
                 }
                 GuildCommand::Pause { prefix, reply } => {
-                    let _ = reply.send(self.handle_pause(&prefix));
+                    self.remember_prefix(&prefix);
+                    let outcome = self.handle_pause(&prefix);
+                    let _ = reply.send(outcome);
+                    self.sync_now_playing().await;
                 }
                 GuildCommand::Resume { prefix, reply } => {
-                    let _ = reply.send(self.handle_resume(&prefix));
+                    self.remember_prefix(&prefix);
+                    let outcome = self.handle_resume(&prefix);
+                    let _ = reply.send(outcome);
+                    self.sync_now_playing().await;
                 }
                 GuildCommand::Restart { prefix, reply } => {
-                    let _ = reply.send(self.handle_restart(&prefix));
+                    self.remember_prefix(&prefix);
+                    let outcome = self.handle_restart(&prefix);
+                    let _ = reply.send(outcome);
+                    self.sync_now_playing().await;
                 }
                 GuildCommand::Prev { prefix, reply } => {
-                    let _ = reply.send(self.handle_prev(&prefix));
+                    self.remember_prefix(&prefix);
+                    let outcome = self.handle_prev(&prefix);
+                    let _ = reply.send(outcome);
+                    self.sync_now_playing().await;
                 }
                 GuildCommand::Volume {
                     request,
                     prefix,
                     reply,
                 } => {
-                    let _ = reply.send(self.handle_volume(request, &prefix));
+                    self.remember_prefix(&prefix);
+                    let outcome = self.handle_volume(request, &prefix);
+                    let _ = reply.send(outcome);
+                    self.sync_now_playing().await;
                 }
                 GuildCommand::TrackFinished { generation } => {
                     self.handle_track_finished(generation);
+                    self.sync_now_playing().await;
                 }
                 GuildCommand::Prepared { generation, result } => {
                     self.handle_prepared(generation, result);
+                    self.sync_now_playing().await;
                 }
                 GuildCommand::JoinTimeout { join_id } => self.handle_join_timeout(join_id),
                 GuildCommand::RoomDisconnected { session_id, reason } => {
-                    self.handle_room_disconnected(session_id, &reason)
+                    self.handle_room_disconnected(session_id, &reason);
+                    self.sync_now_playing().await;
+                }
+                GuildCommand::ReactionControl {
+                    message_id,
+                    channel_id,
+                    user_id,
+                    emoji,
+                    reply,
+                } => {
+                    let outcome =
+                        self.handle_reaction_control(message_id, channel_id, user_id, &emoji);
+                    // Answer the reaction handler first so it can clear the
+                    // user's tap without waiting on the now-playing edit.
+                    let _ = reply.send(outcome);
+                    self.sync_now_playing().await;
                 }
             }
         }
@@ -931,6 +1139,9 @@ impl GuildActor {
                 send_op4(&ctx, self.guild_id, Some(channel_id), Some(&connection_id)).await
             {
                 return JoinStart::Failed(format!("Failed to move to the voice channel: {err}"));
+            }
+            if let Some(reply) = self.state.pending_reply.take() {
+                let _ = reply.send("Superseded by a newer join request.".to_string());
             }
             let id = self.state.next_join_id();
             self.state.pending = Some(PendingJoin {
@@ -1037,6 +1248,9 @@ impl GuildActor {
         }
 
         end_session(&mut self.state.session);
+        // The session (and its now-playing message) ends here: remove the
+        // message before the state that names it is cleared.
+        self.delete_now_playing_message().await;
         let (reply, play) = self.state.clear_for_leave();
         if let Some(reply) = reply {
             let _ = reply.send("Join cancelled: left the voice channel.".to_string());
@@ -1047,6 +1261,182 @@ impl GuildActor {
                 .send("Join cancelled: left the voice channel.".to_string());
         }
         let _ = req.reply.send("Left the voice channel.".to_string());
+    }
+
+    /// Notes the configured prefix from a command, so reaction-control replies
+    /// and the idle card interpolate the right one after the first `!play`.
+    fn remember_prefix(&mut self, prefix: &str) {
+        if !prefix.is_empty() {
+            self.state.prefix = prefix.to_string();
+        }
+    }
+
+    /// Brings the now-playing message in line with the guild state: posts it
+    /// the first time a track is known, edits it in place when what it shows
+    /// changes, and deletes it when the session ends.
+    ///
+    /// Runs on the guild actor (the only owner of the message id and the
+    /// rendered state), awaits one bounded HTTP call at a time, and is a cheap
+    /// no-op when nothing changed. A changed state that arrives while the call
+    /// is in flight is picked up by the next sync.
+    async fn sync_now_playing(&mut self) {
+        if !self.state.is_live() {
+            // A session that is gone: remove whatever message is still posted.
+            self.delete_now_playing_message().await;
+            return;
+        }
+        let wanted = self.state.wanted_now_playing();
+        if wanted == self.state.now_playing_rendered {
+            return; // Nothing changed: no HTTP call.
+        }
+        // A message can only be posted where the `!play` came from when that
+        // channel is known; without one there is nowhere to show it.
+        let Some(channel_id) = self.state.notify_channel else {
+            return;
+        };
+        let Some(ctx) = self.ctx() else {
+            return;
+        };
+        let prefix = self.state.prefix.clone();
+        match &wanted {
+            NowPlayingShown::Nothing => {
+                self.delete_now_playing_message().await;
+            }
+            NowPlayingShown::Idle | NowPlayingShown::Track(_) => {
+                let Some(embed) = wanted.embed(&prefix) else {
+                    return;
+                };
+                match self.state.now_playing_message {
+                    Some(message) => {
+                        if let Err(err) = tokio::time::timeout(
+                            NOTE_TIMEOUT,
+                            now_playing::edit_now_playing(
+                                &ctx,
+                                message.channel_id,
+                                message.message_id,
+                                embed,
+                            ),
+                        )
+                        .await
+                        {
+                            debug!(guild = %self.guild_id, %err, "Timed out editing the now-playing message");
+                            return;
+                        }
+                    }
+                    None => {
+                        // Post once; the controls' reactions are added by the
+                        // helper (best effort). A timeout leaves no message.
+                        match tokio::time::timeout(
+                            NOTE_TIMEOUT,
+                            now_playing::post_now_playing(&ctx, channel_id, embed),
+                        )
+                        .await
+                        {
+                            Ok(Ok(message_id)) => {
+                                self.state.now_playing_message = Some(NowPlayingMessage {
+                                    channel_id,
+                                    message_id,
+                                });
+                                self.add_control_reactions(&ctx, channel_id, message_id)
+                                    .await;
+                            }
+                            Ok(Err(err)) => {
+                                debug!(guild = %self.guild_id, %err, "Failed to post the now-playing message");
+                                return;
+                            }
+                            Err(_) => {
+                                debug!(guild = %self.guild_id, "Timed out posting the now-playing message");
+                                return;
+                            }
+                        }
+                    }
+                }
+                self.state.now_playing_rendered = wanted;
+            }
+        }
+    }
+
+    /// Picks the reaction control action: when the reaction is on the guild's
+    /// current now-playing message and the emoji is a control, performs the
+    /// same action as the equivalent prefix command (through the same handler
+    /// functions, so `!pause` and ⏯ cannot drift apart) and reports `Handled`
+    /// so the reaction handler clears the user's reaction.
+    ///
+    /// `user_id` carries the reactor's id (logged today, no permission checks:
+    /// any user may drive playback, matching the prefix commands).
+    fn handle_reaction_control(
+        &mut self,
+        message_id: Id<MessageMarker>,
+        channel_id: Id<ChannelMarker>,
+        user_id: Id<UserMarker>,
+        emoji: &Emoji,
+    ) -> ReactionOutcome {
+        let Some(action) = control_action_for(
+            self.state.now_playing_message,
+            message_id,
+            channel_id,
+            emoji,
+        ) else {
+            return ReactionOutcome::Ignored;
+        };
+        let prefix = self.state.prefix.clone();
+        // A pause control toggles: pause when playing, resume when paused.
+        let reply = match action {
+            ControlAction::PauseResume => {
+                if self.state.paused.is_some() {
+                    self.handle_resume(&prefix)
+                } else {
+                    self.handle_pause(&prefix)
+                }
+            }
+            ControlAction::Skip => self.handle_skip(&prefix),
+            ControlAction::Prev => self.handle_prev(&prefix),
+            ControlAction::Restart => self.handle_restart(&prefix),
+            ControlAction::Stop => self.handle_stop(&prefix),
+        };
+        debug!(
+            guild = %self.guild_id,
+            %user_id,
+            ?action,
+            %reply,
+            "Now-playing reaction control acted"
+        );
+        ReactionOutcome::Handled
+    }
+
+    /// Adds the control reactions to a freshly posted now-playing message,
+    /// each bounded by [`NOTE_TIMEOUT`] and best effort: a failed add only
+    /// means one control is missing. The message id is already stored, so a
+    /// failure here never orphans the message.
+    async fn add_control_reactions(
+        &self,
+        ctx: &Context,
+        channel_id: Id<ChannelMarker>,
+        message_id: Id<MessageMarker>,
+    ) {
+        for emoji in now_playing::CONTROL_EMOJIS {
+            let _ = tokio::time::timeout(
+                NOTE_TIMEOUT,
+                now_playing::add_control_reaction(ctx, channel_id, message_id, emoji),
+            )
+            .await;
+        }
+    }
+
+    /// Deletes the guild's now-playing message, if one is posted, and forgets
+    /// it. Used when the session ends (`!leave`, a room disconnect); a failure
+    /// is only logged, since the message may already be gone.
+    async fn delete_now_playing_message(&mut self) {
+        let Some(message) = self.state.now_playing_message.take() else {
+            self.state.now_playing_rendered = NowPlayingShown::Nothing;
+            return;
+        };
+        self.state.now_playing_rendered = NowPlayingShown::Nothing;
+        let Some(ctx) = self.ctx() else {
+            return;
+        };
+        let _ = tokio::time::timeout(NOTE_TIMEOUT, now_playing::delete_now_playing(&ctx, message))
+            .await;
     }
 
     /// Handles a `VOICE_SERVER_UPDATE` for this guild: if a join is pending,
@@ -1146,7 +1536,15 @@ impl GuildActor {
                 // the one the user is waiting for. Otherwise, resume any track
                 // that a move interrupted.
                 if let Some(play) = play {
-                    self.handle_play(play).await;
+                    // A move with a pending `!play`: any pending queue (which
+                    // `suspend_playback` prepended the interrupted track to) is
+                    // held aside so the requested track starts immediately; the
+                    // held tracks follow it.
+                    let held = self.state.queue.drain_pending();
+                    self.do_play(play).await;
+                    if !held.is_empty() {
+                        self.state.queue.push(held);
+                    }
                 } else if suspended {
                     let _ = self.kick_start();
                 }
@@ -1177,7 +1575,42 @@ impl GuildActor {
     /// connected there, then resolves the query through Lavalink, queues the
     /// tracks, and starts playback if nothing is playing.
     async fn handle_play(&mut self, req: MusicRequest) {
+        // Remember where this request came from: the now-playing message is
+        // posted (and edited) in that channel.
+        if req.notify_channel.is_some() {
+            self.state.notify_channel = req.notify_channel;
+        }
+        if !req.prefix.is_empty() {
+            self.state.prefix = req.prefix.clone();
+        }
         if self.state.is_live() {
+            // Connected, but the caller is in a different voice channel: move
+            // the bot to the caller's channel, then play there (the play runs
+            // when the move's grant arrives).
+            if let Some(author_channel) = req.author_channel
+                && self.state.session.as_ref().and_then(|s| s.channel_id) != Some(author_channel)
+            {
+                match self.begin_join(author_channel, &req.prefix).await {
+                    JoinStart::AlreadyThere => {
+                        // Already in the caller's channel (raced with a move):
+                        // there is no grant coming, so play now.
+                        self.do_play(req).await;
+                        return;
+                    }
+                    JoinStart::Failed(msg) => {
+                        let _ = req.reply.send(msg);
+                        return;
+                    }
+                    JoinStart::Pending | JoinStart::Moving => {}
+                }
+                if let Some(previous) = self.state.pending_play.replace(req) {
+                    let _ = previous.reply.send(format!(
+                        "Superseded by a newer play request; please run `{}play <query>` again in a moment.",
+                        previous.prefix
+                    ));
+                }
+                return;
+            }
             self.do_play(req).await;
             return;
         }
@@ -1271,6 +1704,16 @@ impl GuildActor {
             let _ = req.reply.send("No results found.".to_string());
             return;
         }
+        // Stamp the requester on every queued track so the now-playing embed
+        // credits whoever queued it (and `!prev` keeps the credit).
+        let requester = req.requester.clone();
+        let tracks: Vec<QueuedTrack> = tracks
+            .into_iter()
+            .map(|track| QueuedTrack {
+                requester: requester.clone(),
+                ..track
+            })
+            .collect();
         let dropped_notes = format!(
             "{}{}",
             truncated_note(truncated),
@@ -2013,6 +2456,22 @@ impl GuildActor {
     }
 }
 
+/// Whether a reaction belongs to this guild's now-playing message and, if so,
+/// which control action it stands for. Pure, so the "is this my message, and
+/// is this a control?" gate is unit-testable without an actor.
+fn control_action_for(
+    current: Option<NowPlayingMessage>,
+    message_id: Id<MessageMarker>,
+    channel_id: Id<ChannelMarker>,
+    emoji: &Emoji,
+) -> Option<ControlAction> {
+    let current = current?;
+    if current.message_id != message_id || current.channel_id != channel_id {
+        return None;
+    }
+    now_playing::reaction_control(emoji)
+}
+
 /// Watches a LiveKit room's event stream and tells the guild actor when the
 /// room disconnects on its own. `session_id` lets the actor ignore a late event
 /// from a room that has already been replaced.
@@ -2533,6 +2992,7 @@ mod tests {
             title: title.to_string(),
             author: "author".to_string(),
             duration_ms: 60_000,
+            requester: None,
         }
     }
 
@@ -2899,5 +3359,127 @@ mod tests {
             state.history.pop().map(|t| t.title),
             Some("finished".to_string())
         );
+    }
+
+    #[test]
+    fn a_state_with_no_session_wants_no_now_playing_message() {
+        let mut state = GuildState::default();
+        // Not live and no channel: there is nowhere to post anything.
+        assert_eq!(state.wanted_now_playing(), NowPlayingShown::Nothing);
+
+        // Even a channel alone is not enough while the bot is not connected.
+        state.notify_channel = Some(Id::new(42));
+        assert_eq!(state.wanted_now_playing(), NowPlayingShown::Nothing);
+    }
+
+    #[test]
+    fn a_playing_track_wants_a_track_view_with_its_requester() {
+        let mut state = GuildState {
+            notify_channel: Some(Id::new(42)),
+            ..GuildState::default()
+        };
+        // `is_live` is `session.is_some()`, which cannot be built in a unit
+        // test (Room/JoinHandle); the view builder is exercised directly.
+        let mut playing = track("song");
+        playing.requester = Some("Thomas".to_string());
+        state.queue.start(playing);
+        let view = state.now_playing_view().expect("a view");
+        assert_eq!(view.track.title, "song");
+        assert_eq!(view.track.requester.as_deref(), Some("Thomas"));
+        assert!(!view.paused);
+        assert!(!view.loading);
+        assert_eq!(view.queue_depth, 0);
+    }
+
+    #[test]
+    fn a_queued_track_is_counted_and_a_pause_is_shown() {
+        let mut state = GuildState::default();
+        state.queue.start(track("song"));
+        state.queue.push([track("next"), track("later")]);
+        state.paused = Some(PausedTrack { position_ms: 3_500 });
+        let view = state.now_playing_view().expect("a view");
+        assert!(view.paused);
+        assert_eq!(view.paused_position_ms, Some(3_500));
+        assert_eq!(view.queue_depth, 2);
+        // While paused, the track stays current (the queue does not advance).
+        assert!(state.queue.now_playing().is_some());
+    }
+
+    #[test]
+    fn a_preparing_track_is_shown_as_loading() {
+        let mut state = GuildState::default();
+        let generation = state.next_generation();
+        state.preparing = Some(Preparing {
+            generation,
+            track: track("fetching"),
+            spec: PlaybackSpec::default(),
+            abort: pending_abort_handle(),
+        });
+        let view = state.now_playing_view().expect("a view");
+        assert_eq!(view.track.title, "fetching");
+        assert!(view.loading);
+        assert!(!view.paused);
+    }
+
+    #[test]
+    fn nothing_playing_or_loading_is_the_idle_card() {
+        let state = GuildState {
+            notify_channel: Some(Id::new(42)),
+            ..GuildState::default()
+        };
+        assert!(state.now_playing_view().is_none());
+        // With a session the wanted state would be Idle; without one it is
+        // Nothing, so the idle card is only reachable through a live session.
+        assert_eq!(state.wanted_now_playing(), NowPlayingShown::Nothing);
+    }
+
+    #[test]
+    fn clearing_for_leave_forgets_the_now_playing_message_and_channel() {
+        let mut state = GuildState {
+            notify_channel: Some(Id::new(42)),
+            now_playing_message: Some(NowPlayingMessage {
+                channel_id: Id::new(42),
+                message_id: Id::new(7),
+            }),
+            now_playing_rendered: NowPlayingShown::Idle,
+            ..GuildState::default()
+        };
+        state.clear_for_leave();
+        assert!(state.notify_channel.is_none());
+        assert!(state.now_playing_message.is_none());
+        assert_eq!(state.now_playing_rendered, NowPlayingShown::Nothing);
+    }
+
+    #[test]
+    fn reaction_controls_only_match_the_current_now_playing_message() {
+        let channel = Id::new(42);
+        let message = Id::new(7);
+        let current = Some(NowPlayingMessage {
+            channel_id: channel,
+            message_id: message,
+        });
+        let skip = Emoji::Default(now_playing::SKIP_EMOJI.to_string());
+
+        // The current message + a control emoji: an action.
+        assert_eq!(
+            control_action_for(current, message, channel, &skip),
+            Some(ControlAction::Skip)
+        );
+        // A different message id or channel id: not ours.
+        assert_eq!(
+            control_action_for(current, Id::new(8), channel, &skip),
+            None
+        );
+        assert_eq!(
+            control_action_for(current, message, Id::new(43), &skip),
+            None
+        );
+        // A non-control emoji on our message: not a control.
+        assert_eq!(
+            control_action_for(current, message, channel, &Emoji::Default("🎉".to_string())),
+            None
+        );
+        // No now-playing message at all: nothing to control.
+        assert_eq!(control_action_for(None, message, channel, &skip), None);
     }
 }

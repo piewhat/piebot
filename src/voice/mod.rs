@@ -8,10 +8,11 @@
 pub mod ffmpeg;
 pub mod lavalink;
 pub mod livekit_connect;
+pub mod now_playing;
 pub mod queue;
 mod session;
 pub mod target;
 pub mod voice_states;
 pub mod ytdlp;
 
-pub use session::{VoiceSessionManager, VolumeRequest};
+pub use session::{ReactionOutcome, VoiceSessionManager, VolumeRequest};

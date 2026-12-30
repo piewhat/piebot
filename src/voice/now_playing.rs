@@ -1,0 +1,523 @@
+//! The now-playing message: an embed summarising the current track, plus the
+//! reaction control surface that replaces buttons (Fluxer has no components).
+//!
+//! This module is pure logic plus a few small async operations: it has no
+//! access to the guild actor's state, and every type it returns is plain data.
+//! The guild actor (in `session.rs`) owns the message lifecycle (which message
+//! is current, when to post/edit/delete it) and asks this module what to send.
+//!
+//! The controls are reactions on the now-playing message because reactions are
+//! the only interactive affordance Fluxer exposes to bots:
+//!
+//! | reaction | action                    |
+//! |----------|---------------------------|
+//! | ⏯       | pause/resume toggle       |
+//! | ⏭       | skip                      |
+//! | ⏮       | previous                  |
+//! | 🔁       | restart                   |
+//! | ⏹       | stop                      |
+//!
+//! A reaction tap is handled by [`reaction_control`], which maps the emoji to a
+//! [`ControlAction`]; the handler in `commands/mod.rs` forwards that to the
+//! guild's actor (a reaction handler runs on its own task and must not touch
+//! guild state directly).
+
+use fluxer_neptunium::{
+    http::endpoints::channel::{
+        AddReaction, CreateMessage, CreateMessageBody, EditMessage, EditMessageBody, Reaction,
+    },
+    model::{
+        channel::message::embed::{EmbedAuthorInput, EmbedFieldInput, RichEmbed},
+        guild::Emoji,
+        id::{
+            Id,
+            marker::{ChannelMarker, MessageMarker},
+        },
+    },
+};
+
+use crate::error::Result;
+use crate::voice::queue::{QueuedTrack, format_duration};
+
+/// The reaction for pause/resume toggle.
+pub const PAUSE_EMOJI: &str = "⏯";
+/// The reaction for skip.
+pub const SKIP_EMOJI: &str = "⏭";
+/// The reaction for previous.
+pub const PREV_EMOJI: &str = "⏮";
+/// The reaction for restart.
+pub const RESTART_EMOJI: &str = "🔁";
+/// The reaction for stop.
+pub const STOP_EMOJI: &str = "⏹";
+
+/// The reaction controls in the order they are added to the message.
+pub const CONTROL_EMOJIS: [&str; 5] = [
+    PAUSE_EMOJI,
+    SKIP_EMOJI,
+    PREV_EMOJI,
+    RESTART_EMOJI,
+    STOP_EMOJI,
+];
+
+/// A control action a reaction on the now-playing message stands for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlAction {
+    /// Toggle pause/resume (pauses a playing track, resumes a paused one).
+    PauseResume,
+    /// Skip to the next track.
+    Skip,
+    /// Replay the previous track.
+    Prev,
+    /// Restart the current track from 0:00.
+    Restart,
+    /// Stop playback and clear the queue.
+    Stop,
+}
+
+impl ControlAction {
+    /// The emoji that stands for this action (for tests and logs).
+    #[cfg(test)]
+    #[must_use]
+    pub const fn emoji(self) -> &'static str {
+        match self {
+            Self::PauseResume => PAUSE_EMOJI,
+            Self::Skip => SKIP_EMOJI,
+            Self::Prev => PREV_EMOJI,
+            Self::Restart => RESTART_EMOJI,
+            Self::Stop => STOP_EMOJI,
+        }
+    }
+}
+
+/// Maps a reaction emoji to its control action, if it is one of the now-playing
+/// controls. A custom emoji is never a control; only the unicode emoji in
+/// [`CONTROL_EMOJIS`] matches. Variant selectors (U+FE0F) are tolerated so an
+/// emoji keyboard that adds one still matches the plain emoji this module adds.
+#[must_use]
+pub fn reaction_control(emoji: &Emoji) -> Option<ControlAction> {
+    let Emoji::Default(name) = emoji else {
+        return None;
+    };
+    let normalized = name.trim_end_matches('\u{fe0f}');
+    match normalized {
+        PAUSE_EMOJI => Some(ControlAction::PauseResume),
+        SKIP_EMOJI => Some(ControlAction::Skip),
+        PREV_EMOJI => Some(ControlAction::Prev),
+        RESTART_EMOJI => Some(ControlAction::Restart),
+        STOP_EMOJI => Some(ControlAction::Stop),
+        _ => None,
+    }
+}
+
+/// What the now-playing embed should say, assembled from the guild state by
+/// the actor. Plain data so the embed builder is a pure, testable function.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NowPlayingView {
+    /// The track whose state is being shown. It carries the requester name.
+    pub track: QueuedTrack,
+    /// Whether playback is paused.
+    pub paused: bool,
+    /// Whether the track is still being fetched (a prepare is in flight): the
+    /// message says "loading" instead of claiming it is playing.
+    pub loading: bool,
+    /// The remembered pause position, in milliseconds, while paused. `None`
+    /// while playing: the live position changes continuously and must not make
+    /// the view (and therefore the message edit) change on every tick.
+    pub paused_position_ms: Option<u64>,
+    /// This guild's playback volume, in percent.
+    pub volume_percent: u8,
+    /// How many tracks are queued behind the current one.
+    pub queue_depth: usize,
+}
+
+/// A short phrase for the playback state, used in the description.
+fn state_line(view: &NowPlayingView) -> String {
+    let duration = view.track.duration_ms;
+    if let Some(position_ms) = view.paused_position_ms {
+        if duration > 0 {
+            format!(
+                "Paused at `{}` of `{}`",
+                format_duration(position_ms),
+                format_duration(duration)
+            )
+        } else {
+            format!("Paused at `{}`", format_duration(position_ms))
+        }
+    } else if view.loading {
+        if duration > 0 {
+            format!("Loading — duration `{}`", format_duration(duration))
+        } else {
+            "LIVE".to_string()
+        }
+    } else if duration > 0 {
+        format!("Duration `{}`", format_duration(duration))
+    } else {
+        "LIVE".to_string()
+    }
+}
+
+/// The queue-depth phrase used in the embed footer.
+fn queue_line(depth: usize) -> String {
+    if depth == 0 {
+        "Queue empty".to_string()
+    } else {
+        format!("{depth} track{} queued", if depth == 1 { "" } else { "s" })
+    }
+}
+
+/// Builds the `RichEmbed` shown by the now-playing message. The description
+/// spells out the reaction controls because a reaction is a tap target with no
+/// label of its own.
+#[must_use]
+pub fn build_embed(view: &NowPlayingView) -> RichEmbed {
+    let track = &view.track;
+    let mut description = String::new();
+    description.push_str(&format!("**{}** by {}\n", track.title, track.author));
+    let mut facts = vec![format!(
+        "{} at {}% volume",
+        state_line(view),
+        view.volume_percent
+    )];
+    if let Some(requester) = view.track.requester.as_deref() {
+        facts.push(format!("Requested by {requester}"));
+    }
+    description.push_str(&facts.join(" · "));
+
+    let mut fields = Vec::new();
+    fields.push(
+        EmbedFieldInput::builder()
+            .name("Queue")
+            .value(queue_line(view.queue_depth))
+            .build(),
+    );
+    fields.push(
+        EmbedFieldInput::builder()
+            .name("Controls")
+            .value(format!(
+                "{PAUSE_EMOJI} pause/resume · {SKIP_EMOJI} skip · {PREV_EMOJI} previous · {RESTART_EMOJI} restart · {STOP_EMOJI} stop"
+            ))
+            .build(),
+    );
+
+    RichEmbed::builder()
+        .title(if view.paused {
+            "⏸ Paused".to_string()
+        } else if view.loading {
+            "⏳ Loading".to_string()
+        } else {
+            "▶ Now playing".to_string()
+        })
+        .description(description)
+        .color(if view.paused {
+            0x9E_A9_B4u32
+        } else if view.loading {
+            0x58_65_F2u32
+        } else {
+            0x1D_B9_54u32
+        })
+        .author(EmbedAuthorInput::builder().name("PieBot music").build())
+        .fields(fields)
+        .build()
+}
+
+/// Posts a new now-playing message in `channel_id` with the embed, returning
+/// the new message's id. The caller adds the control reactions (via
+/// [`add_control_reaction`]) after the id is stored, so a slow reaction add
+/// can never orphan an already-posted message.
+///
+/// `ctx.get_http_client()` is used directly so the call shapes mirror the other
+/// endpoints this crate uses in `starboard.rs`.
+pub async fn post_now_playing(
+    fluxer: &fluxer_neptunium::events::context::Context,
+    channel_id: Id<ChannelMarker>,
+    embed: RichEmbed,
+) -> Result<Id<MessageMarker>> {
+    let body = CreateMessageBody::builder()
+        .embeds(vec![embed])
+        .allowed_mentions(crate::mentions::suppressed())
+        .build();
+    let request = CreateMessage::builder()
+        .channel_id(channel_id)
+        .message(body)
+        .build();
+    let sent = fluxer
+        .get_http_client()
+        .execute(request)
+        .await
+        .map_err(|err| {
+            crate::error::AppError::internal(format!(
+                "Failed to post the now-playing message: {err}"
+            ))
+        })?;
+    Ok(sent.id)
+}
+
+/// Adds one control reaction to a message. Best effort: logs and ignores a
+/// failure so one missing reaction never fails the now-playing post.
+pub async fn add_control_reaction(
+    fluxer: &fluxer_neptunium::events::context::Context,
+    channel_id: Id<ChannelMarker>,
+    message_id: Id<MessageMarker>,
+    emoji: &str,
+) {
+    let request = AddReaction::builder()
+        .channel_id(channel_id)
+        .message_id(message_id)
+        .reaction(Reaction::Unicode(emoji.to_string()))
+        .build();
+    if let Err(err) = fluxer.get_http_client().execute(request).await {
+        tracing::debug!(%err, %message_id, emoji, "Failed to add a now-playing control reaction");
+    }
+}
+
+/// Edits the now-playing message in place with a fresh embed.
+pub async fn edit_now_playing(
+    fluxer: &fluxer_neptunium::events::context::Context,
+    channel_id: Id<ChannelMarker>,
+    message_id: Id<MessageMarker>,
+    embed: RichEmbed,
+) -> Result<()> {
+    let body = EditMessageBody::builder()
+        .embeds(vec![embed])
+        .allowed_mentions(crate::mentions::suppressed())
+        .build();
+    let request = EditMessage {
+        channel_id,
+        message_id,
+        body,
+    };
+    fluxer
+        .get_http_client()
+        .execute(request)
+        .await
+        .map_err(|err| {
+            crate::error::AppError::internal(format!(
+                "Failed to edit the now-playing message: {err}"
+            ))
+        })?;
+    Ok(())
+}
+
+/// Removes one user's own reaction after it was handled, so the control can be
+/// tapped again. Best effort: a failure (for example the bot lacks the
+/// permission to remove another user's reaction) just leaves the reaction in
+/// place and is logged at debug level.
+pub async fn clear_user_reaction(
+    fluxer: &fluxer_neptunium::events::context::Context,
+    channel_id: Id<ChannelMarker>,
+    message_id: Id<MessageMarker>,
+    emoji: &Emoji,
+    user_id: fluxer_neptunium::model::id::Id<fluxer_neptunium::model::id::marker::UserMarker>,
+) {
+    // The gateway gives us the emoji as `Emoji`; `Reaction::from(Emoji)` carries
+    // it back into the endpoint shape.
+    let reaction = Reaction::from(emoji.clone());
+    let request = fluxer_neptunium::http::endpoints::channel::DeleteReaction::builder()
+        .channel_id(channel_id)
+        .message_id(message_id)
+        .reaction(reaction)
+        .target(user_id)
+        .build();
+    if let Err(err) = fluxer.get_http_client().execute(request).await {
+        tracing::debug!(%err, %message_id, "Failed to remove a now-playing control reaction");
+    }
+}
+
+/// Builds the embed shown while the bot is connected but nothing is playing
+/// (after `!stop` or when the queue drained): the message stays and is edited
+/// to say the bot is idle rather than leaving a stale "playing" card behind.
+#[must_use]
+pub fn build_idle_embed(prefix: &str) -> RichEmbed {
+    RichEmbed::builder()
+        .title("⏹ Stopped".to_string())
+        .description(format!(
+            "Nothing is playing. Use `{prefix}play <query>` to start music, or `{prefix}leave` to disconnect."
+        ))
+        .color(0x9E_A9_B4u32)
+        .author(EmbedAuthorInput::builder().name("PieBot music").build())
+        .build()
+}
+
+/// Deletes the now-playing message (the session ended or was replaced), best
+/// effort: the message may already have been deleted by hand.
+pub async fn delete_now_playing(
+    fluxer: &fluxer_neptunium::events::context::Context,
+    message: NowPlayingMessage,
+) {
+    let request = fluxer_neptunium::http::endpoints::channel::DeleteMessage {
+        channel_id: message.channel_id,
+        message_id: message.message_id,
+    };
+    if let Err(err) = fluxer.get_http_client().execute(request).await {
+        tracing::debug!(
+            %err,
+            message_id = %message.message_id,
+            "Failed to delete the now-playing message"
+        );
+    }
+}
+
+/// The channel a guild's now-playing message lives in, stored in the guild
+/// state alongside the message id. A plain pair so the state stays simple.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NowPlayingMessage {
+    /// The channel the message was posted in.
+    pub channel_id: Id<ChannelMarker>,
+    /// The message id.
+    pub message_id: Id<MessageMarker>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fluxer_neptunium::model::id::{Id, marker::EmojiMarker};
+
+    fn track(title: &str, author: &str, duration_ms: u64) -> QueuedTrack {
+        QueuedTrack {
+            identifier: title.to_string(),
+            source_name: "youtube".to_string(),
+            title: title.to_string(),
+            author: author.to_string(),
+            duration_ms,
+            requester: None,
+        }
+    }
+
+    #[test]
+    fn reaction_control_maps_every_control_emoji() {
+        for action in [
+            ControlAction::PauseResume,
+            ControlAction::Skip,
+            ControlAction::Prev,
+            ControlAction::Restart,
+            ControlAction::Stop,
+        ] {
+            let emoji = Emoji::Default(action.emoji().to_string());
+            assert_eq!(
+                reaction_control(&emoji),
+                Some(action),
+                "{} should map to {action:?}",
+                action.emoji()
+            );
+        }
+    }
+
+    #[test]
+    fn reaction_control_rejects_other_emojis_and_custom_emojis() {
+        assert_eq!(reaction_control(&Emoji::Default("🎉".to_string())), None);
+        assert_eq!(
+            reaction_control(&Emoji::Custom {
+                name: "skip".to_string(),
+                id: Id::<EmojiMarker>::new(1),
+                animated: false,
+            }),
+            None
+        );
+    }
+
+    #[test]
+    fn reaction_control_tolerates_variant_selectors() {
+        assert_eq!(
+            reaction_control(&Emoji::Default("\u{23ed}\u{fe0f}".to_string())),
+            Some(ControlAction::Skip)
+        );
+        assert_eq!(
+            reaction_control(&Emoji::Default("\u{23f8}\u{fe0f}\u{200d}".to_string())),
+            None
+        );
+    }
+
+    #[test]
+    fn control_order_contains_every_action_exactly_once() {
+        let mut mapped: Vec<ControlAction> = CONTROL_EMOJIS
+            .iter()
+            .filter_map(|e| reaction_control(&Emoji::Default(e.to_string())))
+            .collect();
+        mapped.sort_by_key(|a| a.emoji());
+        let mut all = vec![
+            ControlAction::PauseResume,
+            ControlAction::Skip,
+            ControlAction::Prev,
+            ControlAction::Restart,
+            ControlAction::Stop,
+        ];
+        all.sort_by_key(|a| a.emoji());
+        assert_eq!(mapped, all);
+    }
+
+    #[test]
+    fn embed_names_track_author_requester_and_controls() {
+        let view = NowPlayingView {
+            track: QueuedTrack {
+                requester: Some("Thomas".to_string()),
+                ..track("Never Gonna Give You Up", "Rick Astley", 213_000)
+            },
+            paused: false,
+            loading: false,
+            paused_position_ms: None,
+            volume_percent: 100,
+            queue_depth: 3,
+        };
+        let embed = build_embed(&view);
+        assert_eq!(embed.title.as_deref(), Some("▶ Now playing"));
+        let description = embed.description.as_deref().unwrap_or_default();
+        assert!(description.contains("Never Gonna Give You Up"));
+        assert!(description.contains("by Rick Astley"));
+        assert!(description.contains("Requested by Thomas"));
+        assert!(description.contains("Duration `3:33`"));
+        assert!(description.contains("100% volume"));
+        let fields = embed.fields.as_deref().unwrap_or_default();
+        let queue = fields
+            .iter()
+            .find(|f| f.name == "Queue")
+            .expect("queue field");
+        assert_eq!(queue.value, "3 tracks queued");
+        let controls = fields
+            .iter()
+            .find(|f| f.name == "Controls")
+            .expect("controls field");
+        for emoji in CONTROL_EMOJIS {
+            assert!(controls.value.contains(emoji), "controls missing {emoji}");
+        }
+    }
+
+    #[test]
+    fn paused_embed_says_paused_and_uses_the_pause_colour() {
+        let view = NowPlayingView {
+            track: track("Song", "Artist", 60_000),
+            paused: true,
+            loading: false,
+            paused_position_ms: Some(12_000),
+            volume_percent: 80,
+            queue_depth: 0,
+        };
+        let embed = build_embed(&view);
+        assert_eq!(embed.title.as_deref(), Some("⏸ Paused"));
+        assert_eq!(embed.color.map(|c| c.into_inner()), Some(0x9E_A9_B4u32));
+        let description = embed.description.as_deref().unwrap_or_default();
+        assert!(description.contains("Paused at `0:12` of `1:00`"));
+        assert!(description.contains("80% volume"));
+        let fields = embed.fields.as_deref().unwrap_or_default();
+        let queue = fields.iter().find(|f| f.name == "Queue").unwrap();
+        assert_eq!(queue.value, "Queue empty");
+    }
+
+    #[test]
+    fn live_stream_has_no_duration_endpoint() {
+        let view = NowPlayingView {
+            track: track("Stream", "Host", 0),
+            paused: false,
+            loading: false,
+            paused_position_ms: None,
+            volume_percent: 100,
+            queue_depth: 1,
+        };
+        let embed = build_embed(&view);
+        let description = embed.description.as_deref().unwrap_or_default();
+        assert!(description.contains("LIVE"));
+        // Singular queue wording.
+        let fields = embed.fields.as_deref().unwrap_or_default();
+        let queue = fields.iter().find(|f| f.name == "Queue").unwrap();
+        assert_eq!(queue.value, "1 track queued");
+    }
+}

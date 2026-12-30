@@ -161,6 +161,13 @@ impl EventHandler for Handler {
         {
             tracing::warn!(%err, "Starboard reaction-add handling failed");
         }
+        // Voice reaction controls: the now-playing message's reactions drive
+        // pause/skip/prev/restart/stop. The handler only routes the reaction to
+        // the guild actor (which owns the voice state); the actor decides
+        // whether this message is its now-playing message.
+        if let Err(err) = voice::handle_reaction_add(self.ctx.as_ref(), &ctx, &event).await {
+            tracing::warn!(%err, "Voice reaction-add handling failed");
+        }
         Ok(())
     }
 
