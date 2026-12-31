@@ -4,15 +4,20 @@
 //! tracks, but the compressed media is resolved separately with the `yt-dlp`
 //! binary. yt-dlp returns a direct `googlevideo.com` URL for an audio-only
 //! format with a real `Content-Length` and byte-range support. Reqwest fetches
-//! the whole track to a temporary file at once, and FFmpeg decodes that file.
-//! This replaces the YouTube Source plugin's `/youtube/stream` proxy, which
-//! could not serve SABR-only formats and cut long bodies short.
+//! the track to a temporary file, and FFmpeg decodes it — either the whole
+//! body up front for a short track, or chunk by chunk as it plays for a long
+//! one. This replaces the YouTube Source plugin's `/youtube/stream` proxy,
+//! which could not serve SABR-only formats and cut long bodies short.
 //!
-//! The media GET always sends `Range: bytes=0-`: googlevideo throttles an
-//! un-ranged request (`200`) to a flat trickle and resets it after a few
-//! minutes, while the same URL with a range is served at full speed as `206`.
-//! Fetching up front (rather than streaming the live response) also means the
-//! body is never backpressured to realtime by the decoder.
+//! Every media GET carries a bounded `Range: bytes=a-b` (always starting at
+//! byte 0 for the first chunk): googlevideo throttles an un-ranged request
+//! (`200`) to a flat trickle and resets it after a few minutes, while a ranged
+//! request is served at full speed as `206`. The total from the `206`
+//! `Content-Range` picks the path: a body within [`STREAM_THRESHOLD_BYTES`] is
+//! downloaded in full before decoding (the simple, seekable File path), and a
+//! longer one is decoded while it downloads ([`ChunkedStream`]), so a long
+//! track starts playing after the first [`STREAM_CHUNK_BYTES`] chunk instead of
+//! after the whole body.
 //!
 //! The binary is run with a literal argument list (never through a shell),
 //! bounded by [`RESOLVE_TIMEOUT`], and spawned in its own process group. The
@@ -30,7 +35,10 @@
 use std::{
     path::{Path, PathBuf},
     process::{ExitStatus, Stdio},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     time::{Duration, SystemTime},
 };
 
@@ -222,11 +230,17 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// slow edge still completes; a stalled upstream fails fast so playback can
 /// retry.
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
-/// The `Range` request header sent with the media GET. An un-ranged GET is
-/// served by googlevideo as a flat ~32 KiB/s trickle that the edge resets
-/// after a couple of minutes, while the same URL with `bytes=0-` is served the
-/// full track at tens of MiB/s as `206 Partial Content`.
-const RANGE_HEADER_VALUE: &str = "bytes=0-";
+/// Size of one bounded `Range` chunk on the streaming path: 2 MiB, roughly
+/// 2.1 minutes of 128 kbps audio. Small enough that the first chunk arrives
+/// quickly (the pre-chunked wait-up-front delay is gone); large enough that
+/// the chunk loop is a handful of GETs per hour of audio.
+pub const STREAM_CHUNK_BYTES: u64 = 2 << 20;
+/// Bodies up to this size (24 MiB, roughly 25 minutes of 128 kbps audio) are
+/// downloaded in full to the temp file before decoding; a longer body is
+/// streamed. The gate is on bytes rather than duration because the response's
+/// `Content-Range` total is what actually decides whether a full download
+/// finishes quickly.
+pub const STREAM_THRESHOLD_BYTES: u64 = 24 * 1024 * 1024;
 /// Maximum number of redirects a media GET may follow. Every hop is
 /// re-validated with [`stream_url_violation`]; a ranged GET of a resolved URL
 /// is answered `206` directly in practice, so this only bounds a misbehaving
@@ -386,30 +400,46 @@ impl YtdlpResolver {
             .map_err(|err| exn::Exn::new(AppError::Media(MediaError::ResolveFailed(err))))
     }
 
-    /// Resolves the stream URL for `video_id` and fetches the whole compressed
-    /// track to a temporary file, returning it for FFmpeg to decode.
+    /// Resolves the stream URL for `video_id` and opens its compressed media as
+    /// a [`MediaSource`]: a complete [`MediaFile`] for a short track, or a
+    /// [`ChunkedStream`] that downloads the body in bounded chunks while FFmpeg
+    /// decodes it for a long one.
     ///
-    /// The GET always carries `Range: bytes=0-` so googlevideo serves the body
-    /// at full speed instead of throttling an un-ranged `200` to a trickle.
-    /// Both `206 Partial Content` and `200 OK` are accepted as success. A body
-    /// that ends early (fewer bytes than the announced length, a read error
-    /// partway through, or a write error) is a fetch failure, not a track: the
-    /// partial temp file is deleted and an error is returned so the caller
-    /// re-resolves and re-fetches instead of playing a truncated file.
     /// The media cache is checked first: a complete cached file for the video
     /// id is returned as a non-deleting [`MediaFile`] without running yt-dlp
-    /// or fetching anything. Every successful fetch is moved into the cache,
-    /// so a second play of the same track is free.
+    /// or fetching anything.
+    ///
+    /// Otherwise the URL is resolved and the FIRST chunk is requested with a
+    /// bounded `Range: bytes=0-<STREAM_CHUNK_BYTES-1>` (a ranged GET is served
+    /// at full speed as `206`, unlike an un-ranged `200` which googlevideo
+    /// throttles to a trickle, and the response announces the body's total
+    /// size in `Content-Range`). Both `206 Partial Content` and `200 OK` are
+    /// accepted as success. The `Content-Range` total and the `206` decide the
+    /// path (see [`should_stream`]):
+    ///
+    /// * a `206` whose total is over [`STREAM_THRESHOLD_BYTES`] (or unknown):
+    ///   the first chunk is kept and returned as a [`ChunkedStream`]; the
+    ///   decoder drains the rest while it plays. The caller bounds the wait
+    ///   with [`MEDIA_OPEN_TIMEOUT`], which therefore still bounds
+    ///   time-to-first-audio.
+    /// * a short body, or a `200` that ignores the range: the body is
+    ///   downloaded to the temp file in full and returned as a [`MediaFile`]
+    ///   (the File path — truncation check, cache promote). A body that ends
+    ///   early, or a read/write error, is a fetch failure exactly as before:
+    ///   the partial temp file is deleted and the caller re-resolves and
+    ///   re-fetches instead of playing a truncated file.
     ///
     /// The returned [`MediaFile`] deletes its temporary file when dropped
-    /// unless it is a cached file (which outlives the playback).
-    pub async fn open_audio_stream(&self, video_id: &str) -> Result<MediaFile> {
+    /// unless it is a cached file (which outlives the playback); a
+    /// [`ChunkedStream`] always owns a temp file that is deleted on drop (or
+    /// promoted into the cache once the whole body arrived).
+    pub async fn open_audio_stream(&self, video_id: &str) -> Result<MediaSource> {
         if let Some(media) = self.cached_media(video_id) {
             info!(
                 video_id = %video_id,
                 "Reusing the cached media file; skipping yt-dlp and the download"
             );
-            return Ok(media);
+            return Ok(MediaSource::File(media));
         }
         let url = self.resolve_audio_url(video_id).await?;
         info!(
@@ -417,12 +447,155 @@ impl YtdlpResolver {
             host = url.host_str().unwrap_or("<missing>"),
             "Resolved the media stream URL with yt-dlp"
         );
+        let response = self
+            .send_range_request(&url, video_id, &chunk_range_header(0, None))
+            .await?;
+        let status = response.status();
+        if !is_success_status(status) {
+            return Err(self.status_error(response, &url, video_id).await);
+        }
+
+        let total = response_total(status, response.headers());
+        if total.is_some_and(|total| exceeds_download_limit(0, total, self.max_download_bytes)) {
+            // Fail before writing anything when the announced length already
+            // crosses the backstop (an honest server announcing a huge body).
+            warn!(
+                video_id = %video_id,
+                expected = ?total,
+                max_bytes = self.max_download_bytes,
+                "The announced media length crosses the byte backstop; not downloading"
+            );
+            return Err(exn::Exn::new(AppError::Media(
+                MediaError::DownloadTooLarge {
+                    mib: limit_mib(self.max_download_bytes),
+                },
+            )));
+        }
+
+        let (media, mut handle) = MediaFile::create(video_id).await?;
+        let mut written: u64 = 0;
+        if should_stream(status, total) {
+            let first = read_bounded_body(
+                response,
+                chunk_len(0, total),
+                video_id,
+                0,
+                self.max_download_bytes,
+            )
+            .await?;
+            if first.is_empty() {
+                return Err(exn::Exn::new(AppError::Media(
+                    MediaError::DownloadTruncated,
+                )));
+            }
+            write_chunk_checked(
+                &mut handle,
+                video_id,
+                &mut written,
+                &first,
+                self.max_download_bytes,
+            )
+            .await?;
+            let stream = Arc::new(ChunkedStream {
+                video_id: video_id.to_string(),
+                resolver: self.clone(),
+                url: Mutex::new(url),
+                total: Mutex::new(total),
+                written: AtomicU64::new(written),
+                first: Mutex::new(Some(first)),
+                finished: AtomicBool::new(false),
+                promoted: AtomicBool::new(false),
+                media,
+                max_download_bytes: self.max_download_bytes,
+            });
+            info!(
+                video_id = %video_id,
+                bytes = written,
+                total,
+                chunk_bytes = STREAM_CHUNK_BYTES,
+                "Streaming the long media track in chunks"
+            );
+            return Ok(MediaSource::Stream(stream));
+        }
+
+        // The File path: drain the first slice, then fetch any remaining
+        // slices from the byte already on disk. A `200` carries the whole body
+        // in this response, so the loop below does not run for it.
+        drain_into_file(
+            response,
+            &mut handle,
+            video_id,
+            &mut written,
+            self.max_download_bytes,
+        )
+        .await?;
+        while is_truncated_download(total, written) {
+            let range = format!("bytes={written}-");
+            let response = self.send_range_request(&url, video_id, &range).await?;
+            let status = response.status();
+            if !is_success_status(status) {
+                return Err(self.status_error(response, &url, video_id).await);
+            }
+            let before = written;
+            drain_into_file(
+                response,
+                &mut handle,
+                video_id,
+                &mut written,
+                self.max_download_bytes,
+            )
+            .await?;
+            if written == before {
+                // No progress: the body ended early; the truncation check
+                // below fails the fetch instead of looping forever.
+                break;
+            }
+        }
+        handle.flush().await.map_err(|err| {
+            warn!(video_id = %video_id, written, error = %err, "Failed to flush the media temp file");
+            exn::Exn::new(AppError::Media(MediaError::TempFile(TempFileError::Flush)))
+        })?;
+        // A body that ended before the announced length is a failed download,
+        // not a finished track. Handing the partial file to the decoder would
+        // play the beginning of the track and then restart it, so fail the
+        // fetch instead; dropping `media` removes the partial file and the
+        // caller re-resolves and re-fetches.
+        if is_truncated_download(total, written) {
+            warn!(
+                video_id = %video_id,
+                written,
+                expected = ?total,
+                "The media download ended early; discarding the truncated file"
+            );
+            return Err(exn::Exn::new(AppError::Media(
+                MediaError::DownloadTruncated,
+            )));
+        }
+        info!(
+            video_id = %video_id,
+            bytes = written,
+            expected = ?total,
+            host = url.host_str().unwrap_or("<missing>"),
+            "Fetched the media stream to a temp file"
+        );
+        Ok(MediaSource::File(self.cache_or_temp(media, video_id)))
+    }
+
+    /// Sends the media GET for `url` with `range`, retrying a `403` (a freshly
+    /// minted `n=`-signed URL is rejected by the edge for a few seconds) with
+    /// the shared backoff.
+    async fn send_range_request(
+        &self,
+        url: &Url,
+        video_id: &str,
+        range: &str,
+    ) -> Result<reqwest::Response> {
         let mut attempt: u32 = 1;
-        let response = loop {
+        loop {
             let response = self
                 .client
                 .get(url.clone())
-                .header(header::RANGE, RANGE_HEADER_VALUE)
+                .header(header::RANGE, range)
                 .send()
                 .await
                 .map_err(|err| {
@@ -449,110 +622,31 @@ impl YtdlpResolver {
                 attempt += 1;
                 continue;
             }
-            break response;
-        };
+            return Ok(response);
+        }
+    }
+
+    /// Builds the user-facing error for a non-success media response, logging
+    /// the status and body tail.
+    async fn status_error(
+        &self,
+        response: reqwest::Response,
+        url: &Url,
+        video_id: &str,
+    ) -> exn::Exn<AppError> {
         let status = response.status();
-        if !is_success_status(status) {
-            let body = response.text().await.unwrap_or_default();
-            warn!(
-                video_id = %video_id,
-                status = status.as_u16(),
-                attempt,
-                has_n_param = has_n_param(&url),
-                body_tail = %tail(&body, BODY_TAIL_CHARS),
-                "The resolved media stream returned an error status"
-            );
-            return Err(exn::Exn::new(AppError::Media(MediaError::HttpStatus {
-                status: status.as_u16(),
-                attempts: attempt,
-            })));
-        }
-
-        let expected_len = expected_body_len(status, response.headers(), response.content_length());
-        if expected_len
-            .is_some_and(|total| exceeds_download_limit(0, total, self.max_download_bytes))
-        {
-            // Fail before writing anything when the announced length already
-            // crosses the backstop (an honest server announcing a huge body).
-            warn!(
-                video_id = %video_id,
-                expected = ?expected_len,
-                max_bytes = self.max_download_bytes,
-                "The announced media length crosses the byte backstop; not downloading"
-            );
-            return Err(exn::Exn::new(AppError::Media(
-                MediaError::DownloadTooLarge {
-                    mib: limit_mib(self.max_download_bytes),
-                },
-            )));
-        }
-
-        let (media, mut handle) = MediaFile::create(video_id).await?;
-        let mut body = response;
-        let mut written: u64 = 0;
-        loop {
-            let chunk = match body.chunk().await {
-                Ok(Some(chunk)) => chunk,
-                Ok(None) => break,
-                Err(err) => {
-                    // Dropping `media` below deletes the partial temp file.
-                    let err = err.without_url();
-                    warn!(
-                        video_id = %video_id,
-                        written,
-                        error = %describe_error(&err),
-                        "The media download failed partway through; discarding the partial file"
-                    );
-                    return Err(exn::Exn::new(AppError::Media(MediaError::DownloadFailed)));
-                }
-            };
-            if exceeds_download_limit(written, chunk.len() as u64, self.max_download_bytes) {
-                // Dropping `media` below deletes the partial temp file.
-                warn!(
-                    video_id = %video_id,
-                    written,
-                    max_bytes = self.max_download_bytes,
-                    "The media download crossed the byte backstop; discarding the partial file"
-                );
-                return Err(exn::Exn::new(AppError::Media(
-                    MediaError::DownloadTooLarge {
-                        mib: limit_mib(self.max_download_bytes),
-                    },
-                )));
-            }
-            written += chunk.len() as u64;
-            handle.write_all(&chunk).await.map_err(|err| {
-                warn!(video_id = %video_id, written, error = %err, "Failed to write the media temp file");
-                exn::Exn::new(AppError::Media(MediaError::TempFile(TempFileError::Write)))
-            })?;
-        }
-        handle.flush().await.map_err(|err| {
-            warn!(video_id = %video_id, written, error = %err, "Failed to flush the media temp file");
-            exn::Exn::new(AppError::Media(MediaError::TempFile(TempFileError::Flush)))
-        })?;
-        // A body that ended before the announced length is a failed download,
-        // not a finished track. Handing the partial file to the decoder would
-        // play the beginning of the track and then restart it, so fail the
-        // fetch instead; dropping `media` removes the partial file and the
-        // caller re-resolves and re-fetches.
-        if is_truncated_download(expected_len, written) {
-            warn!(
-                video_id = %video_id,
-                written,
-                expected = ?expected_len,
-                "The media download ended early; discarding the truncated file"
-            );
-            return Err(exn::Exn::new(AppError::Media(
-                MediaError::DownloadTruncated,
-            )));
-        }
-        info!(
+        let body = response.text().await.unwrap_or_default();
+        warn!(
             video_id = %video_id,
-            bytes = written,
-            expected_len,
-            "Fetched the media stream to a temp file"
+            status = status.as_u16(),
+            has_n_param = has_n_param(url),
+            body_tail = %tail(&body, BODY_TAIL_CHARS),
+            "The resolved media stream returned an error status"
         );
-        Ok(self.cache_or_temp(media, video_id))
+        exn::Exn::new(AppError::Media(MediaError::HttpStatus {
+            status: status.as_u16(),
+            attempts: STREAM_ATTEMPTS,
+        }))
     }
 
     /// A non-deleting [`MediaFile`] for a complete cached file of `video_id`,
@@ -568,7 +662,7 @@ impl YtdlpResolver {
     /// [`MediaFile`] for the cached copy. On any cache write failure the
     /// original temp file is returned unchanged (it still plays, and is
     /// deleted when dropped).
-    fn cache_or_temp(&self, mut media: MediaFile, video_id: &str) -> MediaFile {
+    fn cache_or_temp(&self, media: MediaFile, video_id: &str) -> MediaFile {
         // The cache path is only built for a valid video id, which a download
         // that reached this point already had.
         let Some(dest) = self.cache.path_for(video_id) else {
@@ -834,8 +928,10 @@ impl Drop for TempDirGuard {
 pub struct MediaFile {
     path: PathBuf,
     /// Whether dropping this handle removes the file. `true` for a temp
-    /// download, `false` for a file in the media cache.
-    delete_on_drop: bool,
+    /// download, `false` for a file in the media cache. An atomic because the
+    /// shared [`ChunkedStream`] promotes its temp file to the cache from a
+    /// `&self` method.
+    delete_on_drop: AtomicBool,
 }
 
 impl MediaFile {
@@ -850,15 +946,15 @@ impl MediaFile {
     pub(crate) fn cached(path: PathBuf) -> Self {
         Self {
             path,
-            delete_on_drop: false,
+            delete_on_drop: AtomicBool::new(false),
         }
     }
 
     /// Stops this handle from deleting its file on drop. Called after the
     /// temp file has been moved into the cache: the path no longer names a
     /// temp file, and the cache owns it.
-    fn disarm(&mut self) {
-        self.delete_on_drop = false;
+    fn disarm(&self) {
+        self.delete_on_drop.store(false, Ordering::Relaxed);
     }
 
     /// Builds a `MediaFile` around an existing path, for unit tests that need
@@ -867,7 +963,7 @@ impl MediaFile {
     pub(crate) fn for_test(path: PathBuf) -> Self {
         Self {
             path,
-            delete_on_drop: true,
+            delete_on_drop: AtomicBool::new(true),
         }
     }
 
@@ -898,7 +994,7 @@ impl MediaFile {
         Ok((
             Self {
                 path,
-                delete_on_drop: true,
+                delete_on_drop: AtomicBool::new(true),
             },
             handle,
         ))
@@ -907,10 +1003,540 @@ impl MediaFile {
 
 impl Drop for MediaFile {
     fn drop(&mut self) {
-        if self.delete_on_drop {
+        if self.delete_on_drop.load(Ordering::Relaxed) {
             let _ = std::fs::remove_file(&self.path);
         }
     }
+}
+
+/// Where a playing track's compressed media comes from: a complete temp or
+/// cached file, or a chunked download that is fetched while it plays.
+///
+/// A [`MediaFile`] is a complete, seekable body (the File path: a cache hit, a
+/// short track downloaded up front, or a full download); FFmpeg reads it
+/// directly with `-i <path>`. A [`ChunkedStream`] owns a temp file that is
+/// still being appended to: FFmpeg reads it through `-i pipe:0` with a feeder
+/// task that pulls chunks with bounded `Range` requests. Cache pinning and
+/// cache-entry invalidation apply only to the File variant (a stream is a
+/// per-play temp file that is never a cache entry).
+pub enum MediaSource {
+    /// A complete body on disk (temp file or cache entry).
+    File(MediaFile),
+    /// A long body fetched in chunks while it is decoded.
+    Stream(Arc<ChunkedStream>),
+}
+
+impl MediaSource {
+    /// The temp or cached file backing this source. For a stream this is the
+    /// temp file the chunks are appended to.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::File(media) => media.path(),
+            Self::Stream(stream) => stream.path(),
+        }
+    }
+
+    /// Whether this source is a chunked stream (a temp file still being
+    /// filled) rather than a complete file.
+    #[must_use]
+    pub fn is_stream(&self) -> bool {
+        matches!(self, Self::Stream(_))
+    }
+}
+
+/// A long track's compressed media, downloaded in bounded `Range` chunks and
+/// appended to a temp file while FFmpeg decodes what has arrived.
+///
+/// The first chunk is fetched by [`YtdlpResolver::open_audio_stream`] (so the
+/// prepare wait is one chunk, not the whole body) and handed to
+/// [`Self::next_chunk`] as a buffered piece. Each later call requests the next
+/// chunk starting at the bytes already on disk (`Range: bytes=<written>-<end>`),
+/// appends it to the temp file and returns it for the feeder to write to
+/// FFmpeg's stdin. Backpressure is the stdin pipe: a chunk is only fetched
+/// when the previous one has been accepted by FFmpeg, so at most one chunk is
+/// buffered in memory and the stream stays ahead of realtime as long as chunks
+/// arrive faster than they play.
+///
+/// An expired URL (`403`/`410` mid-track: the `expire=` in the googlevideo URL
+/// is outlived by a long track) re-runs `yt-dlp` once and resumes from
+/// `Range: bytes=<written>-`, so a long track is not cut short by the URL's
+/// lifetime. Any failure is reported as an error for the caller to treat as an
+/// interruption (retry once), not as a track failure.
+///
+/// The struct is shared (`Arc`) between the guild's playback state (which owns
+/// it, so dropping the track deletes the temp file) and the pump's feeder
+/// task, hence interior mutability (`Atomics` and short-lived std mutexes; no
+/// lock is held across an await).
+pub struct ChunkedStream {
+    /// The video id the URL was resolved for (for re-resolving an expired URL
+    /// and the cache key).
+    video_id: String,
+    /// The resolver that fetched the first chunk: its client and cache are
+    /// reused for the remaining chunks and the final cache promotion.
+    resolver: YtdlpResolver,
+    /// The current signed stream URL (replaced in place when it expires).
+    url: Mutex<Url>,
+    /// The body's total size once known (from `Content-Range`); `None` until a
+    /// response announces one.
+    total: Mutex<Option<u64>>,
+    /// How many bytes of the body are on disk in the temp file (the start of
+    /// the next `Range` request).
+    written: AtomicU64,
+    /// The first chunk, already on disk and delivered to FFmpeg by the first
+    /// [`Self::next_chunk`] call.
+    first: Mutex<Option<Vec<u8>>>,
+    /// Whether the stream reached its last byte (no more chunks).
+    finished: AtomicBool,
+    /// Whether the temp file was promoted into the cache.
+    promoted: AtomicBool,
+    /// The temp file the chunks are appended to; deleted on drop unless it was
+    /// promoted into the cache.
+    media: MediaFile,
+    /// The byte backstop (`MEDIA_MAX_DOWNLOAD_BYTES`; `0` disables it),
+    /// applied to the cumulative bytes written.
+    max_download_bytes: u64,
+}
+
+impl ChunkedStream {
+    /// The temp file the chunks are appended to.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        self.media.path()
+    }
+
+    /// How many bytes of the body have been written to the temp file.
+    #[must_use]
+    pub fn written(&self) -> u64 {
+        self.written.load(Ordering::Relaxed)
+    }
+
+    /// The body's total size, once a `Content-Range` announced it.
+    #[must_use]
+    pub fn total(&self) -> Option<u64> {
+        *self
+            .total
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// The next chunk of the compressed body, or `None` once the whole body
+    /// has been delivered. Each returned chunk has already been appended to
+    /// the temp file, so `written` advances with the returned bytes.
+    pub async fn next_chunk(&self) -> Result<Option<Vec<u8>>> {
+        // The first chunk was fetched (and written) by `open_audio_stream`.
+        if let Some(first) = self
+            .first
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            return Ok(Some(first));
+        }
+        if self.finished.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let start = self.written.load(Ordering::Relaxed);
+        if let Some(total) = self.total()
+            && start >= total
+        {
+            self.finish();
+            return Ok(None);
+        }
+        let bytes = self.fetch_chunk(start).await?;
+        if bytes.is_empty() {
+            self.finish();
+            return Ok(None);
+        }
+        let mut handle = OpenOptions::new()
+            .append(true)
+            .open(self.media.path())
+            .await
+            .map_err(|err| {
+                warn!(
+                    video_id = %self.video_id,
+                    written = start,
+                    error = %err,
+                    "Failed to open the media temp file for the next chunk"
+                );
+                exn::Exn::new(AppError::Media(MediaError::TempFile(TempFileError::Write)))
+            })?;
+        handle.write_all(&bytes).await.map_err(|err| {
+            warn!(
+                video_id = %self.video_id,
+                written = start,
+                error = %err,
+                "Failed to write the next media chunk to the temp file"
+            );
+            exn::Exn::new(AppError::Media(MediaError::TempFile(TempFileError::Write)))
+        })?;
+        let written = start.saturating_add(bytes.len() as u64);
+        self.written.store(written, Ordering::Relaxed);
+        // Without a known total the end is a short chunk: the server answered
+        // the final `Range` with fewer bytes than were asked for (or none).
+        let at_end = match self.total() {
+            Some(total) => written >= total,
+            None => (bytes.len() as u64) < chunk_len(start, None),
+        };
+        if at_end {
+            self.finish();
+        }
+        Ok(Some(bytes))
+    }
+
+    /// Marks the stream finished and promotes the temp file into the cache
+    /// when the whole body arrived. A stream that ended early (or was skipped
+    /// or disconnected) keeps its temp file only until the `Arc` drops, which
+    /// deletes it: a partial body must never be cached, since a cache hit is
+    /// returned as a complete file.
+    fn finish(&self) {
+        self.finished.store(true, Ordering::Relaxed);
+        let Some(total) = self.total() else {
+            return;
+        };
+        if self.written() != total {
+            return;
+        }
+        if self.promoted.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let Some(dest) = self.resolver.cache.path_for(&self.video_id) else {
+            return;
+        };
+        if !self.resolver.cache.insert(self.media.path(), &dest) {
+            return;
+        }
+        // The temp file was moved into the cache: disarm its drop guard so
+        // dropping the stream never removes the cached copy.
+        self.media.disarm();
+        let evicted = self.resolver.cache.evict();
+        info!(
+            video_id = %self.video_id,
+            bytes = total,
+            evicted,
+            "Streamed the whole track and moved it into the media cache"
+        );
+    }
+
+    /// Fetches the chunk starting at `start`, returning its bytes (at most
+    /// [`STREAM_CHUNK_BYTES`]). A `403`/`410` re-resolves the stream URL once
+    /// and resumes from `start`; other failures return an error so the feeder
+    /// reports an interruption.
+    async fn fetch_chunk(&self, start: u64) -> Result<Vec<u8>> {
+        let total = self.total();
+        let want = chunk_len(start, total);
+        let mut attempt: u32 = 1;
+        let mut refreshed = false;
+        loop {
+            let url = self
+                .url
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            let response = self
+                .resolver
+                .client
+                .get(url)
+                .header(header::RANGE, chunk_range_header(start, total))
+                .send()
+                .await
+                .map_err(|err| {
+                    let err = err.without_url();
+                    let described = describe_error(&err);
+                    warn!(
+                        video_id = %self.video_id,
+                        start,
+                        error = %described,
+                        "The media chunk request failed"
+                    );
+                    exn::Exn::new(AppError::Media(MediaError::Network(described)))
+                })?;
+            let status = response.status();
+            if is_expired_url_status(status) {
+                if !refreshed {
+                    // The URL's `expire=` passed mid-track: re-resolve and
+                    // resume from the byte already on disk.
+                    refreshed = true;
+                    let fresh = self.resolver.resolve_audio_url(&self.video_id).await?;
+                    *self
+                        .url
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = fresh;
+                    info!(
+                        video_id = %self.video_id,
+                        start,
+                        status = status.as_u16(),
+                        "The media stream URL expired mid-track; re-resolved and resuming"
+                    );
+                    continue;
+                }
+                if attempt < STREAM_ATTEMPTS {
+                    let delay = retry_delay(attempt);
+                    info!(
+                        video_id = %self.video_id,
+                        start,
+                        attempt,
+                        delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
+                        "The media chunk was rejected while the signed URL settles; retrying"
+                    );
+                    tokio::time::sleep(delay).await;
+                    attempt += 1;
+                    continue;
+                }
+            }
+            if !is_success_status(status) {
+                warn!(
+                    video_id = %self.video_id,
+                    start,
+                    status = status.as_u16(),
+                    attempt,
+                    "The media chunk request returned an error status"
+                );
+                return Err(exn::Exn::new(AppError::Media(MediaError::HttpStatus {
+                    status: status.as_u16(),
+                    attempts: attempt,
+                })));
+            }
+            if status != StatusCode::PARTIAL_CONTENT {
+                // Mid-stream, a `200` means the server ignored the range and
+                // is sending the body from byte 0 again: its bytes cannot be
+                // appended at `start`.
+                warn!(
+                    video_id = %self.video_id,
+                    start,
+                    status = status.as_u16(),
+                    "The media chunk request was answered with the whole body; cannot resume mid-stream"
+                );
+                return Err(exn::Exn::new(AppError::Media(MediaError::DownloadFailed)));
+            }
+            // A chunk that announces a total updates the stream's total (the
+            // first response's Content-Range may have carried only `*`).
+            if let Some(announced) = response_total(status, response.headers()) {
+                *self
+                    .total
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(announced);
+            }
+            let mut bytes = Vec::with_capacity(usize::try_from(want).unwrap_or(0));
+            let mut body = response;
+            while (bytes.len() as u64) < want {
+                match body.chunk().await {
+                    Ok(Some(chunk)) => {
+                        let take = chunk
+                            .len()
+                            .min(usize::try_from(want - bytes.len() as u64).unwrap_or(0));
+                        if exceeds_download_limit(
+                            start,
+                            (bytes.len() + take) as u64,
+                            self.max_download_bytes,
+                        ) {
+                            warn!(
+                                video_id = %self.video_id,
+                                start,
+                                max_bytes = self.max_download_bytes,
+                                "The streamed media crossed the byte backstop"
+                            );
+                            return Err(exn::Exn::new(AppError::Media(
+                                MediaError::DownloadTooLarge {
+                                    mib: limit_mib(self.max_download_bytes),
+                                },
+                            )));
+                        }
+                        bytes.extend_from_slice(&chunk[..take]);
+                        if take < chunk.len() {
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(err) => {
+                        let err = err.without_url();
+                        warn!(
+                            video_id = %self.video_id,
+                            start,
+                            error = %describe_error(&err),
+                            "The media chunk download failed partway through"
+                        );
+                        return Err(exn::Exn::new(AppError::Media(MediaError::DownloadFailed)));
+                    }
+                }
+            }
+            return Ok(bytes);
+        }
+    }
+}
+
+/// Whether a body of `total` bytes takes the chunked Stream path rather than
+/// the full-download File path.
+///
+/// Only a `206 Partial Content` can be resumed from a byte offset, so a `200`
+/// (a server that ignores `Range`) always takes the File path: its body is
+/// drained in one go. A `206` streams when its body is known to be longer than
+/// [`STREAM_THRESHOLD_BYTES`] or when its total is unknown (the response only
+/// carried `*`, so the length cannot be judged up front).
+fn should_stream(status: StatusCode, total: Option<u64>) -> bool {
+    if status != StatusCode::PARTIAL_CONTENT {
+        return false;
+    }
+    total.is_none_or(|total| total > STREAM_THRESHOLD_BYTES)
+}
+
+/// How many bytes to request in the next chunk starting at `start`. Clamped to
+/// the body's remaining bytes when the total is known so the final request
+/// never asks past the end.
+fn chunk_len(start: u64, total: Option<u64>) -> u64 {
+    match total {
+        Some(total) => STREAM_CHUNK_BYTES.min(total.saturating_sub(start)),
+        None => STREAM_CHUNK_BYTES,
+    }
+}
+
+/// The bounded `Range` header for the chunk starting at `start`: at most
+/// [`STREAM_CHUNK_BYTES`] bytes, clamped to the last byte when the total is
+/// known.
+fn chunk_range_header(start: u64, total: Option<u64>) -> String {
+    let end = match total {
+        Some(total) => start
+            .saturating_add(STREAM_CHUNK_BYTES - 1)
+            .min(total.saturating_sub(1)),
+        None => start.saturating_add(STREAM_CHUNK_BYTES - 1),
+    };
+    format!("bytes={start}-{end}")
+}
+
+/// Whether a chunk/stream response says the signed URL expired: googlevideo
+/// answers `403` for a settled-but-expired URL and `410 Gone` for one whose
+/// `expire=` has passed.
+fn is_expired_url_status(status: StatusCode) -> bool {
+    status == StatusCode::FORBIDDEN || status == StatusCode::GONE
+}
+
+/// The full body size announced by a media response, when known.
+///
+/// A `206 Partial Content` carries the body's total in `Content-Range: bytes
+/// a-b/total`; a `*` total, a malformed header, or a `200 OK` (which carries
+/// no total at all) is unknown.
+fn response_total(status: StatusCode, headers: &HeaderMap) -> Option<u64> {
+    if status != StatusCode::PARTIAL_CONTENT {
+        return None;
+    }
+    headers
+        .get(header::CONTENT_RANGE)
+        .and_then(|value| value.to_str().ok().and_then(content_range_total))
+        .and_then(|total| known_length(Some(total)))
+}
+
+/// Writes `chunk` to the temp file `handle`, enforcing the cumulative byte
+/// backstop and counting the bytes into `written`.
+async fn write_chunk_checked(
+    handle: &mut File,
+    video_id: &str,
+    written: &mut u64,
+    chunk: &[u8],
+    max_download_bytes: u64,
+) -> Result<()> {
+    if exceeds_download_limit(*written, chunk.len() as u64, max_download_bytes) {
+        warn!(
+            video_id = %video_id,
+            written = *written,
+            max_bytes = max_download_bytes,
+            "The media download crossed the byte backstop; discarding the partial file"
+        );
+        return Err(exn::Exn::new(AppError::Media(
+            MediaError::DownloadTooLarge {
+                mib: limit_mib(max_download_bytes),
+            },
+        )));
+    }
+    *written += chunk.len() as u64;
+    handle.write_all(chunk).await.map_err(|err| {
+        warn!(video_id = %video_id, written = *written, error = %err, "Failed to write the media temp file");
+        exn::Exn::new(AppError::Media(MediaError::TempFile(TempFileError::Write)))
+    })
+}
+
+/// Drains `response`'s body into the temp file `handle`, counting the bytes
+/// into `written` and enforcing the cumulative byte backstop.
+async fn drain_into_file(
+    mut response: reqwest::Response,
+    handle: &mut File,
+    video_id: &str,
+    written: &mut u64,
+    max_download_bytes: u64,
+) -> Result<()> {
+    loop {
+        let chunk = match response.chunk().await {
+            Ok(Some(chunk)) => chunk,
+            Ok(None) => return Ok(()),
+            Err(err) => {
+                // Dropping the caller's `media` deletes the partial temp file.
+                let err = err.without_url();
+                warn!(
+                    video_id = %video_id,
+                    written = *written,
+                    error = %describe_error(&err),
+                    "The media download failed partway through; discarding the partial file"
+                );
+                return Err(exn::Exn::new(AppError::Media(MediaError::DownloadFailed)));
+            }
+        };
+        write_chunk_checked(handle, video_id, written, &chunk, max_download_bytes).await?;
+    }
+}
+
+/// Reads at most `want` bytes of `response`'s body into memory, enforcing the
+/// byte backstop (`written_so_far` is what the temp file already holds). Used
+/// for the first chunk of a streamed body, which is needed in memory both to
+/// write to the temp file and to hand to FFmpeg's feeder.
+async fn read_bounded_body(
+    mut response: reqwest::Response,
+    want: u64,
+    video_id: &str,
+    written_so_far: u64,
+    max_download_bytes: u64,
+) -> Result<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(usize::try_from(want).unwrap_or(0));
+    while (bytes.len() as u64) < want {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                let take = chunk
+                    .len()
+                    .min(usize::try_from(want - bytes.len() as u64).unwrap_or(0));
+                if exceeds_download_limit(
+                    written_so_far,
+                    (bytes.len() + take) as u64,
+                    max_download_bytes,
+                ) {
+                    warn!(
+                        video_id = %video_id,
+                        written = written_so_far,
+                        max_bytes = max_download_bytes,
+                        "The streamed media crossed the byte backstop"
+                    );
+                    return Err(exn::Exn::new(AppError::Media(
+                        MediaError::DownloadTooLarge {
+                            mib: limit_mib(max_download_bytes),
+                        },
+                    )));
+                }
+                bytes.extend_from_slice(&chunk[..take]);
+                if take < chunk.len() {
+                    break;
+                }
+            }
+            Ok(None) => break,
+            Err(err) => {
+                let err = err.without_url();
+                warn!(
+                    video_id = %video_id,
+                    written = written_so_far,
+                    error = %describe_error(&err),
+                    "The media chunk download failed partway through"
+                );
+                return Err(exn::Exn::new(AppError::Media(MediaError::DownloadFailed)));
+            }
+        }
+    }
+    Ok(bytes)
 }
 
 /// A process-unique counter backing temp file names.
@@ -1232,30 +1858,6 @@ fn is_success_status(status: StatusCode) -> bool {
     status == StatusCode::PARTIAL_CONTENT || status == StatusCode::OK
 }
 
-/// The full body size announced by a successful media response.
-///
-/// With `Range: bytes=0-` googlevideo answers `206` with `Content-Range:
-/// bytes 0-<last>/<total>`. reqwest's `content_length()` (hyper's body size
-/// hint) is the length of the body actually delivered, which for a `206` is
-/// only the requested slice — so the `Content-Range` total is preferred
-/// there, and a short slice is still detected as a truncation. A `200` has no
-/// `Content-Range` and uses `content_length()`. Sentinel/absurd sizes are
-/// filtered out with [`known_length`].
-fn expected_body_len(
-    status: StatusCode,
-    headers: &HeaderMap,
-    content_length: Option<u64>,
-) -> Option<u64> {
-    let range_total = headers
-        .get(header::CONTENT_RANGE)
-        .and_then(|value| value.to_str().ok().and_then(content_range_total));
-    let announced = match status {
-        StatusCode::PARTIAL_CONTENT => range_total.or(content_length),
-        _ => content_length,
-    };
-    known_length(announced)
-}
-
 /// Parses the total size from a `Content-Range` header value of the form
 /// `bytes <start>-<end>/<total>` (the unit is case-insensitive, as in RFC 9110).
 /// Returns `None` for an unknown total (`*`) or any value that does not fit
@@ -1452,13 +2054,15 @@ fn tail(text: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        FailureKind, MEDIA_FILE_PREFIX, MEDIA_FILE_SUFFIX, MediaError, MediaFile, RedirectDecision,
-        STREAM_ATTEMPTS, STREAM_RETRY_BASE, YTDLP_BASE_ARGS, YTDLP_UPDATE_ARGS,
+        FailureKind, MEDIA_FILE_PREFIX, MEDIA_FILE_SUFFIX, MediaError, MediaFile, MediaSource,
+        RedirectDecision, STREAM_ATTEMPTS, STREAM_CHUNK_BYTES, STREAM_RETRY_BASE,
+        STREAM_THRESHOLD_BYTES, YTDLP_BASE_ARGS, YTDLP_UPDATE_ARGS, chunk_len, chunk_range_header,
         classify_update_output, content_range_total, describe_error, exceeds_download_limit,
-        exit_code_label, expected_body_len, extractor_failure, has_n_param, is_retryable_status,
-        is_success_status, is_truncated_download, is_valid_video_id, known_length, limit_mib,
-        parse_stream_url, redirect_decision, resolve_args, retry_delay, sweep_stale_media_files_in,
-        tail, unique_media_path, validate_stream_url,
+        exit_code_label, extractor_failure, has_n_param, is_expired_url_status,
+        is_retryable_status, is_success_status, is_truncated_download, is_valid_video_id,
+        known_length, limit_mib, parse_stream_url, redirect_decision, resolve_args, response_total,
+        retry_delay, should_stream, sweep_stale_media_files_in, tail, unique_media_path,
+        validate_stream_url,
     };
     use reqwest::{StatusCode, Url, header::HeaderMap, header::HeaderValue};
 
@@ -1663,56 +2267,127 @@ mod tests {
     }
 
     #[test]
-    fn expected_length_prefers_content_range_for_a_206() {
+    fn response_total_comes_from_the_content_range_total_of_a_206() {
         let mut headers = HeaderMap::new();
         headers.insert(
             reqwest::header::CONTENT_RANGE,
             HeaderValue::from_static("bytes 0-3860218/3860219"),
         );
-        // 206: the Content-Range total wins over the body size hint (which is
-        // only the slice length).
         assert_eq!(
-            expected_body_len(StatusCode::PARTIAL_CONTENT, &headers, Some(3_860_219)),
+            response_total(StatusCode::PARTIAL_CONTENT, &headers),
             Some(3_860_219)
         );
-        assert_eq!(
-            expected_body_len(StatusCode::PARTIAL_CONTENT, &headers, Some(1_000)),
-            Some(3_860_219)
-        );
-        // 206 with a partial slice but a full-size Content-Range: the total is
-        // still what the download must reach.
+        // A bounded chunk slice: the total is still the whole body's size.
         headers.insert(
             reqwest::header::CONTENT_RANGE,
-            HeaderValue::from_static("bytes 0-999/3860219"),
+            HeaderValue::from_static("bytes 0-2097151/3860219"),
         );
         assert_eq!(
-            expected_body_len(StatusCode::PARTIAL_CONTENT, &headers, Some(1_000)),
+            response_total(StatusCode::PARTIAL_CONTENT, &headers),
             Some(3_860_219)
         );
-        // 206 with a Content-Range that carries no total: fall back to the hint.
+        // An unknown total (`*`) or a malformed header is unknown, and a 200
+        // carries no total at all.
         headers.insert(
             reqwest::header::CONTENT_RANGE,
-            HeaderValue::from_static("bytes 0-999/*"),
+            HeaderValue::from_static("bytes 0-2097151/*"),
         );
-        assert_eq!(
-            expected_body_len(StatusCode::PARTIAL_CONTENT, &headers, Some(1_000)),
-            Some(1_000)
-        );
-        // A malformed Content-Range no longer yields a bogus total.
+        assert_eq!(response_total(StatusCode::PARTIAL_CONTENT, &headers), None);
         headers.insert(
             reqwest::header::CONTENT_RANGE,
             HeaderValue::from_static("5/5"),
         );
-        assert_eq!(
-            expected_body_len(StatusCode::PARTIAL_CONTENT, &headers, Some(1_000)),
-            Some(1_000)
+        assert_eq!(response_total(StatusCode::PARTIAL_CONTENT, &headers), None);
+        headers.insert(
+            reqwest::header::CONTENT_RANGE,
+            HeaderValue::from_static("bytes 0-3860218/3860219"),
         );
-        // 200 ignores Content-Range and uses the body hint.
-        assert_eq!(expected_body_len(StatusCode::OK, &headers, None), None);
-        assert_eq!(
-            expected_body_len(StatusCode::OK, &HeaderMap::new(), Some(1_234)),
-            Some(1_234)
+        assert_eq!(response_total(StatusCode::OK, &headers), None);
+        assert_eq!(response_total(StatusCode::OK, &HeaderMap::new()), None);
+        // The i64::MAX sentinel is treated as unknown.
+        headers.insert(
+            reqwest::header::CONTENT_RANGE,
+            HeaderValue::from_static("bytes 0-3860218/9223372036854775807"),
         );
+        assert_eq!(response_total(StatusCode::PARTIAL_CONTENT, &headers), None);
+    }
+
+    #[test]
+    fn chunk_ranges_are_bounded_and_clamped_to_the_last_byte() {
+        // A bounded first chunk: at most STREAM_CHUNK_BYTES from byte 0.
+        assert_eq!(chunk_range_header(0, None), "bytes=0-2097151");
+        assert_eq!(chunk_range_header(0, Some(100_000_000)), "bytes=0-2097151");
+        // The next chunk starts where the previous one ended.
+        assert_eq!(
+            chunk_range_header(STREAM_CHUNK_BYTES, Some(100_000_000)),
+            "bytes=2097152-4194303"
+        );
+        // The final chunk is clamped to the last byte of the body.
+        assert_eq!(
+            chunk_range_header(STREAM_CHUNK_BYTES, Some(STREAM_CHUNK_BYTES + 10)),
+            "bytes=2097152-2097161"
+        );
+        // Lengths track the same clamping.
+        assert_eq!(chunk_len(0, None), STREAM_CHUNK_BYTES);
+        assert_eq!(chunk_len(0, Some(100_000_000)), STREAM_CHUNK_BYTES);
+        assert_eq!(
+            chunk_len(STREAM_CHUNK_BYTES, Some(STREAM_CHUNK_BYTES + 10)),
+            10
+        );
+        assert_eq!(chunk_len(10, Some(10)), 0);
+    }
+
+    #[test]
+    fn stream_path_is_chosen_by_body_size_and_range_support() {
+        // 206 over the threshold: streamed.
+        assert!(should_stream(
+            StatusCode::PARTIAL_CONTENT,
+            Some(STREAM_THRESHOLD_BYTES + 1)
+        ));
+        // 206 at or under the threshold: the File path.
+        assert!(!should_stream(
+            StatusCode::PARTIAL_CONTENT,
+            Some(STREAM_THRESHOLD_BYTES)
+        ));
+        assert!(!should_stream(StatusCode::PARTIAL_CONTENT, Some(1_000)));
+        // 206 with an unknown total: streamed (the length cannot be judged).
+        assert!(should_stream(StatusCode::PARTIAL_CONTENT, None));
+        // A 200 ignores Range, so its body cannot be resumed: File path.
+        assert!(!should_stream(StatusCode::OK, None));
+        assert!(!should_stream(
+            StatusCode::OK,
+            Some(STREAM_THRESHOLD_BYTES * 10)
+        ));
+    }
+
+    #[test]
+    fn an_expired_signed_url_is_403_or_410() {
+        assert!(is_expired_url_status(StatusCode::FORBIDDEN));
+        assert!(is_expired_url_status(StatusCode::GONE));
+        assert!(!is_expired_url_status(StatusCode::OK));
+        assert!(!is_expired_url_status(StatusCode::PARTIAL_CONTENT));
+        assert!(!is_expired_url_status(StatusCode::NOT_FOUND));
+        // The init-time retry remains 403-only (see only_403_is_retried).
+        assert!(!is_retryable_status(StatusCode::GONE));
+    }
+
+    #[test]
+    fn media_source_file_and_stream_variants_report_their_kind_and_path() {
+        let dir = std::env::temp_dir().join(format!(
+            "piebot-media-source-test-{}-{}",
+            std::process::id(),
+            super::MEDIA_FILE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("test dir");
+        let file = MediaFile::for_test(dir.join("media.bin"));
+        let path = file.path().to_path_buf();
+        let source = MediaSource::File(file);
+        assert!(!source.is_stream());
+        assert_eq!(source.path(), path.as_path());
+        // Dropping the File variant deletes its temp file.
+        drop(source);
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1925,7 +2600,7 @@ mod tests {
         assert!(!temp_path.exists(), "a temp file is deleted on drop");
         // Disarming a temp handle (after its file moved into the cache) stops
         // the delete too.
-        let mut disarmed = MediaFile::for_test(cached_path.clone());
+        let disarmed = MediaFile::for_test(cached_path.clone());
         disarmed.disarm();
         drop(disarmed);
         assert!(cached_path.exists(), "an armed-off handle deletes nothing");

@@ -1,8 +1,15 @@
 //! FFmpeg decoder for the compressed media downloaded from the googlevideo
 //! stream URL that yt-dlp resolves for a YouTube video.
 //!
-//! The download is complete and verified before decoding starts, so FFmpeg is
-//! handed the temp file directly (`-i <path>`) and there is no stdin feeder.
+//! A complete media file (a cache hit, a short track, or a full download) is
+//! handed to FFmpeg directly with `-i <path>`. A long track is a
+//! [`ChunkedStream`]: FFmpeg reads it with `-i pipe:0` while a feeder task
+//! pulls bounded `Range` chunks and writes them to FFmpeg's stdin. The stdin
+//! pipe's backpressure is what keeps the stream seamless: as long as chunks
+//! arrive faster than realtime the pipe never runs dry and there is no gap,
+//! and a paused pump that stops reading stdout makes FFmpeg block, which stops
+//! the feeder from prefetching too far ahead.
+//!
 //! Decoded s16le PCM is read from stdout and complete 20 ms stereo frames are
 //! handed to the LiveKit native source; neither the media file nor the decoded
 //! track is buffered in full memory.
@@ -28,11 +35,13 @@ use std::{
 
 use livekit::webrtc::{audio_frame::AudioFrame, audio_source::native::NativeAudioSource};
 use tokio::{
-    io::AsyncReadExt,
-    process::{Child, ChildStderr, Command},
+    io::{AsyncReadExt, AsyncWriteExt},
+    process::{Child, ChildStderr, ChildStdin, Command},
     task::JoinHandle,
 };
 use tracing::{debug, warn};
+
+use super::ytdlp::ChunkedStream;
 
 pub(crate) const SAMPLE_RATE: u32 = 48_000;
 pub(crate) const NUM_CHANNELS: u32 = 2;
@@ -324,6 +333,282 @@ pub(crate) async fn pump_response(
     }
 }
 
+/// How the chunk feeder ended. `Complete` means the whole streamed body
+/// reached FFmpeg and its stdin was closed; `Interrupted` means the stream
+/// stopped early (a chunk request failed, the URL could not be refreshed, or
+/// the byte backstop was crossed), which is an interruption rather than a
+/// finished track.
+enum FeedOutcome {
+    Complete,
+    Interrupted(String),
+}
+
+/// Aborts the chunk feeder when the pump returns or is cancelled (skip/stop/
+/// leave/restart), so the feeder's FFmpeg stdin handle drops and FFmpeg sees
+/// EOF; the child is killed by its `kill_on_drop` and the pump's teardown.
+struct AbortOnDrop<T> {
+    handle: Option<JoinHandle<T>>,
+}
+
+impl<T> AbortOnDrop<T> {
+    fn new(handle: JoinHandle<T>) -> Self {
+        Self {
+            handle: Some(handle),
+        }
+    }
+
+    /// The feeder's join handle for a bounded wait. The wrapper keeps owning
+    /// the handle so a timed-out wait can still abort the task.
+    fn handle(&mut self) -> &mut JoinHandle<T> {
+        self.handle.as_mut().expect("feeder join handle is present")
+    }
+
+    /// Aborts the feeder task; its FFmpeg stdin pipe is dropped, so FFmpeg
+    /// sees EOF on stdin.
+    fn abort(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+        }
+    }
+}
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.abort();
+    }
+}
+
+/// Decodes a chunked stream (`-i pipe:0`) to LiveKit PCM frames while a
+/// feeder task writes the body's chunks to FFmpeg's stdin.
+///
+/// The stream is shared (`Arc`) with the guild's playback state, which owns
+/// the temp file: this call only reads from it. The feeder pulls one chunk at
+/// a time and blocks on the stdin write, so chunks arrive as fast as FFmpeg
+/// consumes them and the pipe never runs dry while chunks arrive faster than
+/// realtime — the track plays seamlessly across chunk boundaries. The seek for
+/// a non-zero `spec.offset_ms` is output-side (after `-i`), since a pipe cannot
+/// be seeked.
+///
+/// Every wait is bounded and the child is torn down deterministically exactly
+/// as in [`pump_response`]. A feeder failure or interruption takes precedence
+/// over FFmpeg's exit status: FFmpeg exits `0` with a "partial file" warning
+/// when its stdin closes early, so the status alone cannot tell a truncated
+/// stream from a finished one.
+pub(crate) async fn pump_stream(
+    stream: Arc<ChunkedStream>,
+    source: NativeAudioSource,
+    spec: PlaybackSpec,
+    control: Arc<PlaybackControl>,
+) -> Result<PumpOutcome, String> {
+    let mut child = spawn_ffmpeg_stream(spec)?;
+    let stderr = child
+        .stderr
+        .take()
+        .map(StderrTail::spawn)
+        .ok_or_else(|| "FFmpeg stderr pipe was not created".to_string())?;
+    let ffmpeg_stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "FFmpeg stdin pipe was not created".to_string())?;
+
+    // Feed the stream in the background so FFmpeg's stdout is drained at the
+    // same time (awaiting the whole body first would deadlock once stdout
+    // fills). Writing each chunk keeps the previous one applied before the
+    // next request, so at most one chunk is buffered in memory.
+    let feeder = tokio::spawn(feed_chunks(stream, ffmpeg_stdin));
+    let mut feeder = AbortOnDrop::new(feeder);
+
+    let result = run_pump_with_feeder(&mut child, &source, &control, &mut feeder).await;
+
+    // Deterministic teardown on every path: the happy path already reaped the
+    // child in `run_pump_with_feeder`, everything else (a timeout, an error, a
+    // closed LiveKit source) kills and waits here instead of relying on
+    // `kill_on_drop` alone.
+    if !matches!(child.try_wait(), Ok(Some(_))) {
+        let _ = child.kill().await;
+    }
+
+    // The stderr pipe reaches EOF now that the child is gone; use the tail to
+    // explain a failure.
+    let tail = stderr.finish().await;
+    match result {
+        Ok(outcome) => Ok(outcome),
+        Err(err) => Err(with_stderr_tail(err, &tail)),
+    }
+}
+
+/// The chunk feeder: pulls chunks from `stream` and writes each to FFmpeg's
+/// stdin, closing stdin once the body is complete so FFmpeg sees EOF and
+/// finishes the track.
+async fn feed_chunks(stream: Arc<ChunkedStream>, mut stdin: ChildStdin) -> FeedOutcome {
+    loop {
+        match stream.next_chunk().await {
+            Ok(Some(chunk)) => {
+                if let Err(err) = stdin.write_all(&chunk).await {
+                    // FFmpeg closed its stdin (it stopped consuming): the pump
+                    // will report whatever the decode did.
+                    return FeedOutcome::Interrupted(format!(
+                        "Failed to feed media to FFmpeg: {err}"
+                    ));
+                }
+            }
+            Ok(None) => break,
+            Err(err) => {
+                // A chunk failure interrupts the track (the session retries
+                // once) rather than failing it outright.
+                return FeedOutcome::Interrupted(format!("{err}"));
+            }
+        }
+    }
+    if let Err(err) = stdin.shutdown().await {
+        return FeedOutcome::Interrupted(format!("Failed to close FFmpeg stdin: {err}"));
+    }
+    FeedOutcome::Complete
+}
+
+/// The pump proper for a streamed body: identical stdout/frame handling to
+/// [`run_pump`], plus the feeder outcome which takes precedence over FFmpeg's
+/// exit status.
+async fn run_pump_with_feeder(
+    child: &mut Child,
+    source: &NativeAudioSource,
+    control: &PlaybackControl,
+    feeder: &mut AbortOnDrop<FeedOutcome>,
+) -> Result<PumpOutcome, String> {
+    let mut ffmpeg_stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "FFmpeg stdout pipe was not created".to_string())?;
+
+    let mut read_buffer = [0u8; READ_BUFFER_BYTES];
+    let mut pending = Vec::with_capacity(FRAME_BYTES * 2);
+    let stop = loop {
+        // While paused, publish silence from the same source instead of
+        // reading: FFmpeg's stdout pipe fills and blocks, which stops it
+        // consuming stdin, which stops the feeder prefetching ahead.
+        while control.is_paused() {
+            if !publish_pause_frame(source).await {
+                return Ok(PumpOutcome::SourceClosed);
+            }
+        }
+
+        let read = match tokio::time::timeout(
+            READ_INACTIVITY_TIMEOUT,
+            ffmpeg_stdout.read(&mut read_buffer),
+        )
+        .await
+        {
+            Ok(Ok(read)) => read,
+            Ok(Err(err)) => {
+                break DecodeStop::Error(format!("Failed to read decoded FFmpeg audio: {err}"));
+            }
+            Err(_) => {
+                break DecodeStop::Outcome(PumpOutcome::Interrupted(format!(
+                    "FFmpeg produced no decoded audio for {} seconds",
+                    READ_INACTIVITY_TIMEOUT.as_secs()
+                )));
+            }
+        };
+
+        if read == 0 {
+            break DecodeStop::Eof;
+        }
+
+        pending.extend_from_slice(&read_buffer[..read]);
+        let mut consumed = 0;
+        let mut source_closed = false;
+        while pending.len() - consumed >= FRAME_BYTES {
+            while control.is_paused() {
+                if !publish_pause_frame(source).await {
+                    source_closed = true;
+                    break;
+                }
+            }
+            if source_closed {
+                break;
+            }
+            let frame = &pending[consumed..consumed + FRAME_BYTES];
+            if !capture_pcm(source, frame, control).await {
+                source_closed = true;
+                break;
+            }
+            consumed += FRAME_BYTES;
+        }
+        if consumed > 0 {
+            pending.drain(..consumed);
+        }
+        if source_closed {
+            break DecodeStop::Outcome(PumpOutcome::SourceClosed);
+        }
+    };
+
+    // The final packet may not fill a complete 20 ms frame; hold it back until
+    // the feeder and exit status settled, so an interrupted stream is not
+    // followed by a fragment of audio.
+    let tail_frame = match stop {
+        DecodeStop::Eof => {
+            if pending.is_empty() {
+                None
+            } else {
+                let mut final_frame = vec![0u8; FRAME_BYTES];
+                final_frame[..pending.len()].copy_from_slice(&pending);
+                Some(final_frame)
+            }
+        }
+        DecodeStop::Outcome(outcome) => return Ok(outcome),
+        DecodeStop::Error(err) => return Err(err),
+    };
+
+    // stdout has reached EOF, so FFmpeg has closed its output. The feeder may
+    // still be finishing: bound that wait so a stream that never ends cannot
+    // keep the pump alive forever (the track would never report finished).
+    let feed_outcome = match tokio::time::timeout(SETTLE_TIMEOUT, feeder.handle()).await {
+        Ok(joined) => joined.map_err(|err| format!("Media chunk feeder task failed: {err}"))?,
+        Err(_) => {
+            feeder.abort();
+            return Ok(PumpOutcome::Interrupted(format!(
+                "The media stream did not finish within {} seconds of FFmpeg closing its output",
+                SETTLE_TIMEOUT.as_secs()
+            )));
+        }
+    };
+
+    // Collect the exit status within a bound, so a decoder that never exits
+    // cannot keep the pump alive forever.
+    let status = match tokio::time::timeout(SETTLE_TIMEOUT, child.wait()).await {
+        Ok(Ok(status)) => status,
+        Ok(Err(err)) => return Err(format!("Failed to wait for FFmpeg: {err}")),
+        Err(_) => {
+            let _ = child.kill().await;
+            return Err(format!(
+                "FFmpeg did not exit within {} seconds of closing its output",
+                SETTLE_TIMEOUT.as_secs()
+            ));
+        }
+    };
+
+    // An interrupted stream takes precedence over FFmpeg's exit status: when
+    // stdin closes early FFmpeg logs "partial file" and still exits 0, so the
+    // status alone cannot tell a truncated track from a finished one.
+    if let FeedOutcome::Interrupted(reason) = feed_outcome {
+        return Ok(PumpOutcome::Interrupted(reason));
+    }
+    if !status.success() {
+        return Err(format!("FFmpeg exited with status {status}"));
+    }
+
+    // The stream finished cleanly: flush the zero-padded final frame so the
+    // final decoded samples still reach LiveKit.
+    if let Some(final_frame) = tail_frame
+        && !capture_pcm(source, &final_frame, control).await
+    {
+        return Ok(PumpOutcome::SourceClosed);
+    }
+
+    debug!("FFmpeg stream reached EOF");
+    Ok(PumpOutcome::TrackFinished)
+}
+
 /// The pump proper; [`pump_response`] owns FFmpeg's lifetime around it.
 async fn run_pump(
     child: &mut Child,
@@ -505,6 +790,60 @@ fn spawn_ffmpeg(path: &Path, spec: PlaybackSpec) -> Result<Child, String> {
         .map_err(|err| format!("Failed to start FFmpeg (is it installed?): {err}"))
 }
 
+/// Builds the FFmpeg argument list for a streamed body read from stdin.
+///
+/// The media arrives on `pipe:0`, which cannot be seeked, so `-ss` (a
+/// non-zero resume offset) is an OUTPUT option placed after `-i`: it discards
+/// decoded audio up to the offset instead of seeking in the pipe. Volume
+/// stays a per-sample publish-time gain ([`scale_samples`]) here too.
+fn ffmpeg_stream_args(spec: PlaybackSpec) -> Vec<String> {
+    let mut args: Vec<String> = [
+        "-hide_banner",
+        "-nostats",
+        "-loglevel",
+        "warning",
+        "-i",
+        "pipe:0",
+    ]
+    .iter()
+    .map(|arg| (*arg).to_string())
+    .collect();
+    if spec.offset_ms > 0 {
+        args.push("-ss".to_string());
+        args.push(spec.seek_arg());
+    }
+    args.extend(
+        [
+            "-map",
+            "0:a:0",
+            "-vn",
+            "-ac",
+            "2",
+            "-ar",
+            "48000",
+            "-c:a",
+            "pcm_s16le",
+            "-f",
+            "s16le",
+            "pipe:1",
+        ]
+        .iter()
+        .map(|arg| (*arg).to_string()),
+    );
+    args
+}
+
+fn spawn_ffmpeg_stream(spec: PlaybackSpec) -> Result<Child, String> {
+    Command::new("ffmpeg")
+        .args(ffmpeg_stream_args(spec))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|err| format!("Failed to start FFmpeg (is it installed?): {err}"))
+}
+
 /// Scales one s16 sample by `volume_percent` (percent), saturating at the i16
 /// range so loud gain cannot wrap around.
 fn scale_sample(sample: i16, volume_percent: u8) -> i16 {
@@ -569,7 +908,8 @@ mod tests {
     use super::{
         DEFAULT_VOLUME_PERCENT, FRAME_BYTES, FRAME_MS, FRAME_SAMPLES, MAX_VOLUME_PERCENT,
         NUM_CHANNELS, PlaybackControl, PlaybackProgress, PlaybackSpec, SAMPLE_RATE,
-        STDERR_TAIL_BYTES, ffmpeg_args, push_tail, scale_sample, scale_samples, with_stderr_tail,
+        STDERR_TAIL_BYTES, ffmpeg_args, ffmpeg_stream_args, push_tail, scale_sample, scale_samples,
+        with_stderr_tail,
     };
     use std::{collections::VecDeque, path::Path};
 
@@ -727,5 +1067,27 @@ mod tests {
             with_stderr_tail("boom".to_string(), "Invalid data"),
             "boom; FFmpeg stderr: Invalid data"
         );
+    }
+
+    #[test]
+    fn stream_args_read_stdin_and_place_the_seek_after_the_input() {
+        // No offset: media comes from stdin, no seek, volume stays a
+        // publish-time gain.
+        let args = ffmpeg_stream_args(PlaybackSpec::default());
+        let input = args.iter().position(|a| a == "-i").expect("-i");
+        assert_eq!(args.get(input + 1).map(String::as_str), Some("pipe:0"));
+        assert!(!args.iter().any(|a| a == "-ss"));
+        assert!(!args.iter().any(|a| a == "-af"));
+        assert_eq!(args.last().map(String::as_str), Some("pipe:1"));
+
+        // A resume offset on a pipe cannot be sought before `-i`: `-ss` is an
+        // output-side option placed after the input.
+        let spec = PlaybackSpec { offset_ms: 83_045 };
+        let args = ffmpeg_stream_args(spec);
+        let input = args.iter().position(|a| a == "-i").expect("input");
+        assert_eq!(args.get(input + 1).map(String::as_str), Some("pipe:0"));
+        let seek = args.iter().position(|a| a == "-ss").expect("seek");
+        assert!(seek > input, "the stream seek must be output-side");
+        assert_eq!(args.get(seek + 1).map(String::as_str), Some("83.045"));
     }
 }

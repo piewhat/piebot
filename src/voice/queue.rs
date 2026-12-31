@@ -17,18 +17,20 @@ pub const MAX_PENDING: usize = 500;
 /// The most tracks taken from one playlist load result; the rest are dropped
 /// rather than silently ballooning a single `!play` into hundreds of tracks.
 pub const MAX_PLAYLIST_TRACKS: usize = 100;
-/// The longest track (in milliseconds) a load result may queue: 3 hours.
+/// The longest known track (in milliseconds) a load result may queue: 24 hours.
 ///
-/// The media path downloads the whole track to disk and decodes it with FFmpeg
-/// before playback, so there is a practical ceiling even though the old 200 MiB
-/// download cap is gone. Three hours is deliberately generous — it fits album
-/// mixes, live sets and full DJ sets — while still rejecting the multi-hour
-/// "10 hours of rain" uploads that a search can surface. Tracks whose reported
-/// duration exceeds this are dropped at decode time and counted on
-/// [`DecodedTracks::skipped_too_long`] so the reply can say so. A reported
-/// duration that is really the unknown-duration sentinel is not "too long" —
-/// see [`UNKNOWN_DURATION_THRESHOLD_MS`].
-pub const MAX_TRACK_DURATION_MS: u64 = 3 * 60 * 60 * 1000;
+/// Long tracks are no longer downloaded in full before they play: a body over
+/// [`crate::voice::ytdlp::STREAM_THRESHOLD_BYTES`] is streamed in chunks while
+/// it decodes, so the "must download the whole thing first" ceiling this gate
+/// used to guard is gone. What remains is a sanity bound on *known* durations:
+/// a day-long upload is absurd enough that a reported length past this is
+/// almost certainly bogus metadata, and the byte backstop
+/// (`MEDIA_MAX_DOWNLOAD_BYTES`, 2 GiB ≈ 37 h of 128 kbps audio) still caps the
+/// download itself. Tracks whose reported duration exceeds this are dropped at
+/// decode time and counted on [`DecodedTracks::skipped_too_long`] so the reply
+/// can say so. A reported duration that is really the unknown-duration
+/// sentinel is not "too long" — see [`UNKNOWN_DURATION_THRESHOLD_MS`].
+pub const MAX_TRACK_DURATION_MS: u64 = 24 * 60 * 60 * 1000;
 /// A reported duration at or above this is Lavaplayer's "duration unknown"
 /// sentinel, not a real length.
 ///
@@ -966,14 +968,14 @@ mod tests {
 
     #[test]
     fn decode_rejects_a_track_over_the_duration_limit() {
-        let too_long = track_json("long1", "Ten Hours", "Uploader", MAX_TRACK_DURATION_MS + 1);
+        let too_long = track_json("long1", "Ten Days", "Uploader", MAX_TRACK_DURATION_MS + 1);
         let message = decode_load_result(result(single_result(too_long)))
             .expect_err("a track over the limit is an error");
         assert!(
-            message.contains("longer than 3:00:00"),
+            message.contains("longer than 24:00:00"),
             "message was: {message}"
         );
-        assert!(message.contains("Ten Hours"), "message was: {message}");
+        assert!(message.contains("Ten Days"), "message was: {message}");
     }
 
     #[test]
@@ -1075,7 +1077,7 @@ mod tests {
         long["info"]["length"] = serde_json::json!(MAX_TRACK_DURATION_MS + 1);
         let decoded = decode_load_result(result(single_result(long.clone())))
             .expect_err("a too-long spotify track is an error");
-        assert!(decoded.contains("3:00:00"), "message was: {decoded}");
+        assert!(decoded.contains("24:00:00"), "message was: {decoded}");
         // A too-long Spotify candidate is dropped from a playlist but the
         // short candidate is still queued.
         let value = serde_json::json!({

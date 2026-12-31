@@ -76,7 +76,7 @@ use crate::{
             format_duration, is_supported_source,
         },
         resolve::{ResolveCache, resolve_spotify_ids},
-        ytdlp::{MediaCache, MediaError, MediaFile, YtdlpResolver},
+        ytdlp::{ChunkedStream, MediaCache, MediaError, MediaSource, YtdlpResolver},
     },
 };
 
@@ -368,7 +368,7 @@ enum GuildCommand {
         /// The generation the prepare was spawned for.
         generation: u64,
         /// The fetched media, or why the fetch failed.
-        result: Result<MediaFile>,
+        result: Result<MediaSource>,
     },
     /// A lookup task finished resolving a `!play` query through Lavalink and
     /// mirroring its Spotify tracks to YouTube. `generation` discards a result
@@ -893,8 +893,12 @@ struct Preparing {
     /// The track being prepared.
     track: QueuedTrack,
     /// Where in the track the decode starts (0 for a fresh start, the current
-    /// position for a retry whose media file disappeared).
+    /// position for a retry whose media file disappeared or whose stream was
+    /// interrupted).
     spec: PlaybackSpec,
+    /// Whether this prepare is the retry of an interrupted track (carried into
+    /// the new [`ActiveTrack`] so a second interruption advances the queue).
+    retried: bool,
     /// Aborted by `!skip`, `!stop`, `!leave`, or a newer start.
     abort: AbortHandle,
 }
@@ -944,8 +948,9 @@ struct ActiveTrack {
     generation: u64,
     /// The track being played.
     track: QueuedTrack,
-    /// The downloaded temp file, kept across pause/resume/volume/restart.
-    media: MediaFile,
+    /// The downloaded temp file (or the chunked stream's temp file), kept
+    /// across pause/resume/volume; a File is also kept across restart.
+    media: MediaSource,
     /// Pause flag, volume, and position shared with the pump task.
     control: Arc<PlaybackControl>,
     /// The running decode task; aborted when the track is replaced or stopped.
@@ -1332,12 +1337,14 @@ impl GuildState {
 
     /// The media path of the current started track (playing or paused) when
     /// it has a live decoder, for cache pinning/invalidation. `None` while
-    /// idle or still preparing.
+    /// idle or still preparing, and for a chunked stream (a per-play temp file,
+    /// never a cache entry).
     fn track_media_path(&self) -> Option<std::path::PathBuf> {
         match &self.playback {
-            Playback::Playing(active) | Playback::Paused(active) => {
-                Some(active.media.path().to_path_buf())
-            }
+            Playback::Playing(active) | Playback::Paused(active) => match &active.media {
+                MediaSource::File(file) => Some(file.path().to_path_buf()),
+                MediaSource::Stream(_) => None,
+            },
             Playback::Idle | Playback::Preparing(_) => None,
         }
     }
@@ -2734,8 +2741,24 @@ impl GuildActor {
                 )
             }
             Playback::Playing(active) | Playback::Paused(active) => {
-                // Re-decode the same file from 0:00, keeping the file and the
-                // current volume; the pump is replaced in place.
+                // A streamed track cannot be rewound in place: its temp file is
+                // only a prefix of the body. Drop it and re-prepare from byte 0
+                // (a fresh stream and temp file), which is the simple correct
+                // restart for a stream.
+                if let MediaSource::Stream(_) = &active.media {
+                    let track = active.track.clone();
+                    active.pump.abort();
+                    drop(active);
+                    self.launch_prepare(track.clone(), self.state.current_spec(0));
+                    return format!(
+                        "Restarting **{}** by {} from the beginning.",
+                        escape_markdown(&track.title),
+                        escape_markdown(&track.author)
+                    );
+                }
+                // A complete file: re-decode the same file from 0:00, keeping
+                // the file and the current volume; the pump is replaced in
+                // place.
                 let Some(source) = self.state.session.as_ref().map(|s| s.source.clone()) else {
                     self.state.playback = if was_paused {
                         Playback::Paused(active)
@@ -2953,6 +2976,20 @@ impl GuildActor {
     /// is not part of the spec: it is applied to the decoded samples at publish
     /// time, so a volume change never re-prepares a track.
     fn launch_prepare(&mut self, track: QueuedTrack, spec: PlaybackSpec) {
+        self.launch_prepare_inner(track, spec, false);
+    }
+
+    /// Re-prepares a track whose chunked stream was interrupted: the fresh
+    /// `ActiveTrack` is marked retried, so a second interruption advances the
+    /// queue instead of looping.
+    fn launch_prepare_retry(&mut self, track: QueuedTrack, spec: PlaybackSpec) {
+        self.launch_prepare_inner(track, spec, true);
+    }
+
+    /// The shared body of [`Self::launch_prepare`] and
+    /// [`Self::launch_prepare_retry`]; `retried` becomes
+    /// [`Preparing::retried`].
+    fn launch_prepare_inner(&mut self, track: QueuedTrack, spec: PlaybackSpec, retried: bool) {
         if let Some(session) = self.state.session.as_mut() {
             session.pump.abort();
             session.source.clear_buffer();
@@ -2979,6 +3016,7 @@ impl GuildActor {
             generation,
             track,
             spec,
+            retried,
             abort: handle.abort_handle(),
         });
     }
@@ -2986,7 +3024,7 @@ impl GuildActor {
     /// Handles the result of a prepare task. A result whose generation is stale
     /// (the prepare was cancelled or replaced) is discarded, as is a result
     /// that arrived while another prepare is in flight.
-    fn handle_prepared(&mut self, generation: u64, result: Result<MediaFile>) {
+    fn handle_prepared(&mut self, generation: u64, result: Result<MediaSource>) {
         let Playback::Preparing(preparing) = &self.state.playback else {
             debug!(
                 guild = %self.guild_id,
@@ -3008,6 +3046,7 @@ impl GuildActor {
         };
         let track = preparing.track;
         let spec = preparing.spec;
+        let retried = preparing.retried;
 
         // The session may have been torn down while the media was fetched.
         if !self.state.is_live() {
@@ -3024,24 +3063,44 @@ impl GuildActor {
                 let Some(session) = self.state.session.as_mut() else {
                     return;
                 };
-                let pump = spawn_music_pump(
-                    session.source.clone(),
-                    self.guild_id,
-                    generation,
-                    track.clone(),
-                    media.path().to_path_buf(),
-                    spec,
-                    Arc::clone(&control),
-                    self.tx.clone(),
-                );
+                let pump = match &media {
+                    // A complete file is decoded straight from disk.
+                    MediaSource::File(file) => spawn_music_pump(
+                        session.source.clone(),
+                        self.guild_id,
+                        generation,
+                        track.clone(),
+                        file.path().to_path_buf(),
+                        spec,
+                        Arc::clone(&control),
+                        self.tx.clone(),
+                    ),
+                    // A long track is fed to FFmpeg's stdin in chunks as it
+                    // plays. Only a File is a cache entry, so only a File is
+                    // pinned below.
+                    MediaSource::Stream(stream) => spawn_stream_pump(
+                        session.source.clone(),
+                        self.guild_id,
+                        generation,
+                        track.clone(),
+                        Arc::clone(stream),
+                        spec,
+                        Arc::clone(&control),
+                        self.tx.clone(),
+                    ),
+                };
                 // The music pump is now the only publisher: stop the silence
                 // pump that covered the prepare gap (two pumps would race for
                 // the same source).
                 session.pump.abort();
                 // Protect the file being decoded from cache eviction (a long
                 // track outlives the eviction grace window, and `!restart`
-                // re-opens it). The pin is released by `clear_playback`.
-                self.state.pin_media(media.path());
+                // re-opens it). A stream is a per-play temp file and never a
+                // cache entry, so it has nothing to pin. The pin is released
+                // by `clear_playback`.
+                if let MediaSource::File(file) = &media {
+                    self.state.pin_media(file.path());
+                }
                 self.state.cache_retry_used = false;
                 self.state.playback = Playback::Playing(ActiveTrack {
                     generation,
@@ -3049,7 +3108,7 @@ impl GuildActor {
                     media,
                     control,
                     pump,
-                    retried: false,
+                    retried,
                 });
                 self.state.reset_start_failures();
                 info!(
@@ -3197,6 +3256,10 @@ impl GuildActor {
             ),
             Playback::Idle | Playback::Preparing(_) => return,
         };
+        let is_stream = match &self.state.playback {
+            Playback::Playing(active) | Playback::Paused(active) => active.media.is_stream(),
+            Playback::Idle | Playback::Preparing(_) => return,
+        };
         if self.state.playback.generation() != Some(generation) {
             return;
         }
@@ -3229,6 +3292,18 @@ impl GuildActor {
             self.state.clear_playback();
             return;
         };
+        if is_stream {
+            // A streamed track's temp file is only a prefix of the body, so it
+            // cannot be re-decoded from an offset. Retry once by dropping the
+            // stream and re-preparing from the current position (a fresh stream
+            // from byte 0 decoded with an output-side `-ss <position>`). The
+            // retried flag is carried into the new prepare so a second
+            // interruption advances the queue.
+            self.state.clear_playback();
+            let spec = self.state.current_spec(offset_ms);
+            self.launch_prepare_retry(track, spec);
+            return;
+        }
         if !media_path.exists() {
             // The temp file is gone (e.g. swept): fetch the media again from
             // the current position. The old track is dropped (its file is
@@ -3847,6 +3922,104 @@ async fn silence_pump(source: NativeAudioSource) {
     }
 }
 
+/// Spawns the decode task for a chunked stream: FFmpeg reads the body from
+/// stdin while the feeder task pulls chunks, publishes through `source`, and
+/// reports its outcome to the guild actor. The stream (and its temp file) is
+/// owned by the actor's [`ActiveTrack`] through a shared `Arc`, not by this
+/// task, so pause/resume/volume keep it alive and a skip/stop drops it.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the pump's inputs are all distinct"
+)]
+fn spawn_stream_pump(
+    source: NativeAudioSource,
+    guild_id: Id<GuildMarker>,
+    generation: u64,
+    track: QueuedTrack,
+    stream: Arc<ChunkedStream>,
+    spec: PlaybackSpec,
+    control: Arc<PlaybackControl>,
+    tx: mpsc::UnboundedSender<GuildCommand>,
+) -> AbortHandle {
+    let handle = tokio::spawn(music_stream_pump(
+        source,
+        StreamPump {
+            guild_id,
+            generation,
+            track,
+            spec,
+            control,
+            tx,
+        },
+        stream,
+    ));
+    handle.abort_handle()
+}
+
+/// Everything the stream pump needs to decode one track, bundled so the spawn
+/// site stays readable.
+struct StreamPump {
+    /// The guild this pump reports to (for log context).
+    guild_id: Id<GuildMarker>,
+    /// The generation this pump belongs to; reported with the outcome.
+    generation: u64,
+    /// The track being played (for logs).
+    track: QueuedTrack,
+    /// Where the decode starts.
+    spec: PlaybackSpec,
+    /// Pause flag, volume, and position shared with the actor.
+    control: Arc<PlaybackControl>,
+    /// Where the pump reports its outcome.
+    tx: mpsc::UnboundedSender<GuildCommand>,
+}
+
+/// Decodes a chunked stream through FFmpeg (`-i pipe:0`) and reports the
+/// outcome to the guild actor, mirroring [`music_pump`]. The actor decides
+/// what an interruption means (a fresh stream from the current position, or
+/// advance); this task only decodes and reports.
+async fn music_stream_pump(
+    source: NativeAudioSource,
+    args: StreamPump,
+    stream: Arc<ChunkedStream>,
+) {
+    let StreamPump {
+        guild_id,
+        generation,
+        track,
+        spec,
+        control,
+        tx,
+    } = args;
+    let report = match ffmpeg::pump_stream(stream, source, spec, control).await {
+        Ok(PumpOutcome::TrackFinished) => PumpReport::Finished,
+        Ok(PumpOutcome::SourceClosed) => PumpReport::SourceClosed,
+        Ok(PumpOutcome::Interrupted(reason)) => {
+            warn!(
+                %reason,
+                guild = %guild_id,
+                title = %track.title,
+                "Streamed playback was interrupted"
+            );
+            PumpReport::Interrupted(reason)
+        }
+        Err(err) => {
+            warn!(
+                %err,
+                guild = %guild_id,
+                title = %track.title,
+                "FFmpeg music playback failed"
+            );
+            PumpReport::Failed(err)
+        }
+    };
+    if tx
+        .send(GuildCommand::PumpReport { generation, report })
+        .is_err()
+    {
+        warn!("Voice supervisor is gone; dropping a pump report.");
+    }
+}
+
 /// Spawns the decode task for one track: FFmpeg reads `media_path` from
 /// `spec.offset_ms`, publishes through `source`, and reports its outcome to
 /// the guild actor as [`GuildCommand::PumpReport`]. The temp file is owned by
@@ -3966,7 +4139,7 @@ fn end_session(session: &mut Option<ActiveSession>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::voice::ytdlp::{FailureKind, ResolveFailure, TempFileError};
+    use crate::voice::ytdlp::{FailureKind, MediaFile, ResolveFailure, TempFileError};
 
     /// An abort handle for a never-completing task, so a `Preparing` or
     /// `ActiveTrack` can be built in a synchronous test.
@@ -3995,6 +4168,7 @@ mod tests {
             generation,
             track: track(title),
             spec: PlaybackSpec::default(),
+            retried: false,
             abort: pending_abort_handle(),
         })
     }
@@ -4007,7 +4181,9 @@ mod tests {
         ActiveTrack {
             generation,
             track: track(title),
-            media: MediaFile::for_test(std::path::PathBuf::from("/nonexistent/media.bin")),
+            media: MediaSource::File(MediaFile::for_test(std::path::PathBuf::from(
+                "/nonexistent/media.bin",
+            ))),
             control: PlaybackControl::new(position_ms, state.volume.percent()),
             pump: pending_abort_handle(),
             retried: false,
@@ -4528,7 +4704,7 @@ mod tests {
         state.playback = Playback::Playing(ActiveTrack {
             generation,
             track: track("playing"),
-            media: MediaFile::for_test(path.clone()),
+            media: MediaSource::File(MediaFile::for_test(path.clone())),
             control: PlaybackControl::new(12_000, 100),
             pump: pending_abort_handle(),
             retried: false,
@@ -4670,8 +4846,8 @@ mod tests {
         assert!(skipped_live_note(1).contains("1 live stream skipped"));
         assert!(skipped_live_note(2).contains("2 live streams skipped"));
         assert_eq!(skipped_too_long_note(0), "");
-        assert!(skipped_too_long_note(1).contains("1 track longer than 3:00:00 skipped"));
-        assert!(skipped_too_long_note(2).contains("2 tracks longer than 3:00:00 skipped"));
+        assert!(skipped_too_long_note(1).contains("1 track longer than 24:00:00 skipped"));
+        assert!(skipped_too_long_note(2).contains("2 tracks longer than 24:00:00 skipped"));
         assert_eq!(unresolved_spotify_note(0), "");
         assert!(unresolved_spotify_note(1).contains("1 Spotify track could not be matched"));
         assert!(unresolved_spotify_note(1).contains("was skipped"));
@@ -4824,7 +5000,9 @@ mod tests {
         state.playback = Playback::Playing(ActiveTrack {
             generation: state.next_generation(),
             track: playing,
-            media: MediaFile::for_test(std::path::PathBuf::from("/nonexistent/media.bin")),
+            media: MediaSource::File(MediaFile::for_test(std::path::PathBuf::from(
+                "/nonexistent/media.bin",
+            ))),
             control: PlaybackControl::new(0, state.volume.percent()),
             pump: pending_abort_handle(),
             retried: false,
