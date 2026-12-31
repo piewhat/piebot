@@ -27,7 +27,6 @@
 //! and does not wire the LiveKit `encryption` option.
 
 use std::{
-    collections::HashMap,
     sync::{Arc, OnceLock},
     time::Duration,
 };
@@ -72,10 +71,10 @@ use crate::{
         livekit_connect::{self, LiveKitConnectConfig},
         now_playing::{self, ControlAction, NowPlayingMessage, NowPlayingView},
         queue::{
-            GuildQueue, QueuedTrack, TrackHistory, decode_load_result, display_author,
-            format_duration, is_supported_source,
+            GuildQueue, QueuedTrack, TrackHistory, TrackSource as QueuedSource, decode_load_result,
+            display_author, format_duration,
         },
-        resolve::{ResolveCache, resolve_spotify_ids},
+        resolve::{ResolveCache, SpotifyMatch, match_spotify_track, memoized_video_id},
         ytdlp::{ChunkedStream, MediaCache, MediaError, MediaSource, YtdlpResolver},
     },
 };
@@ -85,15 +84,13 @@ use crate::{
 /// lookup, or a LiveKit connect).
 const REPLY_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// How long `!play` waits for its guild actor's reply. A Spotify single only
-/// needs the one lookup (bounded by [`LOOKUP_TIMEOUT`], well under the generic
-/// reply timeout), but a Spotify playlist is mirrored to YouTube track by
-/// track (up to 100 searches, see [`crate::voice::resolve`]) under its own
-/// 30 s budget, which the 15 s generic timeout would abort before it can
-/// finish. The sum still fits: a pending join (10 s) + the initial lookup
-/// (10 s) + the resolution budget (30 s) = 50 s < 60 s. The lookup and the
-/// resolution run in their own task (not on the actor), so this only bounds
-/// the waiting command handler, never the guild's actor loop.
+/// How long `!play` waits for its guild actor's reply. A Spotify single and a
+/// Spotify playlist both need only the one lookup (bounded by
+/// [`LOOKUP_TIMEOUT`], well under the generic reply timeout): Spotify tracks are
+/// matched to YouTube lazily, when each reaches the front of the queue, so
+/// queueing a playlist never searches. A pending join (10 s) + the lookup
+/// (10 s) = 20 s < 60 s. The lookup runs in its own task (not on the actor), so
+/// this only bounds the waiting command handler, never the guild's actor loop.
 const PLAY_REPLY_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// How long one network step (a media-stream open, a LiveKit connect, a
@@ -105,6 +102,10 @@ const NETWORK_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long a media prepare may take: `open_audio_stream` resolves the stream
 /// URL with yt-dlp, and an extractor-failure retry may run a 60 s self-update
 /// first. Kept above that so an update+retry is not reported as a timeout.
+///
+/// A Spotify track's prepare first matches the track to a YouTube video id
+/// (each search query bounded by its own timeout); this budget then covers the
+/// download from that video id, exactly as for a YouTube track.
 const MEDIA_OPEN_TIMEOUT: Duration = Duration::from_secs(120);
 /// How long a Lavalink lookup for `!play` may take. The lookup runs in its
 /// own task (see [`GuildActor::do_play`]), so this bounds that task
@@ -361,19 +362,18 @@ enum GuildCommand {
         /// How the pump ended.
         report: PumpReport,
     },
-    /// A prepare task finished resolving and downloading a track. `generation`
-    /// discards a result whose prepare was cancelled (`!skip`, `!stop`,
-    /// `!leave`) or replaced before it arrived.
+    /// A prepare task finished matching and opening a track's media.
+    /// `generation` discards a result whose prepare was cancelled (`!skip`,
+    /// `!stop`, `!leave`) or replaced before it arrived.
     Prepared {
         /// The generation the prepare was spawned for.
         generation: u64,
-        /// The fetched media, or why the fetch failed.
-        result: Result<MediaSource>,
+        /// What the prepare produced.
+        outcome: PreparedOutcome,
     },
-    /// A lookup task finished resolving a `!play` query through Lavalink and
-    /// mirroring its Spotify tracks to YouTube. `generation` discards a result
-    /// whose lookup was cancelled (`!skip`, `!stop`, `!leave`) or superseded
-    /// by a newer `!play` before it arrived.
+    /// A lookup task finished resolving a `!play` query through Lavalink.
+    /// `generation` discards a result whose lookup was cancelled (`!skip`,
+    /// `!stop`, `!leave`) or superseded by a newer `!play` before it arrived.
     LookupDone {
         /// The generation the lookup was spawned for.
         generation: u64,
@@ -449,8 +449,8 @@ pub struct VoiceSessionManager {
     ctx: Arc<OnceLock<Context>>,
     /// The Lavalink client, if music is configured.
     lavalink: Option<LavalinkClient>,
-    /// The memo of Spotify id to YouTube id mirrors, shared by every guild
-    /// actor so replaying a saved Spotify playlist skips the searches.
+    /// The memo of Spotify id to YouTube video id matches, shared by every
+    /// guild actor so replaying the same Spotify track skips its search.
     resolve_cache: ResolveCache,
     /// Resolves direct media stream URLs with yt-dlp.
     ytdlp: YtdlpResolver,
@@ -689,7 +689,7 @@ impl VoiceSessionManager {
     /// `guild_id` and waits for the reply (`!playlist play <name>`).
     ///
     /// `tracks` are built by the command handler from the stored playlist
-    /// rows (their YouTube `identifier` plus the saved display metadata); the
+    /// rows (their YouTube video id plus the saved display metadata); the
     /// supervisor queues them exactly like a `!play` result and starts
     /// playback when nothing is playing. The caller's voice channel is
     /// resolved and required by the command handler before reaching here, as
@@ -907,8 +907,8 @@ struct Preparing {
 }
 
 /// What a finished `!play` lookup resolved to: the tracks to queue plus the
-/// notes the reply should carry (skipped live/long tracks, unresolved Spotify
-/// tracks). The requester is already stamped on every track.
+/// notes the reply should carry (skipped live/long tracks). The requester is
+/// already stamped on every track.
 struct LookupTracks {
     /// The tracks to queue, in load order.
     tracks: Vec<QueuedTrack>,
@@ -916,10 +916,113 @@ struct LookupTracks {
     notes: String,
 }
 
-/// A `!play` lookup running off the actor: the Lavalink query and its Spotify
-/// mirroring are in flight, and the actor is free to answer `!skip`/`!stop`/
-/// `!leave` meanwhile. The result comes back as [`GuildCommand::LookupDone`]
-/// and is applied by [`GuildActor::handle_lookup_done`].
+/// What one prepare task produced: the opened media (with the video id it was
+/// opened from), or why it failed.
+///
+/// Kept separate from `Result<MediaSource>` so the actor can tell a Spotify
+/// track with no YouTube match (a track-level failure: skip it) from a search
+/// that could not run at all (systemic: keep the track queued).
+enum PreparedOutcome {
+    /// The media is open and ready to decode; `video_id` is the YouTube video
+    /// id it came from (the track's own, or the match for a Spotify track).
+    Ready {
+        /// The YouTube video id the media stream was opened from.
+        video_id: String,
+        /// The opened media.
+        media: MediaSource,
+    },
+    /// The prepare failed: the track is skipped or kept per [`StartFailure`].
+    Failed(StartFailure),
+}
+
+/// Why a track's prepare failed, and whether it says anything about the track.
+///
+/// Mirrors the systemic-vs-track split [`is_systemic_start_error`] makes for
+/// media errors, extended to the lazy Spotify match: a track with no YouTube
+/// match is about the track, a search that could not run is about the server.
+#[derive(Debug)]
+enum StartFailure {
+    /// The media could not be opened (yt-dlp, download, network): classified by
+    /// [`is_systemic_start_error`] on the typed error.
+    Media(exn::Exn<AppError>),
+    /// A Spotify track that no YouTube search matched (or that has nothing
+    /// searchable at all): about the track itself, so it is skipped.
+    NoMatch,
+    /// The YouTube search itself could not run (Lavalink unreachable, every
+    /// query timed out): systemic, so the track stays queued.
+    SearchUnavailable(String),
+}
+
+impl StartFailure {
+    /// Whether this failure is about the bot or the network rather than the
+    /// track: such a failure keeps the track queued instead of burning through
+    /// the queue.
+    #[must_use]
+    fn is_systemic(&self) -> bool {
+        match self {
+            Self::Media(err) => is_systemic_start_error(err),
+            Self::NoMatch => false,
+            Self::SearchUnavailable(_) => true,
+        }
+    }
+
+    /// The user-facing reason this track did not start.
+    #[must_use]
+    fn message(&self) -> String {
+        match self {
+            Self::Media(err) => err.to_string(),
+            Self::NoMatch => "no YouTube match could be found for this Spotify track".to_string(),
+            Self::SearchUnavailable(reason) => {
+                format!("the YouTube search could not run ({reason})")
+            }
+        }
+    }
+}
+
+/// What a failed prepare does to the queue, decided from the failure and
+/// whether another attempt is allowed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FailureDisposition {
+    /// A systemic failure: keep the track queued at the front and stop.
+    Requeue,
+    /// A track-level failure within the cap: drop the track, try the next.
+    TryNext,
+    /// A track-level failure at the cap: drop the track and stop, leaving the
+    /// rest pending.
+    Stop,
+}
+
+/// Decides what a failed prepare does to the queue. `may_try_next` is the
+/// result of counting the failure against
+/// [`MAX_CONSECUTIVE_START_FAILURES`] (only consulted for a track-level
+/// failure: a systemic one must not consume the cap).
+#[must_use]
+fn failure_disposition(failure: &StartFailure, may_try_next: bool) -> FailureDisposition {
+    if failure.is_systemic() {
+        FailureDisposition::Requeue
+    } else if may_try_next {
+        FailureDisposition::TryNext
+    } else {
+        FailureDisposition::Stop
+    }
+}
+
+/// The prepare decision for a finished Spotify match: the YouTube video id to
+/// download, or the failure the actor must apply. Pure so the routing of a
+/// no-match track (skipped) versus an unavailable search (systemic) is
+/// unit-testable without a live Lavalink.
+fn match_decision(matched: SpotifyMatch) -> std::result::Result<String, StartFailure> {
+    match matched {
+        SpotifyMatch::Matched(video_id) => Ok(video_id),
+        SpotifyMatch::NoMatch => Err(StartFailure::NoMatch),
+        SpotifyMatch::SearchUnavailable(reason) => Err(StartFailure::SearchUnavailable(reason)),
+    }
+}
+
+/// A `!play` lookup running off the actor: the Lavalink query is in flight and
+/// the actor is free to answer `!skip`/`!stop`/`!leave` meanwhile. The result
+/// comes back as [`GuildCommand::LookupDone`] and is applied by
+/// [`GuildActor::handle_lookup_done`].
 struct Lookup {
     /// The generation this lookup was spawned for.
     generation: u64,
@@ -1066,16 +1169,6 @@ pub enum VolumeRequest {
     Set { percent: u8, clamped: bool },
 }
 
-/// What one start attempt did: the track whose preparation was launched, if
-/// any, and one user-facing message per track dropped on the way.
-#[derive(Debug, Default)]
-struct StartOutcome {
-    /// The track moved to the preparing state (its media is being fetched).
-    started: Option<QueuedTrack>,
-    /// Messages describing tracks dropped because they can never play.
-    failures: Vec<String>,
-}
-
 /// How a `!join` attempt ended.
 enum JoinStart {
     /// A new join is pending; the caller owns the reply.
@@ -1194,9 +1287,9 @@ struct GuildState {
     /// tasks and prepare results carry their generation so stale notifications
     /// are discarded.
     track_generation: u64,
-    /// A `!play` lookup (Lavalink query + Spotify mirroring) running off the
-    /// actor, if any. The actor stays free to answer commands meanwhile; the
-    /// resolved tracks come back as [`GuildCommand::LookupDone`].
+    /// A `!play` lookup (a Lavalink query) running off the actor, if any. The
+    /// actor stays free to answer commands meanwhile; the resolved tracks come
+    /// back as [`GuildCommand::LookupDone`].
     lookup: Option<Lookup>,
     /// Incremented for every lookup, so a result from a cancelled
     /// (`!skip`/`!stop`/`!leave`) or superseded lookup is discarded.
@@ -1509,7 +1602,11 @@ impl GuildState {
     /// queue advances.
     fn is_cache_entry(&self, path: &std::path::Path) -> bool {
         self.current_track()
-            .and_then(|track| self.media_cache.path_for(&track.identifier))
+            .and_then(|track| {
+                track
+                    .video_id()
+                    .and_then(|video_id| self.media_cache.path_for(video_id))
+            })
             .is_some_and(|cached| cached == path)
     }
 
@@ -1766,8 +1863,11 @@ impl GuildActor {
                     self.handle_pump_report(generation, report).await;
                     self.sync_now_playing().await;
                 }
-                GuildCommand::Prepared { generation, result } => {
-                    self.handle_prepared(generation, result);
+                GuildCommand::Prepared {
+                    generation,
+                    outcome,
+                } => {
+                    self.handle_prepared(generation, outcome);
                     self.sync_now_playing().await;
                 }
                 GuildCommand::LookupDone { generation, result } => {
@@ -2445,8 +2545,9 @@ impl GuildActor {
 
     /// Starts the `!play` lookup for `req` in its own task and returns
     /// immediately: the actor stays free to answer `!skip`/`!stop`/`!leave`
-    /// while Lavalink resolves the query and any Spotify tracks are mirrored to
-    /// YouTube. The resolved tracks (or the error message) come back as
+    /// while Lavalink resolves the query. Spotify tracks come back unmatched and
+    /// are searched lazily when they play, so this never searches. The resolved
+    /// tracks (or the error message) come back as
     /// [`GuildCommand::LookupDone`] and are applied by [`Self::handle_lookup_done`],
     /// which also answers `req.reply`. Requires a live session in this guild.
     async fn do_play(&mut self, req: MusicRequest) {
@@ -2473,11 +2574,10 @@ impl GuildActor {
 
         let generation = self.state.next_lookup_generation();
         let tx = self.tx.clone();
-        let cache = self.resolve_cache.clone();
         let query = req.query.clone();
         let requester = req.requester.clone();
         let handle = tokio::spawn(async move {
-            let result = resolve_query(&lavalink, &cache, &query, requester.as_deref()).await;
+            let result = resolve_query(&lavalink, &query, requester.as_deref()).await;
             let _ = tx.send(GuildCommand::LookupDone { generation, result });
         });
         self.state.lookup = Some(Lookup {
@@ -2595,8 +2695,7 @@ impl GuildActor {
         let idle = self.state.playback.is_idle();
         if idle {
             let dropped = self.state.queue.push(tracks).dropped;
-            let outcome = self.kick_start();
-            match outcome.started {
+            match self.kick_start() {
                 Some(track) => {
                     let extra = if self.state.queue.pending().is_empty() {
                         String::new()
@@ -2604,22 +2703,16 @@ impl GuildActor {
                         format!(" (+{} more queued)", self.state.queue.pending().len())
                     };
                     format!(
-                        "Starting: {} (`{}`){extra}{}{}{extra_notes}",
+                        "Starting: {} (`{}`){extra}{}{extra_notes}",
                         track_byline(&track.title, &track.author),
                         format_duration(track.duration_ms),
-                        failed_tracks_note(&outcome.failures),
                         full_queue_note(dropped),
                     )
                 }
                 None => {
                     self.play_idle_silence();
-                    let reason = if outcome.failures.is_empty() {
-                        "no playable tracks".to_string()
-                    } else {
-                        outcome.failures.join("; ")
-                    };
                     format!(
-                        "Failed to start playback: {reason}{}{extra_notes}",
+                        "Failed to start playback: no playable tracks{}{extra_notes}",
                         full_queue_note(dropped)
                     )
                 }
@@ -2693,29 +2786,22 @@ impl GuildActor {
             session.source.clear_buffer();
         }
 
-        let outcome = self.kick_start();
-        let note = failed_tracks_note(&outcome.failures);
-        match (skipped_title, outcome.started) {
+        let started = self.kick_start();
+        match (skipped_title, started) {
             (Some(skipped), Some(track)) => format!(
-                "Skipped **{skipped}**. Starting: {}.{note}",
+                "Skipped **{skipped}**. Starting: {}.",
                 track_byline(&track.title, &track.author)
             ),
             (Some(skipped), None) => {
                 self.play_idle_silence();
-                format!("Skipped **{skipped}**. The queue is empty.{note}")
+                format!("Skipped **{skipped}**. The queue is empty.")
             }
             (None, Some(track)) => {
-                format!(
-                    "Starting: {}.{note}",
-                    track_byline(&track.title, &track.author)
-                )
+                format!("Starting: {}.", track_byline(&track.title, &track.author))
             }
             (None, None) => {
                 self.play_idle_silence();
-                format!(
-                    "Failed to start the next track: {}",
-                    outcome.failures.join("; ")
-                )
+                "Nothing is queued to start.".to_string()
             }
         }
     }
@@ -3071,13 +3157,9 @@ impl GuildActor {
         // The track that finished is gone: a recovery spent on it no longer
         // bounds the next one.
         self.state.reset_source_recovery();
-        let outcome = self.kick_start();
-        match outcome.started {
+        match self.kick_start() {
             Some(track) => {
                 info!(guild = %self.guild_id, title = %track.title, "Advancing to the next track");
-                for failure in &outcome.failures {
-                    warn!(guild = %self.guild_id, %failure, "Dropped a track that failed to start");
-                }
             }
             None => {
                 debug!(
@@ -3087,66 +3169,38 @@ impl GuildActor {
                 self.play_idle_silence();
             }
         }
-        if !outcome.failures.is_empty() {
-            let note = format!(
-                "Could not start the next track: {}",
-                outcome.failures.join("; ")
-            );
-            self.post_system_note(&note);
-        }
     }
 
-    /// Starts the next queued track: drops tracks that fail at the track level
-    /// (an unsupported source), keeps the track and stops on a systemic failure
-    /// (a broken yt-dlp or network), and launches the prepare task off the
-    /// actor for the first track that can be attempted. Returns the track whose
-    /// prepare was launched (if any) and one user-facing message per dropped
-    /// track.
-    fn kick_start(&mut self) -> StartOutcome {
+    /// Starts the next queued track: launches the prepare task off the actor
+    /// for the front of the queue and returns that track. `None` when the
+    /// queue is empty or the session is not live.
+    ///
+    /// Nothing is dropped here any more: every queued track is either a ready
+    /// YouTube entry or a Spotify entry awaiting its lazy match, and a Spotify
+    /// track that cannot be matched is a track-level failure the prepare task
+    /// reports (see [`Self::handle_prepared`]), where the same consecutive-fail
+    /// cap applies as to any other start failure.
+    fn kick_start(&mut self) -> Option<QueuedTrack> {
         if !self.state.is_live() {
-            return StartOutcome::default();
+            return None;
         }
-        let mut failures = Vec::new();
-        loop {
-            let Some(track) = self.state.queue.take_next() else {
-                return StartOutcome {
-                    started: None,
-                    failures,
-                };
-            };
-            if !is_supported_source(&track.source_name) {
-                let message = format!(
-                    "{}: the '{}' source is not supported; only YouTube tracks can be streamed",
-                    track.title, track.source_name
-                );
-                warn!(guild = %self.guild_id, title = %track.title, %message, "Dropping an unsupported track");
-                failures.push(message);
-                if !self.state.record_start_failure() {
-                    return StartOutcome {
-                        started: None,
-                        failures,
-                    };
-                }
-                continue;
-            }
-            // A track resumed after a closed source starts at the position it
-            // stopped at, and stays paused if it was paused there; any other
-            // start begins at 0:00.
-            let resume = self.state.take_recovery_resume_for(&track.identifier);
-            let spec = self.state.current_spec(resume.offset_ms);
-            self.launch_prepare(track.clone(), spec);
-            self.state.mark_preparing_paused(resume.paused);
-            return StartOutcome {
-                started: Some(track),
-                failures,
-            };
-        }
+        let track = self.state.queue.take_next()?;
+        // A track resumed after a closed source starts at the position it
+        // stopped at, and stays paused if it was paused there; any other
+        // start begins at 0:00.
+        let resume = self.state.take_recovery_resume_for(&track.identity());
+        let spec = self.state.current_spec(resume.offset_ms);
+        self.launch_prepare(track.clone(), spec);
+        self.state.mark_preparing_paused(resume.paused);
+        Some(track)
     }
 
-    /// Spawns the prepare task for `track`: it resolves the media stream URL
-    /// with yt-dlp and fetches it, then sends the result back to this actor.
-    /// Nothing here awaits: the actor stays responsive to `!skip`/`!stop`/
-    /// `!leave` while the download runs.
+    /// Spawns the prepare task for `track`: it matches the track to a YouTube
+    /// video id (for a Spotify track: a memo lookup, then a YouTube search) and
+    /// resolves and fetches the media stream with yt-dlp, then sends the
+    /// result back to this actor. Nothing here awaits: the actor stays
+    /// responsive to `!skip`/`!stop`/`!leave` while the match and download run,
+    /// and an abort cancels the in-flight search with the task.
     ///
     /// `spec` is where the decode starts (0 for a fresh track, the current
     /// position for a retry whose media file disappeared). The guild's volume
@@ -3166,6 +3220,10 @@ impl GuildActor {
     /// The shared body of [`Self::launch_prepare`] and
     /// [`Self::launch_prepare_retry`]; `retried` becomes
     /// [`Preparing::retried`].
+    ///
+    /// This is where a Spotify track is matched to YouTube: the match runs in
+    /// the spawned task (never on the actor), just before the download, so
+    /// only the track actually being prepared searches.
     fn launch_prepare_inner(&mut self, track: QueuedTrack, spec: PlaybackSpec, retried: bool) {
         if let Some(session) = self.state.session.as_mut() {
             session.pump.abort();
@@ -3176,18 +3234,15 @@ impl GuildActor {
         let generation = self.state.next_generation();
         let ytdlp = self.ytdlp.clone();
         let tx = self.tx.clone();
-        let identifier = track.identifier.clone();
+        let lavalink = self.lavalink.clone();
+        let cache = self.resolve_cache.clone();
+        let preparing_track = track.clone();
         let handle = tokio::spawn(async move {
-            let result = match tokio::time::timeout(
-                MEDIA_OPEN_TIMEOUT,
-                ytdlp.open_audio_stream(&identifier),
-            )
-            .await
-            {
-                Ok(result) => result,
-                Err(_) => Err(exn::Exn::new(AppError::Media(MediaError::OpenTimeout))),
-            };
-            let _ = tx.send(GuildCommand::Prepared { generation, result });
+            let outcome = prepare_track(&preparing_track, lavalink.as_ref(), &cache, &ytdlp).await;
+            let _ = tx.send(GuildCommand::Prepared {
+                generation,
+                outcome,
+            });
         });
         self.state.playback = Playback::Preparing(Preparing {
             generation,
@@ -3202,7 +3257,7 @@ impl GuildActor {
     /// Handles the result of a prepare task. A result whose generation is stale
     /// (the prepare was cancelled or replaced) is discarded, as is a result
     /// that arrived while another prepare is in flight.
-    fn handle_prepared(&mut self, generation: u64, result: Result<MediaSource>) {
+    fn handle_prepared(&mut self, generation: u64, outcome: PreparedOutcome) {
         let Playback::Preparing(preparing) = &self.state.playback else {
             debug!(
                 guild = %self.guild_id,
@@ -3222,7 +3277,7 @@ impl GuildActor {
         else {
             unreachable!("the match above established Preparing");
         };
-        let track = preparing.track;
+        let mut track = preparing.track;
         let spec = preparing.spec;
         let retried = preparing.retried;
         let was_paused = preparing.paused;
@@ -3236,8 +3291,12 @@ impl GuildActor {
             return;
         }
 
-        match result {
-            Ok(media) => {
+        match outcome {
+            PreparedOutcome::Ready { video_id, media } => {
+                // A Spotify track matched its YouTube video: the queued track
+                // now carries that video id, so history, `!prev` and the
+                // now-playing view report the track that actually played.
+                track.source = QueuedSource::YouTube { video_id };
                 let control = PlaybackControl::new(spec.offset_ms, self.state.volume.percent());
                 if was_paused {
                     // A track recovered while the user had it paused comes back
@@ -3290,7 +3349,7 @@ impl GuildActor {
                 // A recovery spent on a *different* track is stale now that this
                 // one started; the same track keeps its record so an automatic
                 // recovery cannot reset its own bound.
-                self.state.note_track_started(&track.identifier);
+                self.state.note_track_started(&track.identity());
                 self.state.playback = if was_paused {
                     Playback::Paused(ActiveTrack {
                         generation,
@@ -3314,61 +3373,72 @@ impl GuildActor {
                 info!(
                     guild = %self.guild_id,
                     title = %track.title,
-                    identifier = %track.identifier,
+                    video_id = %track.video_id().unwrap_or("<matched>"),
                     offset_ms = spec.offset_ms,
                     paused = was_paused,
                     volume_percent = self.state.volume.percent(),
-                    "Started YouTube track decoding"
+                    "Started track decoding"
                 );
             }
-            Err(err) if is_systemic_start_error(&err) => {
-                // Nothing is wrong with the track itself: keep it queued (one
-                // copy, at the front) and stop, so a broken yt-dlp does not
-                // burn through the tracks behind it.
-                warn!(
-                    %err,
-                    guild = %self.guild_id,
-                    title = %track.title,
-                    "A systemic failure prevented the track from starting; keeping it queued"
-                );
-                self.state.queue.requeue_front(track);
-                self.play_idle_silence();
-                self.post_system_note(&format!(
-                    "Could not start the next track: system error ({err}); it is still queued."
-                ));
-            }
-            Err(err) => {
-                // A track-level failure: drop this track and try the next,
-                // unless too many tracks in a row have already failed (a queue
-                // of broken tracks must not burn through every entry).
-                warn!(
-                    %err,
-                    guild = %self.guild_id,
-                    title = %track.title,
-                    "Failed to start a track; dropping it and trying the next one"
-                );
-                let failure = format!("{}: {err}", track.title);
-                let more = self.state.record_start_failure();
-                let mut failures = vec![failure];
-                if more {
-                    let outcome = self.kick_start();
-                    if outcome.started.is_none() {
+            PreparedOutcome::Failed(failure) => {
+                // A systemic failure leaves the track queued and stops; a
+                // track-level failure (a Spotify track with no YouTube match,
+                // or a media error about the track) drops this track and tries
+                // the next, unless too many tracks in a row have already
+                // failed (a queue of unmatchable tracks must not burn through
+                // every entry). `record_start_failure` is only consulted for a
+                // track-level failure, so a systemic error never consumes the
+                // cap.
+                let message = failure.message();
+                let may_try_next = !failure.is_systemic() && self.state.record_start_failure();
+                match failure_disposition(&failure, may_try_next) {
+                    FailureDisposition::Requeue => {
+                        // Nothing is wrong with the track itself: keep it queued
+                        // (one copy, at the front) and stop, so a broken yt-dlp
+                        // or an unreachable Lavalink does not burn through the
+                        // tracks behind it.
+                        warn!(
+                            guild = %self.guild_id,
+                            title = %track.title,
+                            %message,
+                            "A systemic failure prevented the track from starting; keeping it queued"
+                        );
+                        self.state.queue.requeue_front(track);
                         self.play_idle_silence();
+                        self.post_system_note(&format!(
+                            "Could not start the next track: system error ({message}); it is still queued."
+                        ));
                     }
-                    failures.extend(outcome.failures);
-                } else {
-                    // Stop trying: the rest stays pending so a later `!skip` or
-                    // `!play` can try again once the problem is fixed.
-                    self.play_idle_silence();
-                    failures.push(format!(
-                        "stopped after {MAX_CONSECUTIVE_START_FAILURES} tracks in a row failed to start"
-                    ));
-                }
-                if !failures.is_empty() {
-                    self.post_system_note(&format!(
-                        "Could not start the next track: {}",
-                        failures.join("; ")
-                    ));
+                    FailureDisposition::TryNext => {
+                        warn!(
+                            guild = %self.guild_id,
+                            title = %track.title,
+                            %message,
+                            "Failed to start a track; dropping it and trying the next one"
+                        );
+                        if self.kick_start().is_none() {
+                            self.play_idle_silence();
+                        }
+                        self.post_system_note(&format!(
+                            "Could not start the next track: {}: {message}",
+                            track.title
+                        ));
+                    }
+                    FailureDisposition::Stop => {
+                        // Stop trying: the rest stays pending so a later `!skip`
+                        // or `!play` can try again once the problem is fixed.
+                        warn!(
+                            guild = %self.guild_id,
+                            title = %track.title,
+                            %message,
+                            "Failed to start a track; stopping after the consecutive-failure cap"
+                        );
+                        self.play_idle_silence();
+                        self.post_system_note(&format!(
+                            "Could not start the next track: {}: {message}; stopped after {MAX_CONSECUTIVE_START_FAILURES} tracks in a row failed to start",
+                            track.title
+                        ));
+                    }
                 }
             }
         }
@@ -3449,12 +3519,7 @@ impl GuildActor {
     /// back to the guild's system channel; a failed rejoin does not clear
     /// `notify_channel`, so the note still lands where playback was started.
     async fn handle_source_closed(&mut self) {
-        let Some(identifier) = self
-            .state
-            .playback
-            .track()
-            .map(|track| track.identifier.clone())
-        else {
+        let Some(identifier) = self.state.playback.track().map(|track| track.identity()) else {
             debug!(
                 guild = %self.guild_id,
                 "Discarding a SourceClosed report with no current track."
@@ -3832,6 +3897,44 @@ async fn watch_room(
 /// bot or the network, so it is systemic too; a bare [`AppError::Internal`]
 /// carries no classification and is treated as track-level so a genuinely
 /// broken track cannot wedge the queue forever.
+/// Runs the preparation for one track off the actor: picks the YouTube video
+/// id to stream (for a Spotify track: the memo first, then a YouTube search
+/// through the lazy match), then opens that video's media stream with yt-dlp.
+///
+/// This is the whole of the lazy Spotify matching: the search is spent only on
+/// the track actually being prepared, and because the match and the download
+/// run inside the prepare task, an abort (`!skip`/`!stop`/`!leave`) cancels an
+/// in-flight search with the task just like it cancels a download.
+///
+async fn prepare_track(
+    track: &QueuedTrack,
+    lavalink: Option<&LavalinkClient>,
+    cache: &ResolveCache,
+    ytdlp: &YtdlpResolver,
+) -> PreparedOutcome {
+    let video_id = match memoized_video_id(cache, track) {
+        Some(video_id) => video_id,
+        None => {
+            let Some(lavalink) = lavalink else {
+                return PreparedOutcome::Failed(StartFailure::SearchUnavailable(
+                    "music is not configured on this bot".to_string(),
+                ));
+            };
+            match match_decision(match_spotify_track(lavalink, cache, track).await) {
+                Ok(video_id) => video_id,
+                Err(failure) => return PreparedOutcome::Failed(failure),
+            }
+        }
+    };
+    match tokio::time::timeout(MEDIA_OPEN_TIMEOUT, ytdlp.open_audio_stream(&video_id)).await {
+        Ok(Ok(media)) => PreparedOutcome::Ready { video_id, media },
+        Ok(Err(err)) => PreparedOutcome::Failed(StartFailure::Media(err)),
+        Err(_) => PreparedOutcome::Failed(StartFailure::Media(exn::Exn::new(AppError::Media(
+            MediaError::OpenTimeout,
+        )))),
+    }
+}
+
 #[must_use]
 fn is_systemic_start_error(err: &AppError) -> bool {
     match err {
@@ -3850,17 +3953,17 @@ fn is_systemic_start_error(err: &AppError) -> bool {
 }
 
 /// Runs one `!play` lookup off the actor: resolves `query` through Lavalink
-/// (bounded by [`LOOKUP_TIMEOUT`]), decodes the load result, and mirrors any
-/// Spotify tracks to YouTube (`resolve_spotify_ids`, bounded by its own
-/// budget). Returns the tracks to queue (with the requester already stamped)
+/// (bounded by [`LOOKUP_TIMEOUT`]) and decodes the load result. Spotify tracks
+/// come back unmatched ([`TrackSource::Spotify`]) and are searched lazily when
+/// they reach the front of the queue (see [`prepare_track`]), so this never
+/// searches. Returns the tracks to queue (with the requester already stamped)
 /// plus the reply notes, or the user-facing error message.
 ///
 /// Pure I/O with no actor state: the caller spawns it and applies the result
-/// through [`GuildActor::handle_lookup_done`], so a slow Lavalink or Spotify
-/// mirror never blocks the guild's actor loop.
+/// through [`GuildActor::handle_lookup_done`], so a slow Lavalink never blocks
+/// the guild's actor loop.
 async fn resolve_query(
     lavalink: &LavalinkClient,
-    cache: &ResolveCache,
     query: &str,
     requester: Option<&str>,
 ) -> std::result::Result<LookupTracks, String> {
@@ -3874,24 +3977,11 @@ async fn resolve_query(
         }
     };
     let decoded = decode_load_result(body)?;
-    // Spotify tracks come back from lavasrc unmapped: mirror them to YouTube
-    // with a second `loadtracks` search per track (bounded-parallel under the
-    // resolve budget). Pure YouTube results skip this entirely.
-    let candidates = decoded.spotify_candidates();
-    let resolved = if candidates.is_empty() {
-        HashMap::new()
-    } else {
-        resolve_spotify_ids(lavalink, &candidates, cache).await
-    };
     let skipped_live = decoded.skipped_live;
     let skipped_too_long = decoded.skipped_too_long;
-    let (tracks, unresolved) = decoded.into_queue(&resolved);
+    let tracks = decoded.entries;
     if tracks.is_empty() {
-        return Err(if unresolved > 0 {
-            "None of the Spotify tracks could be matched to YouTube videos.".to_string()
-        } else {
-            "No results found.".to_string()
-        });
+        return Err("No results found.".to_string());
     }
     // Stamp the requester on every queued track so the now-playing embed
     // credits whoever queued it (and `!prev` keeps the credit).
@@ -3903,10 +3993,9 @@ async fn resolve_query(
         })
         .collect();
     let notes = format!(
-        "{}{}{}",
+        "{}{}",
         skipped_live_note(skipped_live),
-        skipped_too_long_note(skipped_too_long),
-        unresolved_spotify_note(unresolved)
+        skipped_too_long_note(skipped_too_long)
     );
     Ok(LookupTracks { tracks, notes })
 }
@@ -3949,20 +4038,6 @@ fn skipped_live_note(skipped: usize) -> String {
     }
 }
 
-/// Formats the note appended to a reply when some Spotify tracks could not be
-/// matched to a YouTube video and were left out.
-fn unresolved_spotify_note(unresolved: usize) -> String {
-    if unresolved == 0 {
-        String::new()
-    } else {
-        format!(
-            " ({unresolved} Spotify track{} could not be matched to YouTube and {} skipped)",
-            plural_s(unresolved),
-            if unresolved == 1 { "was" } else { "were" }
-        )
-    }
-}
-
 /// Formats the note appended to a reply when some queued tracks were dropped
 /// because the queue reached its cap.
 fn full_queue_note(dropped: usize) -> String {
@@ -3972,24 +4047,6 @@ fn full_queue_note(dropped: usize) -> String {
         format!(
             " ({dropped} track{} dropped: queue is full)",
             plural_s(dropped)
-        )
-    }
-}
-
-/// Formats the note appended when tracks were dropped because they failed to
-/// start.
-fn failed_tracks_note(failures: &[String]) -> String {
-    if failures.is_empty() {
-        String::new()
-    } else {
-        format!(
-            " (dropped {} that failed to start: {})",
-            if failures.len() == 1 {
-                "1 track".to_string()
-            } else {
-                format!("{} tracks", failures.len())
-            },
-            failures.join("; ")
         )
     }
 }
@@ -4472,12 +4529,27 @@ mod tests {
 
     fn track(title: &str) -> QueuedTrack {
         QueuedTrack {
-            identifier: title.to_string(),
-            source_name: "youtube".to_string(),
+            source: QueuedSource::YouTube {
+                video_id: title.to_string(),
+            },
             title: title.to_string(),
             author: "author".to_string(),
             duration_ms: 60_000,
             requester: None,
+        }
+    }
+
+    /// A Spotify-sourced queued track awaiting its lazy match.
+    fn spotify_track(track_id: &str, title: &str) -> QueuedTrack {
+        QueuedTrack {
+            source: QueuedSource::Spotify {
+                track_id: track_id.to_string(),
+                isrc: Some(format!("ISRC-{track_id}")),
+            },
+            title: title.to_string(),
+            author: "Artist".to_string(),
+            duration_ms: 180_000,
+            requester: Some("Thomas".to_string()),
         }
     }
 
@@ -4687,20 +4759,6 @@ mod tests {
         assert_eq!(full_queue_note(0), "");
         assert_eq!(full_queue_note(1), " (1 track dropped: queue is full)");
         assert_eq!(full_queue_note(3), " (3 tracks dropped: queue is full)");
-    }
-
-    #[test]
-    fn failed_tracks_note_lists_each_dropped_track() {
-        assert_eq!(failed_tracks_note(&[]), "");
-        assert_eq!(
-            failed_tracks_note(&["A: boom".to_string()]),
-            " (dropped 1 track that failed to start: A: boom)"
-        );
-        let two = vec!["A: boom".to_string(), "B: bang".to_string()];
-        assert_eq!(
-            failed_tracks_note(&two),
-            " (dropped 2 tracks that failed to start: A: boom; B: bang)"
-        );
     }
 
     #[test]
@@ -5320,6 +5378,207 @@ mod tests {
     }
 
     #[test]
+    fn a_thousand_spotify_entries_queue_without_any_search() {
+        // A 1000-entry Spotify playlist decodes to 1000 unmatched entries and
+        // queues all of them. There is no Lavalink client in this test, so a
+        // search at queue time would be impossible: the load path never
+        // searches, the entries are matched lazily when they play.
+        let count = 1_000;
+        let tracks: Vec<serde_json::Value> = (0..count)
+            .map(|i| {
+                serde_json::json!({
+                    "encoded": format!("enc-sp{i}"),
+                    "info": {
+                        "identifier": format!("sp{i}"),
+                        "isSeekable": true,
+                        "author": "Artist",
+                        "length": 180_000,
+                        "isStream": false,
+                        "position": 0,
+                        "title": format!("Song {i}"),
+                        "uri": "https://example.invalid/track",
+                        "artworkUrl": null,
+                        "isrc": "USRC17607839",
+                        "sourceName": "spotify"
+                    },
+                    "pluginInfo": {},
+                    "userData": null
+                })
+            })
+            .collect();
+        let value = serde_json::json!({
+            "loadType": "playlist",
+            "data": {
+                "info": { "name": "Big Spotify", "selectedTrack": 0 },
+                "tracks": tracks,
+                "pluginInfo": {}
+            }
+        });
+        let result: lavalink_rs::model::track::Track =
+            serde_json::from_value(value).expect("valid Lavalink response");
+        let decoded = decode_load_result(result).expect("decodes");
+        assert_eq!(decoded.entries.len(), count);
+        let mut queue = GuildQueue::new();
+        let outcome = queue.push(decoded.entries);
+        assert_eq!(outcome.accepted, count);
+        assert_eq!(queue.pending().len(), count);
+        assert!(
+            queue
+                .pending()
+                .iter()
+                .all(|track| track.video_id().is_none())
+        );
+    }
+
+    #[test]
+    fn only_the_front_entry_is_taken_for_matching() {
+        let mut queue = GuildQueue::new();
+        queue.push([
+            spotify_track("sp1", "One"),
+            spotify_track("sp2", "Two"),
+            spotify_track("sp3", "Three"),
+        ]);
+        let next = queue.take_next().expect("the front entry");
+        assert_eq!(
+            next.source,
+            QueuedSource::Spotify {
+                track_id: "sp1".to_string(),
+                isrc: Some("ISRC-sp1".to_string()),
+            }
+        );
+        // The tracks behind it stay in the queue, untouched and unmatched: only
+        // the entry that is being prepared is ever matched.
+        assert_eq!(queue.pending().len(), 2);
+        assert!(
+            queue
+                .pending()
+                .iter()
+                .all(|track| matches!(track.source, QueuedSource::Spotify { .. }))
+        );
+    }
+
+    #[test]
+    fn a_spotify_match_routes_no_match_and_server_failure_differently() {
+        let matched = match_decision(SpotifyMatch::Matched("vid1".to_string()));
+        assert_eq!(
+            matched.expect("a matched track yields its video id"),
+            "vid1"
+        );
+        // No YouTube match: about the track, so the actor drops it.
+        let no_match = match_decision(SpotifyMatch::NoMatch).expect_err("no match fails");
+        assert!(!no_match.is_systemic());
+        assert_eq!(
+            failure_disposition(&no_match, true),
+            FailureDisposition::TryNext
+        );
+        // The search never ran: systemic, so the track stays queued.
+        let unavailable = match_decision(SpotifyMatch::SearchUnavailable("down".to_string()))
+            .expect_err("an unavailable search fails");
+        assert!(unavailable.is_systemic());
+        assert_eq!(
+            failure_disposition(&unavailable, true),
+            FailureDisposition::Requeue
+        );
+    }
+
+    #[test]
+    fn unmatched_tracks_stop_at_the_consecutive_failure_cap() {
+        // A systemic failure never consumes the cap: it always requeues.
+        let systemic = StartFailure::SearchUnavailable("down".to_string());
+        assert_eq!(
+            failure_disposition(&systemic, false),
+            FailureDisposition::Requeue
+        );
+        // No-match failures are track-level: each one advances the queue until
+        // the cap, then the actor stops so the queue is not drained.
+        let mut state = GuildState::default();
+        let mut attempts = 0;
+        loop {
+            attempts += 1;
+            let may_try_next = state.record_start_failure();
+            let disposition = failure_disposition(&StartFailure::NoMatch, may_try_next);
+            if disposition == FailureDisposition::Stop {
+                break;
+            }
+            assert_eq!(disposition, FailureDisposition::TryNext);
+        }
+        assert_eq!(attempts, MAX_CONSECUTIVE_START_FAILURES);
+    }
+
+    #[tokio::test]
+    async fn clear_playback_aborts_an_in_flight_prepare_search() {
+        // The lazy match runs inside the prepare task, so its abort handle
+        // covers the search: clearing playback (a skip, stop or leave) cancels
+        // the task and with it the in-flight search.
+        let mut state = GuildState::default();
+        let task = tokio::spawn(std::future::pending::<()>());
+        let abort = task.abort_handle();
+        let generation = state.next_generation();
+        state.playback = Playback::Preparing(Preparing {
+            generation,
+            track: spotify_track("sp1", "One"),
+            spec: PlaybackSpec::default(),
+            retried: false,
+            paused: false,
+            abort,
+        });
+        let cancelled = state.clear_playback().expect("the preparing track");
+        assert_eq!(cancelled.title, "One");
+        let joined = task.await;
+        assert!(
+            joined
+                .expect_err("the prepare task must be cancelled")
+                .is_cancelled(),
+            "the in-flight match must be aborted"
+        );
+        assert!(state.playback.is_idle());
+    }
+
+    #[tokio::test]
+    async fn prepare_track_downloads_a_youtube_track_without_searching() {
+        // A YouTube track goes straight to the download: with no Lavalink
+        // client it still produces a media failure (yt-dlp is missing in this
+        // test), never a search failure.
+        let cache = ResolveCache::new();
+        let ytdlp = YtdlpResolver::new("/nonexistent/yt-dlp").expect("resolver");
+        let outcome = prepare_track(&track("video123"), None, &cache, &ytdlp).await;
+        assert!(
+            matches!(outcome, PreparedOutcome::Failed(StartFailure::Media(_))),
+            "a YouTube track must not search"
+        );
+    }
+
+    #[tokio::test]
+    async fn prepare_track_matches_a_memoised_spotify_track_without_lavalink() {
+        // A Spotify track already in the memo needs no search either: with no
+        // Lavalink client the prepare proceeds straight to the download.
+        let cache = ResolveCache::new();
+        cache.insert("sp1".to_string(), "cachedVid".to_string());
+        let ytdlp = YtdlpResolver::new("/nonexistent/yt-dlp").expect("resolver");
+        let outcome = prepare_track(&spotify_track("sp1", "One"), None, &cache, &ytdlp).await;
+        assert!(
+            matches!(outcome, PreparedOutcome::Failed(StartFailure::Media(_))),
+            "a memoised match must not search"
+        );
+    }
+
+    #[tokio::test]
+    async fn prepare_track_reports_an_unavailable_search_for_an_unmatched_track() {
+        // A Spotify track that needs a search and has no Lavalink client is a
+        // systemic failure (the search could not run), not a no-match.
+        let cache = ResolveCache::new();
+        let ytdlp = YtdlpResolver::new("/nonexistent/yt-dlp").expect("resolver");
+        let outcome = prepare_track(&spotify_track("sp9", "One"), None, &cache, &ytdlp).await;
+        assert!(
+            matches!(
+                outcome,
+                PreparedOutcome::Failed(StartFailure::SearchUnavailable(_))
+            ),
+            "an unmatched track with no search server must stay queued"
+        );
+    }
+
+    #[test]
     fn skipped_notes_are_silent_at_zero() {
         assert_eq!(skipped_live_note(0), "");
         assert!(skipped_live_note(1).contains("1 live stream skipped"));
@@ -5327,11 +5586,6 @@ mod tests {
         assert_eq!(skipped_too_long_note(0), "");
         assert!(skipped_too_long_note(1).contains("1 track longer than 24:00:00 skipped"));
         assert!(skipped_too_long_note(2).contains("2 tracks longer than 24:00:00 skipped"));
-        assert_eq!(unresolved_spotify_note(0), "");
-        assert!(unresolved_spotify_note(1).contains("1 Spotify track could not be matched"));
-        assert!(unresolved_spotify_note(1).contains("was skipped"));
-        assert!(unresolved_spotify_note(3).contains("3 Spotify tracks could not be matched"));
-        assert!(unresolved_spotify_note(3).contains("were skipped"));
     }
 
     #[test]

@@ -1,53 +1,38 @@
-//! Resolution of Lavalink tracks that need mirroring to YouTube.
+//! Matching of Lavalink tracks that need mirroring to YouTube.
 //!
 //! `lavasrc`'s Spotify source reports its tracks with the `spotify` source
 //! name: its mirror step (searching the configured providers, by default
 //! `ytsearch:"%ISRC%"` then `ytsearch:%QUERY%`) only runs in Lavaplayer's
 //! `AudioTrack.process()`, which Piebot never invokes because it does not use
 //! Lavalink's player. So a Spotify single or playlist comes back from
-//! `loadtracks` as Spotify tracks, and Piebot performs the mirror itself:
-//! each [`SpotifyCandidate`] is searched on YouTube with lavasrc's own provider
-//! recipe and the top result's video id is attached to the queued track.
+//! `loadtracks` as Spotify tracks, and Piebot performs the mirror itself: the
+//! track is searched on YouTube with lavasrc's own provider recipe and the top
+//! result's video id is used to stream it.
 //!
-//! The lookups are I/O, so they live here (not in the pure decoder in
-//! [`crate::voice::queue`]) and run bounded-parallel: a 100-track playlist is
-//! resolved with at most [`RESOLVE_CONCURRENCY`] searches in flight, under one
-//! overall [`RESOLVE_TIMEOUT`] budget. When the budget runs out, the tracks
-//! that did resolve are kept and the rest are reported as unresolved rather
-//! than failing the whole `!play`.
+//! The match is **lazy**: a Spotify track is queued unmatched (see
+//! [`crate::voice::queue::TrackSource`]) and matched by
+//! [`match_spotify_track`] just before it plays, in the prepare task. Queueing
+//! a playlist therefore never searches, and searches are only spent on tracks
+//! that actually reach the front of the queue. The lookups are I/O, so they
+//! live here (not in the pure decoder in [`crate::voice::queue`]).
 
-use std::{collections::HashMap, time::Duration};
+use std::time::Duration;
 
-use futures_util::{StreamExt, stream};
 use lavalink_rs::model::track::{Track, TrackLoadData};
 use tracing::{debug, warn};
 
 use crate::voice::{
     lavalink::LavalinkClient,
-    queue::{SpotifyCandidate, UNKNOWN_DURATION_THRESHOLD_MS, is_supported_source},
+    queue::{QueuedTrack, TrackSource, UNKNOWN_DURATION_THRESHOLD_MS, is_supported_source},
 };
 
-/// How many YouTube searches run at once while resolving one load result.
-/// Bounded so a 100-track playlist does not open 100 requests at the node.
-pub const RESOLVE_CONCURRENCY: usize = 8;
-
-/// How long one `ytsearch:` lookup may take. Matches the `!play` lookup
-/// timeout: a single stuck query falls through to the next provider query
-/// instead of holding the whole resolution.
+/// How long one `ytsearch:` lookup may take. A single stuck query falls through
+/// to the next provider query instead of holding the match.
 const SEARCH_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The overall budget for resolving every candidate of one load result. A
-/// 100-track playlist at ~100 ms per search and [`RESOLVE_CONCURRENCY`] in
-/// flight needs ~1-3 s, so this is a generous safety net. It is chosen so the
-/// worst-case `!play` still answers before the play reply wait
-/// (`PLAY_REPLY_TIMEOUT`, 60 s): a pending join (10 s) + the initial Lavalink
-/// lookup (10 s) + this budget (30 s) = 50 s < 60 s. When it expires, what
-/// resolved so far is queued and the rest counts as unresolved.
-const RESOLVE_TIMEOUT: Duration = Duration::from_secs(30);
-
 /// The most `spotify id -> youtube id` pairs kept in the memo before it is
-/// dropped wholesale. The memo is a pure latency optimization (replaying a
-/// saved Spotify playlist skips the searches), so a crude reset is fine.
+/// dropped wholesale. The memo is a pure latency optimization (replaying the
+/// same Spotify track skips its search), so a crude reset is fine.
 pub const MAX_MEMO_ENTRIES: usize = 4096;
 
 /// The search queries for one Spotify track, in the order lavasrc's default
@@ -55,7 +40,7 @@ pub const MAX_MEMO_ENTRIES: usize = 4096;
 /// lavasrc does), then `title author` unless the author is `unknown`.
 ///
 /// A track with no ISRC and no title has nothing searchable and yields no
-/// query (the caller reports it as unresolved).
+/// query (the lazy match reports it as unmatched).
 #[must_use]
 pub fn search_queries(isrc: Option<&str>, title: &str, author: &str) -> Vec<String> {
     let mut queries = Vec::new();
@@ -187,129 +172,141 @@ impl ResolveCache {
     }
 }
 
-/// Resolves each distinct Spotify track to a YouTube video id, bounded-parallel
-/// and under one overall [`RESOLVE_TIMEOUT`] budget.
+/// Resolves one queued track to the YouTube video id to stream: a YouTube
+/// track is already identified, and a Spotify track is matched by searching
+/// YouTube (the memo first).
 ///
-/// The result maps the Spotify track id to its YouTube video id; tracks that
-/// did not resolve (no search hit, or the budget expired) are absent from the
-/// map, and the caller reports them as unresolved. Returning a map rather than
-/// tracks lets the caller rebuild the load result in its original order and
-/// deduplicates repeated tracks (a playlist listing the same song twice only
-/// searches once).
-pub async fn resolve_spotify_ids(
-    lavalink: &LavalinkClient,
-    candidates: &[SpotifyCandidate],
-    cache: &ResolveCache,
-) -> HashMap<String, String> {
-    // Distinct ids only, in first-seen order; memo hits never search.
-    let mut unique: Vec<&SpotifyCandidate> = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    let mut resolved: HashMap<String, String> = HashMap::new();
-    for candidate in candidates {
-        if !seen.insert(candidate.identifier.as_str()) {
-            continue;
-        }
-        if let Some(youtube_id) = cache.get(&candidate.identifier) {
-            resolved.insert(candidate.identifier.clone(), youtube_id);
-            continue;
-        }
-        unique.push(candidate);
-    }
-    if unique.is_empty() {
-        return resolved;
-    }
-
-    let deadline = tokio::time::Instant::now() + RESOLVE_TIMEOUT;
-    let mut stream = stream::iter(unique.into_iter().cloned())
-        .map(|candidate| async move {
-            let youtube_id = resolve_one(lavalink, &candidate, cache).await;
-            (candidate.identifier, youtube_id)
-        })
-        .buffer_unordered(RESOLVE_CONCURRENCY);
-
-    loop {
-        match tokio::time::timeout_at(deadline, stream.next()).await {
-            Ok(Some((spotify_id, Some(youtube_id)))) => {
-                resolved.insert(spotify_id, youtube_id);
-            }
-            Ok(Some((spotify_id, None))) => {
-                debug!(%spotify_id, "A Spotify track did not resolve to a YouTube track.");
-            }
-            Ok(None) => break,
-            Err(_) => {
-                warn!("Spotify resolution ran out of its budget; queueing what resolved.");
-                break;
-            }
-        }
-    }
-    resolved
+/// The three outcomes are deliberately distinct: a search that ran and found
+/// nothing usable is about the track ([`SpotifyMatch::NoMatch`], the caller
+/// skips it), while a search that could not run at all is systemic
+/// ([`SpotifyMatch::SearchUnavailable`], the caller keeps the track queued).
+pub enum SpotifyMatch {
+    /// The validated YouTube video id to stream.
+    Matched(String),
+    /// YouTube searches ran but no hit was an acceptable match: this track has
+    /// no playable YouTube mirror.
+    NoMatch,
+    /// The search could not run (Lavalink unreachable or every query timed
+    /// out): systemic, and the track may match once the server is back.
+    SearchUnavailable(String),
 }
 
-/// Validates one search result against `candidate` and memoises it only when it
-/// is a valid match, returning the YouTube video id. A rejected hit (wrong
-/// duration, live, wrong source) never reaches the memo, so a later `!play`
-/// retries the search instead of replaying an unrelated video.
+impl SpotifyMatch {
+    /// Whether the search could not run at all.
+    #[cfg(test)]
+    #[must_use]
+    pub fn is_unavailable(&self) -> bool {
+        matches!(self, Self::SearchUnavailable(_))
+    }
+}
+
+/// The memoized YouTube video id for `track`, if it was matched before (or is
+/// already a YouTube track). A hit needs no search and no Lavalink at all.
 #[must_use]
-fn accept_match(
-    result: &Track,
-    candidate: &SpotifyCandidate,
-    cache: &ResolveCache,
-) -> Option<String> {
-    let youtube_id = pick_youtube_id(result, candidate.duration_ms)?;
-    cache.insert(candidate.identifier.clone(), youtube_id.clone());
-    Some(youtube_id)
+pub fn memoized_video_id(cache: &ResolveCache, track: &QueuedTrack) -> Option<String> {
+    match &track.source {
+        TrackSource::YouTube { video_id } => Some(video_id.clone()),
+        TrackSource::Spotify { track_id, .. } => cache.get(track_id),
+    }
 }
 
-/// Resolves one candidate: the memo first, then each search query in order.
-/// Returns `None` when no query produced an acceptable YouTube track.
-async fn resolve_one(
+/// Matches one queued track to the YouTube video id to stream. For a Spotify
+/// track this is the lazy mirror: the memo is checked first, then each search
+/// query in order (lavasrc's provider recipe). A YouTube track is already
+/// identified and is returned as-is.
+///
+/// Only an actual search can fail systemically: when every query failed with a
+/// Lavalink error or a timeout (and none got an answer at all) the outcome is
+/// [`SpotifyMatch::SearchUnavailable`] so the caller can keep the track
+/// queued. A query that answered without an acceptable hit means the track has
+/// no playable match. Only a validated hit is ever memoised.
+pub async fn match_spotify_track(
     lavalink: &LavalinkClient,
-    candidate: &SpotifyCandidate,
     cache: &ResolveCache,
-) -> Option<String> {
-    for query in search_queries(
-        candidate.isrc.as_deref(),
-        &candidate.title,
-        &candidate.author,
-    ) {
+    track: &QueuedTrack,
+) -> SpotifyMatch {
+    let (track_id, isrc) = match &track.source {
+        TrackSource::YouTube { video_id } => return SpotifyMatch::Matched(video_id.clone()),
+        TrackSource::Spotify { track_id, isrc } => (track_id.as_str(), isrc.as_deref()),
+    };
+    if let Some(video_id) = cache.get(track_id) {
+        return SpotifyMatch::Matched(video_id);
+    }
+    // Whether any search query got an answer at all: distinguishes "searched,
+    // no usable match" (about the track) from "the search never ran"
+    // (systemic).
+    let mut answered = false;
+    let mut failure: Option<String> = None;
+    for query in search_queries(isrc, &track.title, &track.author) {
         let result = match tokio::time::timeout(SEARCH_TIMEOUT, lavalink.load_tracks(&query)).await
         {
             Ok(Ok(result)) => result,
             Ok(Err(err)) => {
                 warn!(
-                    spotify_id = %candidate.identifier,
+                    spotify_id = %track_id,
                     %query,
                     "YouTube search for a Spotify track failed: {err}"
                 );
+                failure = Some(format!("the YouTube search failed: {err}"));
                 continue;
             }
             Err(_) => {
                 warn!(
-                    spotify_id = %candidate.identifier,
+                    spotify_id = %track_id,
                     %query,
                     "YouTube search for a Spotify track timed out"
                 );
+                failure = Some("the YouTube search timed out".to_string());
                 continue;
             }
         };
+        answered = true;
         // `accept_match` validates the source, liveness, and duration, so only
         // a verified match is ever memoised (a wrong-length hit falls through
         // to the next query instead of being cached).
-        if let Some(youtube_id) = accept_match(&result, candidate, cache) {
-            return Some(youtube_id);
+        if let Some(video_id) = accept_match(&result, track_id, track.duration_ms, cache) {
+            return SpotifyMatch::Matched(video_id);
         }
         debug!(
-            spotify_id = %candidate.identifier,
+            spotify_id = %track_id,
             %query,
             "No usable YouTube match for a Spotify search query."
         );
     }
-    debug!(
-        spotify_id = %candidate.identifier,
-        title = %candidate.title,
-        "Could not resolve a Spotify track to YouTube."
-    );
-    None
+    if answered {
+        debug!(
+            spotify_id = %track_id,
+            title = %track.title,
+            "Could not match a Spotify track to YouTube."
+        );
+        SpotifyMatch::NoMatch
+    } else if let Some(failure) = failure {
+        SpotifyMatch::SearchUnavailable(failure)
+    } else {
+        // Nothing searchable at all (no ISRC and no title).
+        debug!(
+            spotify_id = %track_id,
+            "A Spotify track has no ISRC and no title to search for."
+        );
+        SpotifyMatch::NoMatch
+    }
+}
+
+/// Validates one search result against the Spotify track's expected duration
+/// and memoises it only when it is a valid match, returning the YouTube video
+/// id. A rejected hit (wrong duration, live, wrong source) never reaches the
+/// memo, so a later attempt retries the search instead of replaying an
+/// unrelated video.
+#[must_use]
+fn accept_match(
+    result: &Track,
+    spotify_id: &str,
+    expected_duration_ms: u64,
+    cache: &ResolveCache,
+) -> Option<String> {
+    let youtube_id = pick_youtube_id(result, expected_duration_ms)?;
+    cache.insert(spotify_id.to_string(), youtube_id.clone());
+    Some(youtube_id)
 }
 
 #[cfg(test)]
@@ -545,18 +542,11 @@ mod tests {
     #[test]
     fn only_a_validated_match_is_memoised() {
         let cache = ResolveCache::new();
-        let candidate = SpotifyCandidate {
-            identifier: "sp1".to_string(),
-            title: "One".to_string(),
-            author: "Artist".to_string(),
-            duration_ms: 200_000,
-            isrc: Some("USRC17607839".to_string()),
-        };
         // A wrong-length hit is rejected and, crucially, NOT memoised.
         let wrong = result(search_result(vec![track_json_with_length(
             "youtube", "wrong", "One", false, 400_000,
         )]));
-        assert_eq!(accept_match(&wrong, &candidate, &cache), None);
+        assert_eq!(accept_match(&wrong, "sp1", 200_000, &cache), None);
         assert_eq!(cache.get("sp1"), None);
         assert_eq!(cache.len(), 0);
 
@@ -565,10 +555,53 @@ mod tests {
             "youtube", "good", "One", false, 202_000,
         )]));
         assert_eq!(
-            accept_match(&good, &candidate, &cache),
+            accept_match(&good, "sp1", 200_000, &cache),
             Some("good".to_string())
         );
         assert_eq!(cache.get("sp1"), Some("good".to_string()));
+    }
+
+    fn spotify_track(track_id: &str) -> QueuedTrack {
+        QueuedTrack {
+            source: TrackSource::Spotify {
+                track_id: track_id.to_string(),
+                isrc: Some("USRC17607839".to_string()),
+            },
+            title: "One".to_string(),
+            author: "Artist".to_string(),
+            duration_ms: 200_000,
+            requester: None,
+        }
+    }
+
+    #[test]
+    fn a_memoised_match_and_a_youtube_track_need_no_search() {
+        let cache = ResolveCache::new();
+        // A Spotify track matched before is served from the memo.
+        let track = spotify_track("sp1");
+        assert_eq!(memoized_video_id(&cache, &track), None);
+        cache.insert("sp1".to_string(), "vid1".to_string());
+        assert_eq!(memoized_video_id(&cache, &track), Some("vid1".to_string()));
+        // A YouTube track is already identified: its own video id, no memo.
+        let youtube = QueuedTrack {
+            source: TrackSource::YouTube {
+                video_id: "abc123".to_string(),
+            },
+            ..spotify_track("unused")
+        };
+        assert_eq!(
+            memoized_video_id(&cache, &youtube),
+            Some("abc123".to_string())
+        );
+    }
+
+    #[test]
+    fn a_match_outcome_tells_a_track_failure_from_a_server_failure() {
+        // The three outcomes the prepare task routes differently: a match, a
+        // track with no usable match, and a search that could not run.
+        assert!(!SpotifyMatch::Matched("vid1".to_string()).is_unavailable());
+        assert!(!SpotifyMatch::NoMatch.is_unavailable());
+        assert!(SpotifyMatch::SearchUnavailable("down".to_string()).is_unavailable());
     }
 
     #[test]

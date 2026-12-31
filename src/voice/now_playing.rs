@@ -390,8 +390,9 @@ mod tests {
 
     fn track(title: &str, author: &str, duration_ms: u64) -> QueuedTrack {
         QueuedTrack {
-            identifier: title.to_string(),
-            source_name: "youtube".to_string(),
+            source: crate::voice::queue::TrackSource::YouTube {
+                video_id: title.to_string(),
+            },
             title: title.to_string(),
             author: author.to_string(),
             duration_ms,

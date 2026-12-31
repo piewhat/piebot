@@ -84,43 +84,46 @@ pub fn lookup_name(name: &str) -> &str {
 
 /// How a queue snapshot is turned into stored tracks.
 ///
-/// Only tracks the playback adapter can stream are saved: the queue's
-/// `source_name` must be the supported source (YouTube), matching what
-/// `!play` would accept. A queue entry from another source can only exist if
-/// the queue was populated another way; it is skipped rather than stored in a
-/// form that could never play.
+/// Only tracks with a YouTube video id are saved: a queued track is either a
+/// ready YouTube entry or a Spotify entry still awaiting its lazy match (see
+/// [`crate::voice::queue::TrackSource`]). An unmatched Spotify track has no
+/// video id to store (saved rows hold one, and the media cache is keyed by
+/// it), so it is skipped rather than stored in a form that could never play.
 ///
 /// The result is capped at [`MAX_TRACKS_PER_PLAYLIST`]; `left_out` is how many
 /// valid tracks were dropped by the cap (for the reply).
 #[must_use]
 pub fn to_saved_tracks(queue: &[QueuedTrack]) -> (Vec<SavedTrack>, usize) {
-    let mut supported: Vec<SavedTrack> = queue
+    let mut saveable: Vec<SavedTrack> = queue
         .iter()
-        .filter(|track| crate::voice::queue::is_supported_source(&track.source_name))
-        .map(|track| SavedTrack {
-            identifier: track.identifier.clone(),
-            title: track.title.clone(),
-            author: track.author.clone(),
-            duration_ms: i64::try_from(track.duration_ms).unwrap_or(i64::MAX),
+        .filter_map(|track| {
+            let video_id = track.video_id()?;
+            Some(SavedTrack {
+                identifier: video_id.to_string(),
+                title: track.title.clone(),
+                author: track.author.clone(),
+                duration_ms: i64::try_from(track.duration_ms).unwrap_or(i64::MAX),
+            })
         })
         .collect();
-    let left_out = supported.len().saturating_sub(MAX_TRACKS_PER_PLAYLIST);
-    supported.truncate(MAX_TRACKS_PER_PLAYLIST);
-    (supported, left_out)
+    let left_out = saveable.len().saturating_sub(MAX_TRACKS_PER_PLAYLIST);
+    saveable.truncate(MAX_TRACKS_PER_PLAYLIST);
+    (saveable, left_out)
 }
 
 /// Turns stored tracks back into queue entries for playback.
 ///
-/// Stored tracks are always from the supported source (a save only keeps
-/// those), so the source name is [`crate::voice::queue::SUPPORTED_SOURCE`];
+/// Stored tracks are always YouTube video ids (a save only keeps those), so
+/// each becomes a ready [`crate::voice::queue::TrackSource::YouTube`] entry;
 /// durations are clamped back into `u64` for the queue.
 #[must_use]
 pub fn to_queued_tracks(tracks: Vec<SavedTrack>) -> Vec<QueuedTrack> {
     tracks
         .into_iter()
         .map(|track| QueuedTrack {
-            identifier: track.identifier,
-            source_name: crate::voice::queue::SUPPORTED_SOURCE.to_string(),
+            source: crate::voice::queue::TrackSource::YouTube {
+                video_id: track.identifier,
+            },
             title: track.title,
             author: track.author,
             duration_ms: u64::try_from(track.duration_ms.max(0)).unwrap_or(u64::MAX),
@@ -474,9 +477,17 @@ mod tests {
     }
 
     fn queued(identifier: &str, source: &str) -> QueuedTrack {
+        let source = match source {
+            "youtube" => crate::voice::queue::TrackSource::YouTube {
+                video_id: identifier.to_string(),
+            },
+            _ => crate::voice::queue::TrackSource::Spotify {
+                track_id: identifier.to_string(),
+                isrc: None,
+            },
+        };
         QueuedTrack {
-            identifier: identifier.to_string(),
-            source_name: source.to_string(),
+            source,
             title: format!("Title {identifier}"),
             author: "Artist".to_string(),
             duration_ms: 60_000,
@@ -514,15 +525,16 @@ mod tests {
     }
 
     #[test]
-    fn save_conversion_keeps_supported_sources_in_order() {
+    fn save_conversion_keeps_only_tracks_with_a_video_id_in_order() {
         let queue = vec![
             queued("a", "youtube"),
-            queued("b", "soundcloud"),
+            queued("sp1", "spotify"),
             queued("c", "youtube"),
         ];
         let (tracks, left_out) = to_saved_tracks(&queue);
         assert_eq!(left_out, 0);
         let ids: Vec<&str> = tracks.iter().map(|t| t.identifier.as_str()).collect();
+        // The unmatched Spotify entry has no video id to store: it is skipped.
         assert_eq!(ids, ["a", "c"]);
         assert_eq!(tracks[0].duration_ms, 60_000);
         assert_eq!(tracks[0].title, "Title a");
@@ -546,13 +558,14 @@ mod tests {
     }
 
     #[test]
-    fn queued_conversion_uses_the_supported_source_and_clears_requester() {
+    fn queued_conversion_produces_a_ready_youtube_track_and_clears_requester() {
         let queued_tracks = to_queued_tracks(vec![saved("v1", 123_000)]);
         assert_eq!(queued_tracks.len(), 1);
-        assert_eq!(queued_tracks[0].identifier, "v1");
         assert_eq!(
-            queued_tracks[0].source_name,
-            crate::voice::queue::SUPPORTED_SOURCE
+            queued_tracks[0].source,
+            crate::voice::queue::TrackSource::YouTube {
+                video_id: "v1".to_string()
+            }
         );
         assert_eq!(queued_tracks[0].duration_ms, 123_000);
         assert!(queued_tracks[0].requester.is_none());

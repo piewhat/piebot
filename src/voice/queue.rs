@@ -53,34 +53,38 @@ pub const SPOTIFY_SOURCE: &str = "spotify";
 /// rejected when the load result is decoded, not left to fail at playback.
 pub const SUPPORTED_SOURCE: &str = "youtube";
 
-/// A Spotify track awaiting its YouTube mirror. It carries the metadata the
-/// YouTube search needs (the ISRC when present, the title and the author) and
-/// the Spotify id used as the memo key.
+/// Where a queued track's audio comes from.
+///
+/// A YouTube track is ready to download with yt-dlp. A Spotify track carries
+/// the Spotify id and ISRC the YouTube search needs: it is matched to a
+/// YouTube video id lazily, in the prepare task just before it plays (see
+/// [`crate::voice::resolve`]), so queueing a playlist never searches.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SpotifyCandidate {
-    /// The Spotify track id (the memo key for the resolution).
-    pub identifier: String,
-    /// The track title (the search query's `%QUERY%` part).
-    pub title: String,
-    /// The track author/artist (part of `%QUERY%`).
-    pub author: String,
-    /// The track duration in milliseconds (kept for the queued track), or `0`
-    /// when it is unknown (see [`known_duration`]).
-    pub duration_ms: u64,
-    /// The track's ISRC, when the source reported one.
-    pub isrc: Option<String>,
+pub enum TrackSource {
+    /// A ready-to-stream YouTube track, identified by its video id.
+    YouTube {
+        /// The YouTube video id yt-dlp resolves to a media stream.
+        video_id: String,
+    },
+    /// A Spotify track awaiting its YouTube mirror. The metadata the search
+    /// needs (title, author, duration) lives on the [`QueuedTrack`].
+    Spotify {
+        /// The Spotify track id: the search memo key.
+        track_id: String,
+        /// The track's ISRC, when the source reported one.
+        isrc: Option<String>,
+    },
 }
 
-/// A track as the bot cares about it. The source-specific identifier (a
-/// YouTube video id) is resolved to a direct media URL with yt-dlp; the
-/// encoded Lavalink track is deliberately not retained because Piebot does
-/// not use Lavalink's player endpoint.
+/// A track as the bot cares about it. The source (a YouTube video id, or a
+/// Spotify track id not yet matched) is resolved to a direct media URL with
+/// yt-dlp in the prepare task; the encoded Lavalink track is deliberately not
+/// retained because Piebot does not use Lavalink's player endpoint.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueuedTrack {
-    /// Source-specific identifier (a YouTube video ID for YouTube tracks).
-    pub identifier: String,
-    /// Lavalink source name, e.g. `youtube`.
-    pub source_name: String,
+    /// Where the track's audio comes from: a YouTube video id to download, or
+    /// a Spotify track to match to one first.
+    pub source: TrackSource,
     /// The track title (for `!queue` and "now playing" messages).
     pub title: String,
     /// The track author/uploader (for `!queue` and "now playing" messages).
@@ -92,6 +96,30 @@ pub struct QueuedTrack {
     /// so the now-playing embed can credit the requester; it survives `!prev`
     /// and queue reshuffles because it travels with the track.
     pub requester: Option<String>,
+}
+
+impl QueuedTrack {
+    /// A stable identity for this track: the YouTube video id, or the Spotify
+    /// track id while it is still unmatched. Used to tie a `SourceClosed`
+    /// recovery to the track it interrupted. The source prefix keeps a
+    /// Spotify id from colliding with a video id.
+    #[must_use]
+    pub fn identity(&self) -> String {
+        match &self.source {
+            TrackSource::YouTube { video_id } => format!("youtube:{video_id}"),
+            TrackSource::Spotify { track_id, .. } => format!("spotify:{track_id}"),
+        }
+    }
+
+    /// The YouTube video id this track is fetched from, once it has one: a
+    /// Spotify track has no video id until its prepare matches it.
+    #[must_use]
+    pub fn video_id(&self) -> Option<&str> {
+        match &self.source {
+            TrackSource::YouTube { video_id } => Some(video_id),
+            TrackSource::Spotify { .. } => None,
+        }
+    }
 }
 
 /// Formats a duration in milliseconds as `m:ss` (or `h:mm:ss` for long
@@ -300,81 +328,14 @@ impl TrackHistory {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DecodedTracks {
     /// The result's playable entries in playlist order: ready YouTube tracks
-    /// plus the Spotify ones still awaiting their YouTube mirror.
-    pub entries: Vec<DecodedEntry>,
+    /// plus the Spotify ones still awaiting their YouTube match.
+    pub entries: Vec<QueuedTrack>,
     /// Live streams dropped from the result (this playback path downloads a
     /// finite track; a live stream never ends and cannot be ranged-fetched).
     pub skipped_live: usize,
     /// Tracks dropped from the result because they are longer than
     /// [`MAX_TRACK_DURATION_MS`].
     pub skipped_too_long: usize,
-}
-
-/// One playable entry from a load result: a YouTube track ready to queue, or
-/// a Spotify track that still needs the async YouTube mirror (see
-/// [`crate::voice::resolve`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DecodedEntry {
-    /// A ready-to-stream YouTube track.
-    Ready(QueuedTrack),
-    /// A Spotify track awaiting its YouTube mirror.
-    Spotify(SpotifyCandidate),
-}
-
-impl DecodedTracks {
-    /// The Spotify candidates that need the async YouTube mirror, in playlist
-    /// order. Empty for a pure YouTube result.
-    #[must_use]
-    pub fn spotify_candidates(&self) -> Vec<SpotifyCandidate> {
-        self.entries
-            .iter()
-            .filter_map(|entry| match entry {
-                DecodedEntry::Spotify(candidate) => Some(candidate.clone()),
-                DecodedEntry::Ready(_) => None,
-            })
-            .collect()
-    }
-
-    /// Folds the resolved `spotify id -> youtube id` map into the ordered
-    /// entries: ready tracks pass through untouched, a Spotify entry whose id
-    /// resolved becomes a YouTube track carrying the Spotify metadata, and one
-    /// that did not resolve is dropped and counted. Order is preserved.
-    #[must_use]
-    pub fn into_queue(
-        self,
-        resolved: &std::collections::HashMap<String, String>,
-    ) -> (Vec<QueuedTrack>, usize) {
-        let mut tracks = Vec::new();
-        let mut unresolved = 0;
-        for entry in self.entries {
-            match entry {
-                DecodedEntry::Ready(track) => tracks.push(track),
-                DecodedEntry::Spotify(candidate) => match resolved.get(&candidate.identifier) {
-                    Some(youtube_id) => tracks.push(candidate.into_queued(youtube_id.clone())),
-                    None => unresolved += 1,
-                },
-            }
-        }
-        (tracks, unresolved)
-    }
-}
-
-impl SpotifyCandidate {
-    /// Builds the queued YouTube track for a resolved Spotify candidate: the
-    /// Spotify metadata is kept (title, author, duration is what the user
-    /// asked for, and a YouTube hit often carries a decorated title like
-    /// `Song (Official Video)`); only the identifier and source change.
-    #[must_use]
-    pub fn into_queued(self, youtube_id: String) -> QueuedTrack {
-        QueuedTrack {
-            identifier: youtube_id,
-            source_name: SUPPORTED_SOURCE.to_string(),
-            title: self.title,
-            author: self.author,
-            duration_ms: self.duration_ms,
-            requester: None,
-        }
-    }
 }
 
 /// Converts a typed Lavalink v4 load result into the tracks Piebot queues.
@@ -389,9 +350,10 @@ impl SpotifyCandidate {
 /// backstop, [`MAX_PENDING`]).
 ///
 /// Only YouTube tracks can be streamed (their video id is resolved with
-/// yt-dlp). Spotify tracks are not rejected: they are returned as
-/// [`SpotifyCandidate`]s for the async YouTube mirror in
-/// [`crate::voice::resolve`], since lavasrc only mirrors them in Lavaplayer's
+/// yt-dlp). Spotify tracks are not rejected and are not searched here: they
+/// are queued as [`TrackSource::Spotify`] entries and matched to a YouTube
+/// video lazily, just before they play, in the prepare task (see
+/// [`crate::voice::resolve`]), since lavasrc only mirrors them in Lavaplayer's
 /// `process()` and not in the `loadtracks` response. Any other source is
 /// filtered out here, and live streams are dropped because this path fetches a
 /// finite media file. A result containing only unsupported or live tracks is
@@ -434,9 +396,9 @@ pub fn decode_load_result(result: Track) -> Result<DecodedTracks, String> {
             continue;
         }
         if spotify {
-            entries.push(DecodedEntry::Spotify(spotify_candidate(track)));
+            entries.push(spotify_track(track));
         } else {
-            entries.push(DecodedEntry::Ready(queued_track(track)));
+            entries.push(queued_track(track));
         }
     }
 
@@ -492,13 +454,19 @@ fn duration_exceeds_limit(length_ms: u64) -> bool {
     known_duration(length_ms) > MAX_TRACK_DURATION_MS
 }
 
-fn spotify_candidate(track: TrackData) -> SpotifyCandidate {
-    SpotifyCandidate {
-        identifier: track.info.identifier,
+/// Builds the queued track for a Spotify source entry: it stays unmatched
+/// (no search happens at queue time) and keeps the Spotify id and ISRC the
+/// prepare task's match needs.
+fn spotify_track(track: TrackData) -> QueuedTrack {
+    QueuedTrack {
+        source: TrackSource::Spotify {
+            track_id: track.info.identifier,
+            isrc: track.info.isrc.filter(|isrc| !isrc.trim().is_empty()),
+        },
         title: track.info.title,
         author: track.info.author,
         duration_ms: known_duration(track.info.length),
-        isrc: track.info.isrc.filter(|isrc| !isrc.trim().is_empty()),
+        requester: None,
     }
 }
 
@@ -553,8 +521,9 @@ fn unsupported_source_message(tracks: &[TrackData]) -> String {
 
 fn queued_track(track: TrackData) -> QueuedTrack {
     QueuedTrack {
-        identifier: track.info.identifier,
-        source_name: track.info.source_name,
+        source: TrackSource::YouTube {
+            video_id: track.info.identifier,
+        },
         title: track.info.title,
         author: track.info.author,
         duration_ms: known_duration(track.info.length),
@@ -570,20 +539,16 @@ mod tests {
         serde_json::from_value(value).expect("valid Lavalink track response")
     }
 
-    /// Folds a decoded result into queue tracks, resolving every Spotify
-    /// candidate to a deterministic `yt-<spotify id>` video id.
-    fn resolved_tracks(decoded: DecodedTracks) -> Vec<QueuedTrack> {
-        let resolved: std::collections::HashMap<String, String> = decoded
-            .spotify_candidates()
-            .into_iter()
-            .map(|candidate| {
-                let youtube_id = format!("yt-{}", candidate.identifier);
-                (candidate.identifier, youtube_id)
-            })
-            .collect();
-        let (tracks, unresolved) = decoded.into_queue(&resolved);
-        assert_eq!(unresolved, 0);
-        tracks
+    fn decoded_tracks(decoded: DecodedTracks) -> Vec<QueuedTrack> {
+        decoded.entries
+    }
+
+    /// The unmatched Spotify source for `track_id`.
+    fn spotify_source(track_id: &str, isrc: Option<&str>) -> TrackSource {
+        TrackSource::Spotify {
+            track_id: track_id.to_string(),
+            isrc: isrc.map(str::to_string),
+        }
     }
 
     fn spotify_json(identifier: &str, title: &str, author: &str, isrc: &str) -> serde_json::Value {
@@ -687,13 +652,18 @@ mod tests {
 
     fn queued_track_from_test(title: &str) -> QueuedTrack {
         QueuedTrack {
-            identifier: title.to_string(),
-            source_name: "youtube".to_string(),
+            source: TrackSource::YouTube {
+                video_id: title.to_string(),
+            },
             title: title.to_string(),
             author: "author".to_string(),
             duration_ms: 60_000,
             requester: None,
         }
+    }
+
+    fn youtube_id(track: &QueuedTrack) -> Option<&str> {
+        track.video_id()
     }
 
     #[test]
@@ -789,10 +759,9 @@ mod tests {
         ))))
         .expect("decodes");
         assert_eq!(decoded.skipped_live, 0);
-        let tracks = resolved_tracks(decoded);
+        let tracks = decoded_tracks(decoded);
         assert_eq!(tracks.len(), 1);
-        assert_eq!(tracks[0].identifier, "video123");
-        assert_eq!(tracks[0].source_name, "youtube");
+        assert_eq!(youtube_id(&tracks[0]), Some("video123"));
         assert_eq!(tracks[0].title, "Song");
         assert_eq!(tracks[0].author, "Artist");
         assert_eq!(tracks[0].duration_ms, 210_000);
@@ -823,7 +792,6 @@ mod tests {
         let decoded = decode_load_result(result(value)).expect("decodes");
         assert_eq!(decoded.skipped_live, 1);
         assert_eq!(decoded.entries.len(), 1);
-        assert_eq!(resolved_tracks(decoded).len(), 1);
     }
 
     #[test]
@@ -835,7 +803,7 @@ mod tests {
                 track_json("b", "Two", "y", 2)
             ]
         });
-        let tracks = resolved_tracks(decode_load_result(result(value)).expect("decodes"));
+        let tracks = decoded_tracks(decode_load_result(result(value)).expect("decodes"));
         assert_eq!(tracks.len(), 1);
         assert_eq!(tracks[0].title, "One");
     }
@@ -853,10 +821,10 @@ mod tests {
                 "pluginInfo": {}
             }
         });
-        let tracks = resolved_tracks(decode_load_result(result(value)).expect("decodes"));
+        let tracks = decoded_tracks(decode_load_result(result(value)).expect("decodes"));
         assert_eq!(tracks.len(), 2);
-        assert_eq!(tracks[0].identifier, "a");
-        assert_eq!(tracks[1].identifier, "b");
+        assert_eq!(youtube_id(&tracks[0]), Some("a"));
+        assert_eq!(youtube_id(&tracks[1]), Some("b"));
     }
 
     #[test]
@@ -873,10 +841,10 @@ mod tests {
                 "pluginInfo": {}
             }
         });
-        let tracks = resolved_tracks(decode_load_result(result(value)).expect("decodes"));
+        let tracks = decoded_tracks(decode_load_result(result(value)).expect("decodes"));
         assert_eq!(tracks.len(), 2);
-        assert_eq!(tracks[0].identifier, "a");
-        assert_eq!(tracks[1].identifier, "b");
+        assert_eq!(youtube_id(&tracks[0]), Some("a"));
+        assert_eq!(youtube_id(&tracks[1]), Some("b"));
     }
 
     #[test]
@@ -909,16 +877,21 @@ mod tests {
     }
 
     #[test]
-    fn decode_spotify_single_becomes_a_candidate_with_its_isrc() {
+    fn decode_spotify_single_becomes_an_unmatched_spotify_track_with_its_isrc() {
         let value = single_result(spotify_json("sp1", "Song", "Artist", "US-RC1-76-07839"));
         let decoded = decode_load_result(result(value)).expect("decodes");
-        let candidates = decoded.spotify_candidates();
-        assert_eq!(candidates.len(), 1);
-        assert_eq!(candidates[0].identifier, "sp1");
-        assert_eq!(candidates[0].title, "Song");
-        assert_eq!(candidates[0].author, "Artist");
-        assert_eq!(candidates[0].duration_ms, 180_000);
-        assert_eq!(candidates[0].isrc.as_deref(), Some("US-RC1-76-07839"));
+        assert_eq!(decoded.entries.len(), 1);
+        let track = &decoded.entries[0];
+        assert_eq!(
+            track.source,
+            TrackSource::Spotify {
+                track_id: "sp1".to_string(),
+                isrc: Some("US-RC1-76-07839".to_string()),
+            }
+        );
+        assert_eq!(track.title, "Song");
+        assert_eq!(track.author, "Artist");
+        assert_eq!(track.duration_ms, 180_000);
     }
 
     #[test]
@@ -936,35 +909,44 @@ mod tests {
             }
         });
         let decoded = decode_load_result(result(value)).expect("decodes");
-        assert_eq!(decoded.spotify_candidates().len(), 2);
-        let tracks = resolved_tracks(decoded);
+        let tracks = decoded_tracks(decoded);
         assert_eq!(tracks.len(), 3);
-        assert_eq!(tracks[0].identifier, "yt-sp1");
-        assert_eq!(tracks[0].source_name, "youtube");
+        // The Spotify entries stay queued, unmatched, with their metadata;
+        // the YouTube entry keeps its video id.
+        assert_eq!(tracks[0].source, spotify_source("sp1", Some("ISRC1")));
         assert_eq!(tracks[0].title, "One");
-        assert_eq!(tracks[1].identifier, "y1");
-        assert_eq!(tracks[2].identifier, "yt-sp2");
+        assert_eq!(youtube_id(&tracks[1]), Some("y1"));
+        assert_eq!(tracks[2].source, spotify_source("sp2", Some("ISRC2")));
     }
 
     #[test]
-    fn unresolved_spotify_candidates_are_dropped_and_counted() {
+    fn decode_queues_every_spotify_entry_without_matching_it() {
+        // A big Spotify playlist is queued in full, every entry unmatched and
+        // carrying its own metadata: no entry is dropped for lacking a match
+        // and nothing searches at decode time.
+        let count = 1_000;
+        let tracks: Vec<_> = (0..count)
+            .map(|i| spotify_json(&format!("sp{i}"), &format!("Song {i}"), "Artist", "ISRC"))
+            .collect();
         let value = serde_json::json!({
             "loadType": "playlist",
             "data": {
-                "info": { "name": "Mix", "selectedTrack": 0 },
-                "tracks": [
-                    spotify_json("sp1", "One", "Artist", "ISRC1"),
-                    spotify_json("sp2", "Two", "Artist", "ISRC2")
-                ],
+                "info": { "name": "Big Spotify", "selectedTrack": 0 },
+                "tracks": tracks,
                 "pluginInfo": {}
             }
         });
         let decoded = decode_load_result(result(value)).expect("decodes");
-        let resolved = std::collections::HashMap::from([("sp1".to_string(), "yt-sp1".to_string())]);
-        let (tracks, unresolved) = decoded.into_queue(&resolved);
-        assert_eq!(tracks.len(), 1);
-        assert_eq!(tracks[0].identifier, "yt-sp1");
-        assert_eq!(unresolved, 1);
+        assert_eq!(decoded.entries.len(), count);
+        assert!(
+            decoded
+                .entries
+                .iter()
+                .all(|track| matches!(track.source, TrackSource::Spotify { .. })),
+            "every entry stays an unmatched Spotify track"
+        );
+        assert_eq!(decoded.entries[0].title, "Song 0");
+        assert_eq!(decoded.entries[count - 1].title, "Song 999");
     }
 
     #[test]
@@ -981,10 +963,10 @@ mod tests {
         let mut blank = spotify_json("sp1", "Song", "Artist", "");
         blank["info"]["isrc"] = serde_json::json!(null);
         let decoded = decode_load_result(result(single_result(blank))).expect("decodes");
-        assert_eq!(decoded.spotify_candidates()[0].isrc, None);
+        assert_eq!(decoded.entries[0].source, spotify_source("sp1", None));
         let blank_isrc = single_result(spotify_json("sp2", "Song", "Artist", "  "));
         let decoded = decode_load_result(result(blank_isrc)).expect("decodes");
-        assert_eq!(decoded.spotify_candidates()[0].isrc, None);
+        assert_eq!(decoded.entries[0].source, spotify_source("sp2", None));
     }
 
     #[test]
@@ -1057,8 +1039,7 @@ mod tests {
         let decoded = decode_load_result(result(value)).expect("decodes");
         assert_eq!(decoded.skipped_too_long, 0);
         assert_eq!(decoded.entries.len(), count);
-        let tracks = resolved_tracks(decoded);
-        assert!(tracks.iter().all(|track| track.duration_ms == 0));
+        assert!(decoded.entries.iter().all(|track| track.duration_ms == 0));
     }
 
     #[test]
@@ -1066,19 +1047,17 @@ mod tests {
         let unknown = track_json("u1", "Unknown Length", "Artist", UNKNOWN_DURATION_SENTINEL);
         let decoded = decode_load_result(result(single_result(unknown))).expect("decodes");
         assert_eq!(decoded.skipped_too_long, 0);
-        assert_eq!(resolved_tracks(decoded)[0].duration_ms, 0);
+        assert_eq!(decoded_tracks(decoded)[0].duration_ms, 0);
     }
 
     #[test]
-    fn decode_spotify_candidate_with_the_sentinel_duration_has_none() {
+    fn decode_spotify_track_with_the_sentinel_duration_has_none() {
         let mut unknown = spotify_json("sp1", "Song", "Artist", "ISRC1");
         unknown["info"]["length"] = serde_json::json!(UNKNOWN_DURATION_SENTINEL);
         let decoded = decode_load_result(result(single_result(unknown))).expect("decodes");
         assert_eq!(decoded.skipped_too_long, 0);
-        let candidates = decoded.spotify_candidates();
-        assert_eq!(candidates.len(), 1);
-        assert_eq!(candidates[0].duration_ms, 0);
-        assert_eq!(resolved_tracks(decoded)[0].duration_ms, 0);
+        assert_eq!(decoded.entries.len(), 1);
+        assert_eq!(decoded.entries[0].duration_ms, 0);
     }
 
     #[test]
@@ -1115,7 +1094,11 @@ mod tests {
         });
         let decoded = decode_load_result(result(value)).expect("decodes");
         assert_eq!(decoded.skipped_too_long, 1);
-        assert_eq!(decoded.spotify_candidates().len(), 1);
+        assert_eq!(decoded.entries.len(), 1);
+        assert_eq!(
+            decoded.entries[0].source,
+            spotify_source("sp2", Some("ISRC2"))
+        );
     }
 
     #[test]

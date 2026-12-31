@@ -21,9 +21,9 @@ use sqlx::PgPool;
 use super::database_error;
 use crate::error::Result;
 
-/// The most tracks stored in one saved playlist. Matches the queue's own
-/// playlist cap (`voice::queue::MAX_PLAYLIST_TRACKS`) so saving a full playlist
-/// load never silently loses tracks that were queued.
+/// The most tracks stored in one saved playlist. The queue itself has no
+/// playlist-length cap (see `voice::queue::MAX_PENDING`); this is only the
+/// storage cap for a saved playlist, reported to the user on save.
 pub const MAX_TRACKS_PER_PLAYLIST: usize = 100;
 
 /// The most saved playlists one user may own in a guild.
