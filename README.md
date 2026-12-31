@@ -29,6 +29,9 @@ Set these in a `.env` file in the repository root:
 | `GOOGLE_SEARCH_CX` | Programmable Search Engine id |
 | `LAVALINK_URL` | Lavalink v4 base URL, e.g. `http://localhost:2333`. When unset, music commands are disabled. |
 | `LAVALINK_PASSWORD` | Lavalink server password (plain Authorization header) |
+| `MEDIA_CACHE_DIR` | Media disk cache directory (default `<tmp>/piebot-cache`; the Docker image uses `/var/lib/piebot/media-cache`) |
+| `MEDIA_CACHE_MAX_BYTES` | Media cache size cap in bytes (default 2 GiB; `0` disables the cap) |
+| `MEDIA_CACHE_MAX_AGE_DAYS` | Delete cached tracks older than this many days (default 30; `0` never) |
 | `LIVEKIT_URL` | Optional override: connect to your own LiveKit server (`wss://…`) instead of the endpoint from the Fluxer voice grant. See [Voice](#voice) |
 | `LIVEKIT_API_KEY` | API key for minting join tokens on your LiveKit server; must be set together with `LIVEKIT_API_SECRET` |
 | `LIVEKIT_API_SECRET` | API secret for minting join tokens on your LiveKit server |
@@ -82,6 +85,36 @@ stream adapter supports YouTube tracks only. The Lavalink client also opens a
 Lavalink v4 WebSocket connection using the bot's Fluxer user ID; no Lavalink
 player or Discord voice-state integration is used. Other Lavalink sources can be
 resolved, but playback will report that their source is unsupported.
+
+### Media disk cache
+
+Every downloaded track is kept on disk, keyed by its YouTube video id
+(`<MEDIA_CACHE_DIR>/<video_id>.media`), so a track that is played again — a
+saved playlist (`!playlist save` / `!playlist play`), `!prev`, or a repeat —
+is served from the cache: no yt-dlp run, no network download. The cache is
+populated by every successful download, so the second play of any track is
+free whether or not it was ever saved to a playlist; the stored
+`saved_playlist_tracks.identifier` is the cache key, so no schema change was
+needed.
+
+- `MEDIA_CACHE_DIR` sets the directory (default `<tmp>/piebot-cache`; the
+  Docker image uses `/var/lib/piebot/media-cache`, declared as a `VOLUME`).
+  It is deliberately separate from the temp download directory
+  (`<tmp>/piebot-media`), so the per-track delete-on-drop and the startup
+  temp-file sweep never touch cached tracks.
+- `MEDIA_CACHE_MAX_BYTES` (default 2 GiB) and `MEDIA_CACHE_MAX_AGE_DAYS`
+  (default 30) bound the cache. Eviction runs at startup and after each new
+  cache insert: files older than the age limit are removed, then the
+  least-recently-used (oldest mtime) are removed until the total fits.
+  Files modified in the last 5 minutes are never evicted (a prepare may be
+  about to open one). Set either to `0` to disable that limit.
+- A cache file is only visible once it is complete: a download is moved into
+  place by a same-filesystem `rename` (atomic), and a cross-filesystem
+  fallback copies to a `.part` staging name first. A cached file is never
+  deleted when a track finishes or is skipped.
+- Playlist prefetch is not implemented: a saved playlist's tracks are cached
+  as they are played. The first play of each track downloads (and caches) it,
+  and every later play is a cache hit.
 
 ## Voice
 

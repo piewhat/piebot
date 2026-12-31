@@ -105,5 +105,18 @@ COPY --from=builder /opt/deno/deno /usr/local/bin/deno
 RUN chown root:root /usr/local/bin /usr/local/bin/yt-dlp \
     && chmod 0755 /usr/local/bin /usr/local/bin/yt-dlp
 
+# Media disk cache: every downloaded track is moved here keyed by YouTube
+# video id, and later plays of the same track (e.g. a saved playlist) reuse it
+# without running yt-dlp or downloading again. It is deliberately NOT the
+# temp download directory (`/tmp/piebot-media`), whose files are deleted when
+# a track finishes or by the startup sweep. Declaring it a VOLUME keeps the
+# cache across container re-creates (mount a named volume or host path to
+# keep it across upgrades). Limits are configurable with
+# MEDIA_CACHE_MAX_BYTES (default 2 GiB) and MEDIA_CACHE_MAX_AGE_DAYS
+# (default 30); `MEDIA_CACHE_DIR` overrides the path.
+ENV MEDIA_CACHE_DIR=/var/lib/piebot/media-cache
+RUN mkdir -p /var/lib/piebot/media-cache
+VOLUME /var/lib/piebot/media-cache
+
 COPY --from=builder /build/release/piebot /usr/local/bin/piebot
 CMD ["piebot"]

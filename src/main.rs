@@ -154,6 +154,17 @@ async fn run() -> Result<()> {
         );
     }
 
+    // Enforce the media cache budget at startup too: a process that was down
+    // for a while (or a cache filled by a burst of downloads) is trimmed to
+    // `MEDIA_CACHE_MAX_AGE_DAYS` / `MEDIA_CACHE_MAX_BYTES` before serving.
+    let evicted = ytdlp::evict_media_cache();
+    if evicted > 0 {
+        info!(
+            files = evicted,
+            "Evicted media cache files older than the configured limits"
+        );
+    }
+
     let token = std::env::var("FLUXER_TOKEN")
         .map_err(|_| AppError::config("FLUXER_TOKEN environment variable is missing"))?;
 
