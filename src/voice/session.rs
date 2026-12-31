@@ -312,13 +312,6 @@ enum GuildCommand {
         /// has no live session (never connected, or left).
         reply: oneshot::Sender<Option<Id<ChannelMarker>>>,
     },
-    /// `!playlist save <name>`: snapshot the queue (now-playing first, then
-    /// pending) so the command can store it.
-    QueueSnapshot {
-        /// Answers with the snapshot, or `None` when the guild has no live
-        /// voice session or nothing is playing/queued.
-        reply: oneshot::Sender<Option<Vec<QueuedTrack>>>,
-    },
     /// `!skip`: finish the current track, advance the queue.
     Skip {
         /// The configured command prefix, interpolated into user-facing hints.
@@ -477,6 +470,9 @@ pub struct VoiceSessionManager {
     resolve_cache: ResolveCache,
     /// Resolves direct media stream URLs with yt-dlp.
     ytdlp: YtdlpResolver,
+    /// Bounds the concurrent background prefetches of linked playlists (see
+    /// [`crate::voice::prefetch`]).
+    prefetch_semaphore: Arc<tokio::sync::Semaphore>,
     /// How to pick the LiveKit endpoint/credential.
     livekit: LiveKitConnectConfig,
 }
@@ -501,8 +497,27 @@ impl VoiceSessionManager {
             lavalink,
             resolve_cache: ResolveCache::new(),
             ytdlp,
+            prefetch_semaphore: crate::voice::prefetch::new_semaphore(),
             livekit,
         }
+    }
+
+    /// Starts the bounded background download of a linked playlist's tracks
+    /// into the media cache (`!playlist save <playlist-url> <name>`). A no-op when
+    /// music is not configured (there is no Lavalink to resolve the URL).
+    /// The task shares the Spotify-match memo with playback, so a track
+    /// matched here needs no search when it is played.
+    pub fn prefetch_linked_playlist(&self, url: String) {
+        let Some(lavalink) = self.lavalink.clone() else {
+            return;
+        };
+        crate::voice::prefetch::spawn_prefetch(
+            lavalink,
+            self.resolve_cache.clone(),
+            self.ytdlp.clone(),
+            Arc::clone(&self.prefetch_semaphore),
+            url,
+        );
     }
 
     /// Captures the gateway context from any event handler. The supervisor
@@ -682,28 +697,6 @@ impl VoiceSessionManager {
         }
         match tokio::time::timeout(REPLY_TIMEOUT, reply_rx).await {
             Ok(Ok(channel)) => channel,
-            _ => None,
-        }
-    }
-
-    /// Asks the supervisor for the current queue of `guild_id`: the track
-    /// playing (or being prepared) first, then the pending tracks in queue
-    /// order. Answers `None` when the guild has no live voice session or
-    /// nothing is playing/queued. Used by `!playlist save`.
-    ///
-    /// An actor for a guild that has never been voiced in is not spawned: the
-    /// answer is `None` (there is nothing to save).
-    pub async fn queue_snapshot(&self, guild_id: Id<GuildMarker>) -> Option<Vec<QueuedTrack>> {
-        let tx = self.existing_sender(guild_id)?;
-        let (reply_tx, reply_rx) = oneshot::channel();
-        if tx
-            .send(GuildCommand::QueueSnapshot { reply: reply_tx })
-            .is_err()
-        {
-            return None;
-        }
-        match tokio::time::timeout(REPLY_TIMEOUT, reply_rx).await {
-            Ok(Ok(snapshot)) => snapshot,
             _ => None,
         }
     }
@@ -1724,27 +1717,6 @@ impl GuildState {
         (self.pending_reply.take(), self.pending_play.take())
     }
 
-    /// The queue snapshot `!playlist save` stores: the current track (playing,
-    /// paused, or being prepared) first, then the pending tracks in queue
-    /// order. `None` when the queue is empty — there is nothing to save.
-    ///
-    /// The snapshot is intentionally taken from the queue state alone (not
-    /// the live session): after a room-side disconnect the queue is kept, and
-    /// saving it is still useful. A guild that never had a voice actor has no
-    /// queue at all and yields `None` at the manager level.
-    fn queue_snapshot(&self) -> Option<Vec<QueuedTrack>> {
-        let mut tracks = Vec::new();
-        if let Some(current) = self.playback.track() {
-            tracks.push(current.clone());
-        }
-        tracks.extend(self.queue.pending().iter().cloned());
-        if tracks.is_empty() {
-            None
-        } else {
-            Some(tracks)
-        }
-    }
-
     /// Builds the now-playing view from the current playback state. `None`
     /// when nothing is playing, paused, or loading (the idle view).
     fn now_playing_view(&self) -> Option<NowPlayingView> {
@@ -1832,9 +1804,6 @@ impl GuildActor {
                 }
                 GuildCommand::CurrentChannel { reply } => {
                     let _ = reply.send(self.state.session_channel());
-                }
-                GuildCommand::QueueSnapshot { reply } => {
-                    let _ = reply.send(self.handle_queue_snapshot());
                 }
                 GuildCommand::Skip { prefix, reply } => {
                     self.remember_prefix(&prefix);
@@ -2897,14 +2866,6 @@ impl GuildActor {
             "Stopped and cleared {dropped} track{}. {where_is_bot} — `{prefix}leave` to disconnect.",
             if dropped == 1 { "" } else { "s" }
         )
-    }
-
-    /// Builds the queue snapshot for `!playlist save`: the track playing (or
-    /// being prepared, when nothing is playing yet) first, then the pending
-    /// tracks in queue order. `None` when the session is not live or the queue
-    /// is empty — there is nothing to save.
-    fn handle_queue_snapshot(&mut self) -> Option<Vec<QueuedTrack>> {
-        self.state.queue_snapshot()
     }
 
     /// Handles `!queue`: lists the current track and the queue.
@@ -5040,38 +5001,6 @@ mod tests {
         // No session live yet: neither id is current.
         assert!(!state.is_current_session(first));
         assert!(!state.is_current_session(second));
-    }
-
-    #[test]
-    fn queue_snapshot_is_current_then_pending() {
-        let mut state = GuildState::default();
-        // An empty state has nothing to save.
-        assert!(state.queue_snapshot().is_none());
-
-        state.playback = playing(&mut state, "now", 0);
-        state.queue.push([track("next"), track("later")]);
-        let snapshot = state.queue_snapshot().expect("a snapshot");
-        let titles: Vec<&str> = snapshot.iter().map(|t| t.title.as_str()).collect();
-        assert_eq!(titles, ["now", "next", "later"]);
-    }
-
-    #[test]
-    fn queue_snapshot_falls_back_to_the_preparing_track() {
-        let mut state = GuildState::default();
-        state.playback = preparing(&mut state, "fetching");
-        state.queue.push([track("next")]);
-        let snapshot = state.queue_snapshot().expect("a snapshot");
-        let titles: Vec<&str> = snapshot.iter().map(|t| t.title.as_str()).collect();
-        assert_eq!(titles, ["fetching", "next"]);
-    }
-
-    #[test]
-    fn queue_snapshot_of_a_pending_only_queue_has_no_current() {
-        let mut state = GuildState::default();
-        state.queue.push([track("only")]);
-        let snapshot = state.queue_snapshot().expect("a snapshot");
-        assert_eq!(snapshot.len(), 1);
-        assert_eq!(snapshot[0].title, "only");
     }
 
     #[test]

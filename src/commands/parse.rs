@@ -179,12 +179,15 @@ pub const MAX_PLAYLIST_NAME_CHARS: usize = 50;
 /// contain spaces.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlaylistArgs {
-    /// `!playlist save <name>`: save the current queue as `name`.
-    Save { name: String },
-    /// `!playlist play <name>`: enqueue every track of `name`.
+    /// `!playlist save <playlist-url> <name>`: save `name` as a linked
+    /// playlist that resolves `url` when played.
+    Save { url: String, name: String },
+    /// `!playlist save` with arguments that do not name both a URL and a
+    /// name (e.g. `!playlist save lo-fi`): the handler answers with the
+    /// usage.
+    InvalidSave { args: String },
+    /// `!playlist play <name>`: enqueue every track of `name` that URL holds.
     Play { name: String },
-    /// `!playlist show <name>`: list the tracks of `name`.
-    Show { name: String },
     /// `!playlist delete <name>`: delete `name`.
     Delete { name: String },
     /// `!playlist list` (also `!playlist` with no subcommand): list the
@@ -195,13 +198,30 @@ pub enum PlaylistArgs {
     Unknown { subcommand: String },
 }
 
+/// Splits the argument of `!playlist save <playlist-url> <name>` into its
+/// URL and name.
+///
+/// The URL is the **first** whitespace-separated token (an
+/// `http://`/`https://` URL); the name is the trimmed remainder, so a
+/// playlist name may itself contain spaces. Returns `None` when no leading
+/// URL is present.
+#[must_use]
+pub fn split_save_args(rest: &str) -> Option<(String, String)> {
+    let rest = rest.trim();
+    let (url, name) = rest.split_once(char::is_whitespace)?;
+    let name = name.trim();
+    if name.is_empty() || !crate::voice::lavalink::is_url(url) {
+        return None;
+    }
+    Some((url.to_string(), name.to_string()))
+}
+
 /// The usage hint for `!playlist`, prefix-aware.
 #[must_use]
 pub fn playlist_usage(prefix: &str) -> String {
     format!(
-        "`{prefix}playlist save <name>` | `{prefix}playlist play <name>` | \
-         `{prefix}playlist list` | `{prefix}playlist show <name>` | \
-         `{prefix}playlist delete <name>`"
+        "`{prefix}playlist save <playlist-url> <name>` | `{prefix}playlist play <name>` | \
+         `{prefix}playlist list` | `{prefix}playlist delete <name>`"
     )
 }
 
@@ -449,21 +469,23 @@ pub const COMMANDS: &[CommandInfo] = &[
         name: "playlist",
         aliases: &["pl"],
         category: Category::Music,
-        description: "Save and play named playlists of the queue.",
-        usage: "{prefix}playlist save|play|list|show|delete <name>",
-        details: "`{prefix}playlist save <name>` — saves the current queue (the track playing \
-                  now, then everything queued behind it) as your own playlist called `name`. \
-                  Saving over an existing name replaces its tracks.\n\
-                  `{prefix}playlist play <name>` — enqueues every track of your playlist and \
-                  starts playback when nothing is playing.\n\
-                  `{prefix}playlist list` — lists your playlists in this server and how many \
-                  tracks each holds.\n\
-                  `{prefix}playlist show <name>` — lists the tracks of one playlist.\n\
+        description: "Save and play named playlist links.",
+        usage: "{prefix}playlist save <playlist-url> <name> | play|delete <name> | list",
+        details: "`{prefix}playlist save <playlist-url> <name>` — saves a YouTube or Spotify \
+                  playlist URL as your own playlist called `name`. Only the URL is stored: \
+                  playing it resolves the URL then, exactly like `{prefix}play <url>`, so edits \
+                  you make to the playlist on YouTube or Spotify are picked up on the next \
+                  play. Saving also starts downloading its tracks into the local cache in the \
+                  background, so they play without re-downloading.\n\
+                  Saving over an existing name replaces it.\n\
+                  `{prefix}playlist play <name>` — queues every track that the saved playlist \
+                  currently holds and starts playback when nothing is playing.\n\
+                  `{prefix}playlist list` — lists your playlists in this server.\n\
                   `{prefix}playlist delete <name>` — deletes one of your playlists.\n\
-                  Playlists are per user: only you can list, play, or delete yours. Each \
-                  playlist holds up to 100 tracks, and you can keep up to 20 playlists per \
-                  server. `{prefix}pl` is a shorthand for `{prefix}playlist`.\n\
-                  Example: `{prefix}playlist save lo-fi`",
+                  Playlists are per user: only you can list, play, or delete yours. You can \
+                  keep up to 20 playlists per server.\n\
+                  Example: `{prefix}playlist save https://www.youtube.com/playlist?list=PL123 \
+                  lo-fi`",
     },
     CommandInfo {
         name: "join",
@@ -765,12 +787,14 @@ fn parse_playlist_args(mut args: Args<'_>) -> PlaylistArgs {
     let Some(subcommand) = args.next_lower() else {
         return PlaylistArgs::List;
     };
-    let name = args.rest().trim().to_string();
+    let rest = args.rest().trim().to_string();
     match subcommand.as_str() {
-        "save" => PlaylistArgs::Save { name },
-        "play" => PlaylistArgs::Play { name },
-        "show" => PlaylistArgs::Show { name },
-        "delete" => PlaylistArgs::Delete { name },
+        "save" => match split_save_args(&rest) {
+            Some((url, name)) => PlaylistArgs::Save { url, name },
+            None => PlaylistArgs::InvalidSave { args: rest },
+        },
+        "play" => PlaylistArgs::Play { name: rest },
+        "delete" => PlaylistArgs::Delete { name: rest },
         "list" => PlaylistArgs::List,
         _ => PlaylistArgs::Unknown { subcommand },
     }
@@ -1343,27 +1367,8 @@ mod tests {
     #[test]
     fn parses_playlist_subcommands() {
         assert_eq!(
-            parse("playlist save lo-fi"),
-            Command::Playlist(PlaylistArgs::Save {
-                name: "lo-fi".to_string()
-            })
-        );
-        // A name may contain spaces; the whole remainder is the name.
-        assert_eq!(
-            parse("playlist save  lo-fi   beats  "),
-            Command::Playlist(PlaylistArgs::Save {
-                name: "lo-fi   beats".to_string()
-            })
-        );
-        assert_eq!(
             parse("playlist play lo-fi"),
             Command::Playlist(PlaylistArgs::Play {
-                name: "lo-fi".to_string()
-            })
-        );
-        assert_eq!(
-            parse("playlist show lo-fi"),
-            Command::Playlist(PlaylistArgs::Show {
                 name: "lo-fi".to_string()
             })
         );
@@ -1379,13 +1384,42 @@ mod tests {
             Command::Playlist(PlaylistArgs::List)
         );
         assert_eq!(parse("playlist"), Command::Playlist(PlaylistArgs::List));
-        // A missing name is kept empty for the handler's usage reply.
+        // `save` takes the playlist URL first and the name (which may contain
+        // spaces) as the rest; anything else is an invalid save for the
+        // handler's usage reply.
         assert_eq!(
-            parse("playlist save"),
+            parse("playlist save https://example.com/list?x=1 lo-fi beats"),
             Command::Playlist(PlaylistArgs::Save {
-                name: String::new()
+                url: "https://example.com/list?x=1".to_string(),
+                name: "lo-fi beats".to_string(),
             })
         );
+        assert_eq!(
+            parse("playlist save lo-fi"),
+            Command::Playlist(PlaylistArgs::InvalidSave {
+                args: "lo-fi".to_string(),
+            })
+        );
+        assert_eq!(
+            parse("playlist save"),
+            Command::Playlist(PlaylistArgs::InvalidSave {
+                args: String::new(),
+            })
+        );
+        assert_eq!(
+            parse("playlist save https://x.test"),
+            Command::Playlist(PlaylistArgs::InvalidSave {
+                args: "https://x.test".to_string(),
+            })
+        );
+        assert_eq!(split_save_args("lo-fi"), None);
+        assert_eq!(split_save_args("  "), None);
+        assert_eq!(
+            split_save_args("https://x.test lo-fi"),
+            Some(("https://x.test".to_string(), "lo-fi".to_string()))
+        );
+        assert_eq!(split_save_args("https://x.test"), None);
+        assert_eq!(split_save_args("lo-fi https://x.test"), None);
         assert_eq!(
             parse("playlist delete"),
             Command::Playlist(PlaylistArgs::Delete {
@@ -1408,9 +1442,17 @@ mod tests {
         );
         assert_eq!(parse("pl"), Command::Playlist(PlaylistArgs::List));
         assert_eq!(
-            parse("PL save morning mix"),
+            parse("PL save https://x.test morning mix"),
             Command::Playlist(PlaylistArgs::Save {
+                url: "https://x.test".to_string(),
                 name: "morning mix".to_string()
+            })
+        );
+        // `show` was removed: it is no longer a subcommand.
+        assert_eq!(
+            parse("playlist show lo-fi"),
+            Command::Playlist(PlaylistArgs::Unknown {
+                subcommand: "show".to_string()
             })
         );
     }

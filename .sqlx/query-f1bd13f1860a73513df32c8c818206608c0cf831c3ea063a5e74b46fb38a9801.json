@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT identifier, title, author, duration_ms FROM saved_playlist_tracks WHERE guild_id = $1 AND owner_id = $2 AND playlist_name = $3 ORDER BY position ASC",
+  "query": "SELECT identifier, title, author, duration_ms FROM saved_playlist_tracks WHERE guild_id = $1 AND owner_id = $2 AND playlist_name = $3 ORDER BY position ASC LIMIT $4",
   "describe": {
     "columns": [
       {
@@ -28,7 +28,8 @@
       "Left": [
         "Int8",
         "Int8",
-        "Text"
+        "Text",
+        "Int8"
       ]
     },
     "nullable": [
@@ -38,5 +39,5 @@
       false
     ]
   },
-  "hash": "b7ea6e704827b7e8ff110b45bc9c23e48c2e6083fb891e26ebd99ec9e3b29317"
+  "hash": "f1bd13f1860a73513df32c8c818206608c0cf831c3ea063a5e74b46fb38a9801"
 }

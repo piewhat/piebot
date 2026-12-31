@@ -10,6 +10,7 @@ pub mod ffmpeg;
 pub mod lavalink;
 pub mod livekit_connect;
 pub mod now_playing;
+pub mod prefetch;
 pub mod queue;
 pub mod resolve;
 mod session;

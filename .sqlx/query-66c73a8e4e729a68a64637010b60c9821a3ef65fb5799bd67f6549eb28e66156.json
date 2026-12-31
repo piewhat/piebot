@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE saved_playlists SET source_url = $4 WHERE guild_id = $1 AND owner_id = $2 AND name = $3",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "66c73a8e4e729a68a64637010b60c9821a3ef65fb5799bd67f6549eb28e66156"
+}
