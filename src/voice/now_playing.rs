@@ -12,8 +12,8 @@
 //! | reaction | action                    |
 //! |----------|---------------------------|
 //! | ⏯       | pause/resume toggle       |
-//! | ⏭       | skip                      |
 //! | ⏮       | previous                  |
+//! | ⏭       | skip                      |
 //! | 🔁       | restart                   |
 //! | ⏹       | stop                      |
 //!
@@ -51,10 +51,13 @@ pub const RESTART_EMOJI: &str = "🔁";
 pub const STOP_EMOJI: &str = "⏹";
 
 /// The reaction controls in the order they are added to the message.
+///
+/// Back sits before forward (⏮ ⏭) so the bar reads left to right the way the
+/// glyphs are drawn: pause, previous, skip, restart, stop.
 pub const CONTROL_EMOJIS: [&str; 5] = [
     PAUSE_EMOJI,
-    SKIP_EMOJI,
     PREV_EMOJI,
+    SKIP_EMOJI,
     RESTART_EMOJI,
     STOP_EMOJI,
 ];
@@ -157,7 +160,9 @@ fn state_line(view: &NowPlayingView) -> String {
     } else if duration > 0 {
         format!("Duration `{}`", format_duration(duration))
     } else {
-        "LIVE".to_string()
+        // Live streams are dropped at decode, so a queued track has a duration
+        // of 0 only when the source could not report one.
+        "Duration unknown".to_string()
     }
 }
 
@@ -436,13 +441,14 @@ mod tests {
     #[test]
     fn control_order_is_the_canonical_sequence() {
         // The reactions are added sequentially in this exact order so the
-        // controls always land the same way (pause, skip, prev, restart, stop).
+        // controls always land the same way (pause, prev, skip, restart, stop):
+        // previous comes before skip so the bar reads back-then-forward.
         assert_eq!(
             CONTROL_EMOJIS,
             [
                 PAUSE_EMOJI,
-                SKIP_EMOJI,
                 PREV_EMOJI,
+                SKIP_EMOJI,
                 RESTART_EMOJI,
                 STOP_EMOJI
             ]
@@ -458,8 +464,8 @@ mod tests {
             mapped,
             [
                 ControlAction::PauseResume,
-                ControlAction::Skip,
                 ControlAction::Prev,
+                ControlAction::Skip,
                 ControlAction::Restart,
                 ControlAction::Stop,
             ]
@@ -543,16 +549,16 @@ mod tests {
         assert!(description.contains("Downloading…"), "{description}");
         assert!(description.contains("duration `1:00`"), "{description}");
 
-        // A live stream has no duration but still says it is downloading.
-        let live = NowPlayingView {
+        // An unknown duration (a queued track with 0) still says it is downloading.
+        let unknown = NowPlayingView {
             track: track("Stream", "Host", 0),
             loading: true,
             ..view
         };
-        let embed = build_embed(&live);
+        let embed = build_embed(&unknown);
         let description = embed.description.as_deref().unwrap_or_default();
         assert!(description.contains("Downloading…"), "{description}");
-        assert!(!description.contains("LIVE"), "{description}");
+        assert!(!description.contains("Duration"), "{description}");
     }
 
     #[test]
@@ -576,7 +582,9 @@ mod tests {
     }
 
     #[test]
-    fn live_stream_has_no_duration_endpoint() {
+    fn unknown_duration_track_says_duration_unknown() {
+        // Live streams never reach the queue, so a 0 duration means the source
+        // could not report one: the embed says so instead of claiming LIVE.
         let view = NowPlayingView {
             track: track("Stream", "Host", 0),
             paused: false,
@@ -587,7 +595,8 @@ mod tests {
         };
         let embed = build_embed(&view);
         let description = embed.description.as_deref().unwrap_or_default();
-        assert!(description.contains("LIVE"));
+        assert!(description.contains("Duration unknown"), "{description}");
+        assert!(!description.contains("LIVE"), "{description}");
         // Singular queue wording.
         let fields = embed.fields.as_deref().unwrap_or_default();
         let queue = fields.iter().find(|f| f.name == "Queue").unwrap();

@@ -25,8 +25,20 @@ pub const MAX_PLAYLIST_TRACKS: usize = 100;
 /// mixes, live sets and full DJ sets — while still rejecting the multi-hour
 /// "10 hours of rain" uploads that a search can surface. Tracks whose reported
 /// duration exceeds this are dropped at decode time and counted on
-/// [`DecodedTracks::skipped_too_long`] so the reply can say so.
+/// [`DecodedTracks::skipped_too_long`] so the reply can say so. A reported
+/// duration that is really the unknown-duration sentinel is not "too long" —
+/// see [`UNKNOWN_DURATION_THRESHOLD_MS`].
 pub const MAX_TRACK_DURATION_MS: u64 = 3 * 60 * 60 * 1000;
+/// A reported duration at or above this is Lavaplayer's "duration unknown"
+/// sentinel, not a real length.
+///
+/// Lavaplayer fills a track whose length it could not measure with
+/// `Units.DURATION_MS_UNKNOWN = Long.MAX_VALUE` (9223372036854775807 ms), and
+/// youtube-source leaves playlist entries in that state when the duration
+/// badge is missing from the playlist page. That value is far past any real
+/// track, so it must be read as "unknown" rather than as "too long": such a
+/// track is queued with a duration of `0` (see [`known_duration`]).
+pub const UNKNOWN_DURATION_THRESHOLD_MS: u64 = 1 << 40;
 
 /// The Lavalink source whose tracks Piebot mirrors to YouTube itself. Lavasrc
 /// reports its Spotify tracks under this source name and only mirrors them in
@@ -49,7 +61,8 @@ pub struct SpotifyCandidate {
     pub title: String,
     /// The track author/artist (part of `%QUERY%`).
     pub author: String,
-    /// The track duration in milliseconds (kept for the queued track).
+    /// The track duration in milliseconds (kept for the queued track), or `0`
+    /// when it is unknown (see [`known_duration`]).
     pub duration_ms: u64,
     /// The track's ISRC, when the source reported one.
     pub isrc: Option<String>,
@@ -69,7 +82,8 @@ pub struct QueuedTrack {
     pub title: String,
     /// The track author/uploader (for `!queue` and "now playing" messages).
     pub author: String,
-    /// The track duration in milliseconds (0 for live streams).
+    /// The track duration in milliseconds, or `0` when it is unknown (the
+    /// source reported the sentinel; see [`known_duration`]).
     pub duration_ms: u64,
     /// The display name of the user who queued the track, when known. Carried
     /// so the now-playing embed can credit the requester; it survives `!prev`
@@ -391,7 +405,7 @@ pub fn decode_load_result(result: Track) -> Result<DecodedTracks, String> {
             live.push(track);
             continue;
         }
-        if track.info.length > MAX_TRACK_DURATION_MS {
+        if duration_exceeds_limit(track.info.length) {
             too_long.push(track);
             continue;
         }
@@ -431,12 +445,36 @@ pub fn is_spotify_source(source_name: &str) -> bool {
     source_name.eq_ignore_ascii_case(SPOTIFY_SOURCE)
 }
 
+/// The reported duration in milliseconds, with the unknown-duration sentinel
+/// (see [`UNKNOWN_DURATION_THRESHOLD_MS`]) mapped to `0`.
+///
+/// `0` is this module's "duration unknown" value: live streams never reach the
+/// queue (they are dropped at decode), so no queued track has a real zero
+/// length. A Spotify candidate with `0` also accepts any YouTube duration in
+/// [`crate::voice::resolve`]'s tolerance check instead of poisoning it with
+/// `9.2e18`.
+#[must_use]
+fn known_duration(length_ms: u64) -> u64 {
+    if length_ms < UNKNOWN_DURATION_THRESHOLD_MS {
+        length_ms
+    } else {
+        0
+    }
+}
+
+/// Whether a reported duration is a known length over [`MAX_TRACK_DURATION_MS`].
+/// The unknown-duration sentinel reads as `0`, so it is never rejected here.
+#[must_use]
+fn duration_exceeds_limit(length_ms: u64) -> bool {
+    known_duration(length_ms) > MAX_TRACK_DURATION_MS
+}
+
 fn spotify_candidate(track: TrackData) -> SpotifyCandidate {
     SpotifyCandidate {
         identifier: track.info.identifier,
         title: track.info.title,
         author: track.info.author,
-        duration_ms: track.info.length,
+        duration_ms: known_duration(track.info.length),
         isrc: track.info.isrc.filter(|isrc| !isrc.trim().is_empty()),
     }
 }
@@ -496,7 +534,7 @@ fn queued_track(track: TrackData) -> QueuedTrack {
         source_name: track.info.source_name,
         title: track.info.title,
         author: track.info.author,
-        duration_ms: track.info.length,
+        duration_ms: known_duration(track.info.length),
         requester: None,
     }
 }
@@ -964,6 +1002,71 @@ mod tests {
         let decoded = decode_load_result(result(value)).expect("decodes");
         assert_eq!(decoded.skipped_too_long, 1);
         assert_eq!(decoded.entries.len(), 2);
+    }
+
+    /// Lavaplayer's `Units.DURATION_MS_UNKNOWN`, as youtube-source sends it for
+    /// playlist entries whose duration badge is missing.
+    const UNKNOWN_DURATION_SENTINEL: u64 = i64::MAX as u64;
+
+    #[test]
+    fn decode_playlist_treats_the_unknown_duration_sentinel_as_unknown() {
+        // A whole playlist of entries with the sentinel length must all decode,
+        // not be flagged as "too long", and carry an unknown (0) duration.
+        let tracks: Vec<_> = (0..MAX_PLAYLIST_TRACKS)
+            .map(|i| {
+                track_json(
+                    &format!("t{i}"),
+                    &format!("Song {i}"),
+                    "Artist",
+                    UNKNOWN_DURATION_SENTINEL,
+                )
+            })
+            .collect();
+        let value = serde_json::json!({
+            "loadType": "playlist",
+            "data": {
+                "info": { "name": "Playlist", "selectedTrack": 0 },
+                "tracks": tracks,
+                "pluginInfo": {}
+            }
+        });
+        let decoded = decode_load_result(result(value)).expect("decodes");
+        assert_eq!(decoded.skipped_too_long, 0);
+        assert_eq!(decoded.entries.len(), MAX_PLAYLIST_TRACKS);
+        let tracks = resolved_tracks(decoded);
+        assert!(tracks.iter().all(|track| track.duration_ms == 0));
+    }
+
+    #[test]
+    fn decode_sentinel_duration_is_not_rejected_for_a_single_track() {
+        let unknown = track_json("u1", "Unknown Length", "Artist", UNKNOWN_DURATION_SENTINEL);
+        let decoded = decode_load_result(result(single_result(unknown))).expect("decodes");
+        assert_eq!(decoded.skipped_too_long, 0);
+        assert_eq!(resolved_tracks(decoded)[0].duration_ms, 0);
+    }
+
+    #[test]
+    fn decode_spotify_candidate_with_the_sentinel_duration_has_none() {
+        let mut unknown = spotify_json("sp1", "Song", "Artist", "ISRC1");
+        unknown["info"]["length"] = serde_json::json!(UNKNOWN_DURATION_SENTINEL);
+        let decoded = decode_load_result(result(single_result(unknown))).expect("decodes");
+        assert_eq!(decoded.skipped_too_long, 0);
+        let candidates = decoded.spotify_candidates();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].duration_ms, 0);
+        assert_eq!(resolved_tracks(decoded)[0].duration_ms, 0);
+    }
+
+    #[test]
+    fn known_duration_maps_only_the_sentinel_to_zero() {
+        assert_eq!(known_duration(0), 0);
+        assert_eq!(known_duration(210_000), 210_000);
+        assert_eq!(known_duration(MAX_TRACK_DURATION_MS), MAX_TRACK_DURATION_MS);
+        assert_eq!(known_duration(UNKNOWN_DURATION_SENTINEL), 0);
+        // A known length stays over the limit; the sentinel never does.
+        assert!(duration_exceeds_limit(MAX_TRACK_DURATION_MS + 1));
+        assert!(!duration_exceeds_limit(MAX_TRACK_DURATION_MS));
+        assert!(!duration_exceeds_limit(UNKNOWN_DURATION_SENTINEL));
     }
 
     #[test]
