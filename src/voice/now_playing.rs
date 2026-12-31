@@ -117,8 +117,9 @@ pub struct NowPlayingView {
     pub track: QueuedTrack,
     /// Whether playback is paused.
     pub paused: bool,
-    /// Whether the track is still being fetched (a prepare is in flight): the
-    /// message says "loading" instead of claiming it is playing.
+    /// Whether the track is still being fetched (a prepare/download is in
+    /// flight): the embed says the audio is downloading instead of claiming
+    /// it is playing.
     pub loading: bool,
     /// The remembered pause position, in milliseconds, while paused. `None`
     /// while playing: the live position changes continuously and must not make
@@ -131,6 +132,10 @@ pub struct NowPlayingView {
 }
 
 /// A short phrase for the playback state, used in the description.
+///
+/// A loading track is still being downloaded, so the line says so (the
+/// duration is known up front from the queue metadata, even though the audio
+/// is not on disk yet).
 fn state_line(view: &NowPlayingView) -> String {
     let duration = view.track.duration_ms;
     if let Some(position_ms) = view.paused_position_ms {
@@ -145,9 +150,9 @@ fn state_line(view: &NowPlayingView) -> String {
         }
     } else if view.loading {
         if duration > 0 {
-            format!("Loading — duration `{}`", format_duration(duration))
+            format!("Downloading… — duration `{}`", format_duration(duration))
         } else {
-            "LIVE".to_string()
+            "Downloading…".to_string()
         }
     } else if duration > 0 {
         format!("Duration `{}`", format_duration(duration))
@@ -156,18 +161,16 @@ fn state_line(view: &NowPlayingView) -> String {
     }
 }
 
-/// The queue-depth phrase used in the embed footer.
+/// The queue-depth phrase used in the embed's queue field. Only called for a
+/// non-empty queue: the field is omitted when nothing is queued.
 fn queue_line(depth: usize) -> String {
-    if depth == 0 {
-        "Queue empty".to_string()
-    } else {
-        format!("{depth} track{} queued", if depth == 1 { "" } else { "s" })
-    }
+    format!("{depth} track{} queued", if depth == 1 { "" } else { "s" })
 }
 
-/// Builds the `RichEmbed` shown by the now-playing message. The description
-/// spells out the reaction controls because a reaction is a tap target with no
-/// label of its own.
+/// Builds the `RichEmbed` shown by the now-playing message. The reaction
+/// controls need no explanation in the embed: they are self-explanatory, so
+/// the card only carries the track, the playback state and (when there is one)
+/// the queue.
 #[must_use]
 pub fn build_embed(view: &NowPlayingView) -> RichEmbed {
     let track = &view.track;
@@ -183,27 +186,22 @@ pub fn build_embed(view: &NowPlayingView) -> RichEmbed {
     }
     description.push_str(&facts.join(" · "));
 
+    // The queue section only exists when there is something queued.
     let mut fields = Vec::new();
-    fields.push(
-        EmbedFieldInput::builder()
-            .name("Queue")
-            .value(queue_line(view.queue_depth))
-            .build(),
-    );
-    fields.push(
-        EmbedFieldInput::builder()
-            .name("Controls")
-            .value(format!(
-                "{PAUSE_EMOJI} pause/resume · {SKIP_EMOJI} skip · {PREV_EMOJI} previous · {RESTART_EMOJI} restart · {STOP_EMOJI} stop"
-            ))
-            .build(),
-    );
+    if view.queue_depth > 0 {
+        fields.push(
+            EmbedFieldInput::builder()
+                .name("Queue")
+                .value(queue_line(view.queue_depth))
+                .build(),
+        );
+    }
 
     RichEmbed::builder()
         .title(if view.paused {
             "⏸ Paused".to_string()
         } else if view.loading {
-            "⏳ Loading".to_string()
+            "⏳ Downloading".to_string()
         } else {
             "▶ Now playing".to_string()
         })
@@ -220,6 +218,17 @@ pub fn build_embed(view: &NowPlayingView) -> RichEmbed {
         .build()
 }
 
+/// The create-message body for a now-playing post: the embed alone, with no
+/// message content. The card is self-contained (the reaction controls carry no
+/// explanation text), so nothing is sent alongside the embed.
+#[must_use]
+fn now_playing_post_body(embed: RichEmbed) -> CreateMessageBody {
+    CreateMessageBody::builder()
+        .embeds(vec![embed])
+        .allowed_mentions(crate::mentions::suppressed())
+        .build()
+}
+
 /// Posts a new now-playing message in `channel_id` with the embed, returning
 /// the new message's id. The caller adds the control reactions (via
 /// [`add_control_reaction`]) after the id is stored, so a slow reaction add
@@ -232,10 +241,7 @@ pub async fn post_now_playing(
     channel_id: Id<ChannelMarker>,
     embed: RichEmbed,
 ) -> Result<Id<MessageMarker>> {
-    let body = CreateMessageBody::builder()
-        .embeds(vec![embed])
-        .allowed_mentions(crate::mentions::suppressed())
-        .build();
+    let body = now_playing_post_body(embed);
     let request = CreateMessage::builder()
         .channel_id(channel_id)
         .message(body)
@@ -428,25 +434,47 @@ mod tests {
     }
 
     #[test]
-    fn control_order_contains_every_action_exactly_once() {
-        let mut mapped: Vec<ControlAction> = CONTROL_EMOJIS
+    fn control_order_is_the_canonical_sequence() {
+        // The reactions are added sequentially in this exact order so the
+        // controls always land the same way (pause, skip, prev, restart, stop).
+        assert_eq!(
+            CONTROL_EMOJIS,
+            [
+                PAUSE_EMOJI,
+                SKIP_EMOJI,
+                PREV_EMOJI,
+                RESTART_EMOJI,
+                STOP_EMOJI
+            ]
+        );
+        let mapped: Vec<ControlAction> = CONTROL_EMOJIS
             .iter()
-            .filter_map(|e| reaction_control(&Emoji::Default(e.to_string())))
+            .map(|e| {
+                reaction_control(&Emoji::Default(e.to_string()))
+                    .unwrap_or_else(|| panic!("{e} must be a control"))
+            })
             .collect();
-        mapped.sort_by_key(|a| a.emoji());
-        let mut all = vec![
-            ControlAction::PauseResume,
-            ControlAction::Skip,
-            ControlAction::Prev,
-            ControlAction::Restart,
-            ControlAction::Stop,
-        ];
-        all.sort_by_key(|a| a.emoji());
-        assert_eq!(mapped, all);
+        assert_eq!(
+            mapped,
+            [
+                ControlAction::PauseResume,
+                ControlAction::Skip,
+                ControlAction::Prev,
+                ControlAction::Restart,
+                ControlAction::Stop,
+            ]
+        );
     }
 
     #[test]
-    fn embed_names_track_author_requester_and_controls() {
+    fn post_body_carries_the_embed_and_no_content() {
+        let body = now_playing_post_body(build_idle_embed("!"));
+        assert_eq!(body.embeds.len(), 1);
+        assert_eq!(body.content, None, "the message must be embed-only");
+    }
+
+    #[test]
+    fn embed_names_track_author_requester_without_control_instructions() {
         let view = NowPlayingView {
             track: QueuedTrack {
                 requester: Some("Thomas".to_string()),
@@ -472,13 +500,59 @@ mod tests {
             .find(|f| f.name == "Queue")
             .expect("queue field");
         assert_eq!(queue.value, "3 tracks queued");
-        let controls = fields
-            .iter()
-            .find(|f| f.name == "Controls")
-            .expect("controls field");
-        for emoji in CONTROL_EMOJIS {
-            assert!(controls.value.contains(emoji), "controls missing {emoji}");
-        }
+        // No instructions field: the reactions are self-explanatory.
+        assert!(fields.iter().all(|f| f.name != "Controls"));
+        assert!(
+            fields.iter().all(|f| !f.value.contains(PAUSE_EMOJI)),
+            "the embed must not explain the control emojis"
+        );
+    }
+
+    #[test]
+    fn queue_field_is_omitted_when_nothing_is_queued() {
+        let view = NowPlayingView {
+            track: track("Song", "Artist", 60_000),
+            paused: false,
+            loading: false,
+            paused_position_ms: None,
+            volume_percent: 100,
+            queue_depth: 0,
+        };
+        let embed = build_embed(&view);
+        let fields = embed.fields.as_deref().unwrap_or_default();
+        assert!(
+            fields.iter().all(|f| f.name != "Queue"),
+            "an empty queue must not render a queue section"
+        );
+    }
+
+    #[test]
+    fn preparing_embed_reports_the_download_in_progress() {
+        let view = NowPlayingView {
+            track: track("Song", "Artist", 60_000),
+            paused: false,
+            loading: true,
+            paused_position_ms: None,
+            volume_percent: 100,
+            queue_depth: 0,
+        };
+        let embed = build_embed(&view);
+        assert_eq!(embed.title.as_deref(), Some("⏳ Downloading"));
+        assert_eq!(embed.color.map(|c| c.into_inner()), Some(0x58_65_F2u32));
+        let description = embed.description.as_deref().unwrap_or_default();
+        assert!(description.contains("Downloading…"), "{description}");
+        assert!(description.contains("duration `1:00`"), "{description}");
+
+        // A live stream has no duration but still says it is downloading.
+        let live = NowPlayingView {
+            track: track("Stream", "Host", 0),
+            loading: true,
+            ..view
+        };
+        let embed = build_embed(&live);
+        let description = embed.description.as_deref().unwrap_or_default();
+        assert!(description.contains("Downloading…"), "{description}");
+        assert!(!description.contains("LIVE"), "{description}");
     }
 
     #[test]
@@ -498,8 +572,7 @@ mod tests {
         assert!(description.contains("Paused at `0:12` of `1:00`"));
         assert!(description.contains("80% volume"));
         let fields = embed.fields.as_deref().unwrap_or_default();
-        let queue = fields.iter().find(|f| f.name == "Queue").unwrap();
-        assert_eq!(queue.value, "Queue empty");
+        assert!(fields.iter().all(|f| f.name != "Queue"));
     }
 
     #[test]

@@ -1792,9 +1792,13 @@ impl GuildActor {
     /// message id is already stored, so a failure here never orphans the
     /// message.
     ///
-    /// The adds run concurrently in a detached task under one overall
-    /// [`NOTE_TIMEOUT`] budget, so posting the now-playing card never holds
-    /// the guild actor for five serial round-trips.
+    /// The adds run one after another, in [`now_playing::CONTROL_EMOJIS`]
+    /// order, inside a detached task under one overall [`NOTE_TIMEOUT`]
+    /// budget. Sequential adds make the reaction order deterministic (a
+    /// concurrent set let five racing calls land in arbitrary order), while
+    /// the detached task still keeps posting the card from holding the guild
+    /// actor for five serial round-trips. Dropping the timeout's future
+    /// cancels the remaining adds, so a stuck HTTP call cannot leak a task.
     fn add_control_reactions(
         &self,
         ctx: &Context,
@@ -1804,21 +1808,12 @@ impl GuildActor {
         let guild_id = self.guild_id;
         let ctx = ctx.clone();
         tokio::spawn(async move {
-            let mut set = tokio::task::JoinSet::new();
-            for emoji in now_playing::CONTROL_EMOJIS {
-                let ctx = ctx.clone();
-                set.spawn(async move {
+            let adds = async {
+                for emoji in now_playing::CONTROL_EMOJIS {
                     now_playing::add_control_reaction(&ctx, channel_id, message_id, emoji).await;
-                });
-            }
-            // One overall budget: dropping the set on timeout aborts any add
-            // still in flight, so a stuck HTTP call cannot leak tasks.
-            if tokio::time::timeout(NOTE_TIMEOUT, async {
-                while set.join_next().await.is_some() {}
-            })
-            .await
-            .is_err()
-            {
+                }
+            };
+            if tokio::time::timeout(NOTE_TIMEOUT, adds).await.is_err() {
                 debug!(guild = %guild_id, "Timed out adding the now-playing control reactions");
             }
         });
@@ -3011,20 +3006,18 @@ impl GuildActor {
         }
     }
 
-    /// Posts a short note where the guild can see it: the guild's system
-    /// channel, when the gateway cache knows one. Used for failures the user
-    /// did not ask for and so has no command reply to read (auto-advance, a
-    /// systemic start failure). Without a channel the event is only logged.
+    /// Posts a short note where the guild can see it: the channel the last
+    /// command for this guild arrived in ([`GuildState::notify_channel`]),
+    /// falling back to the guild's system channel when the gateway cache knows
+    /// one. Used for notes the user did not ask for and so has no command
+    /// reply to read (auto-advance, a systemic start failure); they belong
+    /// where the `!play` was run, not in the server's general chat. Without any
+    /// channel the event is only logged.
     fn post_system_note(&self, message: &str) {
         let Some(ctx) = self.ctx() else {
             return;
         };
-        let Some(channel_id) = ctx
-            .cache
-            .guilds
-            .get(&self.guild_id)
-            .and_then(|guild| guild.system_channel_id)
-        else {
+        let Some(channel_id) = self.note_channel(&ctx) else {
             return;
         };
         let message = message.to_string();
@@ -3049,6 +3042,19 @@ impl GuildActor {
         });
     }
 
+    /// The channel a note about this guild's playback belongs in: the channel
+    /// the last command arrived in when one is known (the `!play` channel,
+    /// where the now-playing card lives), otherwise the guild's system channel
+    /// from the gateway cache. `None` when neither is known.
+    fn note_channel(&self, ctx: &Context) -> Option<Id<ChannelMarker>> {
+        let system_channel = ctx
+            .cache
+            .guilds
+            .get(&self.guild_id)
+            .and_then(|guild| guild.system_channel_id);
+        note_channel_for(self.state.notify_channel, system_channel)
+    }
+
     /// Keeps the published microphone track alive with silence while the bot is
     /// connected but has no active music. No audible tone is generated.
     fn play_idle_silence(&mut self) {
@@ -3058,6 +3064,17 @@ impl GuildActor {
             active.pump = tokio::spawn(silence_pump(active.source.clone()));
         }
     }
+}
+
+/// The channel a playback note belongs in: the last command channel when one
+/// is known (the `!play` channel), otherwise the guild's system channel.
+/// Pure so the preference order is unit-testable without a gateway cache.
+#[must_use]
+fn note_channel_for(
+    command_channel: Option<Id<ChannelMarker>>,
+    system_channel: Option<Id<ChannelMarker>>,
+) -> Option<Id<ChannelMarker>> {
+    command_channel.or(system_channel)
 }
 
 /// Whether a user in `user_channel` may act on the bot's voice session in
@@ -3738,7 +3755,7 @@ mod tests {
     #[test]
     fn systemic_start_errors_keep_the_track_queued() {
         // A missing/broken yt-dlp, a timeout, an HTTP failure, a failed or
-        // truncated download, the size cap, and a temp-file failure say
+        // truncated download, and a temp-file failure say
         // nothing about the track itself.
         let systemic = [
             MediaError::YtdlpNotStarted,
@@ -3750,7 +3767,6 @@ mod tests {
             },
             MediaError::DownloadFailed,
             MediaError::DownloadTruncated,
-            MediaError::SizeCap { mib: 200 },
             MediaError::TempFile(TempFileError::Create),
             MediaError::TempFile(TempFileError::Write),
             MediaError::TempFile(TempFileError::Flush),
@@ -3831,10 +3847,6 @@ mod tests {
         assert_eq!(
             MediaError::DownloadTruncated.to_string(),
             "The media download was truncated before the track was complete."
-        );
-        assert_eq!(
-            MediaError::SizeCap { mib: 200 }.to_string(),
-            "The media stream exceeded the 200 MiB size cap"
         );
         assert_eq!(
             MediaError::TempFile(TempFileError::Create).to_string(),
@@ -4413,6 +4425,19 @@ mod tests {
         assert!(state.notify_channel.is_none());
         assert!(state.now_playing_message.is_none());
         assert_eq!(state.now_playing_rendered, NowPlayingShown::Nothing);
+    }
+
+    #[test]
+    fn playback_notes_prefer_the_command_channel_over_the_system_channel() {
+        let command = Id::new(42);
+        let system = Id::new(7);
+        // Errors and notes for a command go back to the channel the command
+        // was run in (`!play`'s channel), not the guild's general/system chat.
+        assert_eq!(note_channel_for(Some(command), Some(system)), Some(command));
+        assert_eq!(note_channel_for(Some(command), None), Some(command));
+        // Without a known command channel the system channel is the fallback.
+        assert_eq!(note_channel_for(None, Some(system)), Some(system));
+        assert_eq!(note_channel_for(None, None), None);
     }
 
     #[test]

@@ -102,12 +102,6 @@ pub enum MediaError {
     /// The media download ended before its announced length.
     #[error("The media download was truncated before the track was complete.")]
     DownloadTruncated,
-    /// The media stream exceeded the size cap.
-    #[error("The media stream exceeded the {mib} MiB size cap")]
-    SizeCap {
-        /// The cap, in MiB.
-        mib: u64,
-    },
     /// A temp file for the download could not be created, written, or flushed.
     #[error("{0}")]
     TempFile(TempFileError),
@@ -185,7 +179,6 @@ impl MediaError {
             | Self::HttpStatus { .. }
             | Self::DownloadFailed
             | Self::DownloadTruncated
-            | Self::SizeCap { .. }
             | Self::TempFile(_)
             | Self::Network(_)
             | Self::OpenTimeout => FailureKind::Systemic,
@@ -221,10 +214,6 @@ const RANGE_HEADER_VALUE: &str = "bytes=0-";
 /// is answered `206` directly in practice, so this only bounds a misbehaving
 /// edge.
 const MAX_REDIRECTS: usize = 10;
-/// Maximum size one fetched track may have. Audio-only itag 140 is roughly
-/// 1 MB per minute, so 200 MB covers many hours; anything larger is rejected
-/// before it can fill the disk.
-const MEDIA_SIZE_CAP: u64 = 200 * 1024 * 1024;
 /// Environment variable overriding the yt-dlp binary location.
 const YTDLP_PATH_ENV: &str = "YTDLP_PATH";
 /// Default binary name, resolved through `PATH`.
@@ -403,14 +392,6 @@ impl YtdlpResolver {
         }
 
         let expected_len = expected_body_len(status, response.headers(), response.content_length());
-        if let Some(expected) = expected_len
-            && let Some(reason) = size_cap_reason(expected)
-        {
-            warn!(video_id = %video_id, expected, reason = %reason, "The announced media stream size exceeds the cap");
-            return Err(exn::Exn::new(AppError::Media(MediaError::SizeCap {
-                mib: MEDIA_SIZE_CAP / (1024 * 1024),
-            })));
-        }
 
         let (media, mut handle) = MediaFile::create(video_id).await?;
         let mut body = response;
@@ -432,12 +413,6 @@ impl YtdlpResolver {
                 }
             };
             written += chunk.len() as u64;
-            if let Some(reason) = size_cap_reason(written) {
-                warn!(video_id = %video_id, written, reason = %reason, "The media stream grew past the size cap; discarding it");
-                return Err(exn::Exn::new(AppError::Media(MediaError::SizeCap {
-                    mib: MEDIA_SIZE_CAP / (1024 * 1024),
-                })));
-            }
             handle.write_all(&chunk).await.map_err(|err| {
                 warn!(video_id = %video_id, written, error = %err, "Failed to write the media temp file");
                 exn::Exn::new(AppError::Media(MediaError::TempFile(TempFileError::Write)))
@@ -1142,17 +1117,6 @@ fn is_truncated_download(expected_len: Option<u64>, written: u64) -> bool {
 /// than a real body size.
 const UNKNOWN_LENGTH_THRESHOLD: u64 = 1 << 40;
 
-/// Reports a body that grows past the size cap.
-fn size_cap_reason(bytes: u64) -> Option<String> {
-    if bytes > MEDIA_SIZE_CAP {
-        return Some(format!(
-            "The media stream exceeded the {} MiB size cap ({bytes} bytes); refusing to fetch it",
-            MEDIA_SIZE_CAP / (1024 * 1024)
-        ));
-    }
-    None
-}
-
 /// Whether a media GET response should be retried: only `403`, which is what
 /// the edge returns for a fresh `n=`-signed URL that has not settled yet.
 fn is_retryable_status(status: StatusCode) -> bool {
@@ -1298,13 +1262,12 @@ fn tail(text: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        MEDIA_FILE_PREFIX, MEDIA_FILE_SUFFIX, MEDIA_SIZE_CAP, MediaFile, RedirectDecision,
-        STREAM_ATTEMPTS, STREAM_RETRY_BASE, YTDLP_BASE_ARGS, YTDLP_UPDATE_ARGS,
-        classify_update_output, content_range_total, describe_error, exit_code_label,
-        expected_body_len, extractor_failure, has_n_param, is_retryable_status, is_success_status,
-        is_truncated_download, is_valid_video_id, known_length, parse_stream_url,
-        redirect_decision, resolve_args, retry_delay, size_cap_reason, sweep_stale_media_files_in,
-        tail, unique_media_path, validate_stream_url,
+        MEDIA_FILE_PREFIX, MEDIA_FILE_SUFFIX, MediaFile, RedirectDecision, STREAM_ATTEMPTS,
+        STREAM_RETRY_BASE, YTDLP_BASE_ARGS, YTDLP_UPDATE_ARGS, classify_update_output,
+        content_range_total, describe_error, exit_code_label, expected_body_len, extractor_failure,
+        has_n_param, is_retryable_status, is_success_status, is_truncated_download,
+        is_valid_video_id, known_length, parse_stream_url, redirect_decision, resolve_args,
+        retry_delay, sweep_stale_media_files_in, tail, unique_media_path, validate_stream_url,
     };
     use reqwest::{StatusCode, Url, header::HeaderMap, header::HeaderValue};
 
@@ -1574,12 +1537,6 @@ mod tests {
         // googlevideo sends i64::MAX for muxed itag 18 bodies.
         assert_eq!(known_length(Some(i64::MAX as u64)), None);
         assert_eq!(known_length(Some(1_000)), Some(1_000));
-    }
-
-    #[test]
-    fn size_cap_reports_only_over_the_limit() {
-        assert_eq!(size_cap_reason(MEDIA_SIZE_CAP), None);
-        assert!(size_cap_reason(MEDIA_SIZE_CAP + 1).is_some());
     }
 
     #[test]
