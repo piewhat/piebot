@@ -3915,7 +3915,7 @@ async fn silence_pump(source: NativeAudioSource) {
     };
 
     loop {
-        if source.capture_frame(&frame).await.is_err() {
+        if !ffmpeg::capture_with_retry(&source, &frame).await {
             debug!("Idle silence pump: capture failed; stopping.");
             break;
         }
@@ -5152,5 +5152,67 @@ mod tests {
         );
         // No now-playing message at all: nothing to control.
         assert_eq!(control_action_for(None, message, channel, &skip), None);
+    }
+
+    /// Aborting a silence pump leaves a rejected-capture window behind: the
+    /// next capture of a bare `capture_frame` fails while the aborted pump's
+    /// completion callback is still pending, and `capture_with_retry` rides it
+    /// out. Returns `(retry_failures, bare_failures)` over `ITERATIONS`.
+    async fn capture_rejections_after_abort() -> (u32, u32) {
+        const ITERATIONS: u32 = 100;
+        let source = NativeAudioSource::new(
+            AudioSourceOptions {
+                echo_cancellation: false,
+                noise_suppression: false,
+                auto_gain_control: false,
+            },
+            SAMPLE_RATE,
+            NUM_CHANNELS,
+            200,
+        );
+        let frame = AudioFrame {
+            data: vec![0i16; ffmpeg::FRAME_SAMPLES * NUM_CHANNELS as usize].into(),
+            sample_rate: SAMPLE_RATE,
+            num_channels: NUM_CHANNELS,
+            samples_per_channel: ffmpeg::FRAME_SAMPLES as u32,
+        };
+
+        let mut retry_failures = 0;
+        let mut bare_failures = 0;
+        for _ in 0..ITERATIONS {
+            let handle = tokio::spawn(silence_pump(source.clone()));
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            handle.abort();
+            let _ = handle.await;
+            source.clear_buffer();
+
+            if !ffmpeg::capture_with_retry(&source, &frame).await {
+                retry_failures += 1;
+            }
+            source.clear_buffer();
+
+            // The control: a bare capture right after the abort.
+            let handle = tokio::spawn(silence_pump(source.clone()));
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            handle.abort();
+            let _ = handle.await;
+            source.clear_buffer();
+
+            if source.capture_frame(&frame).await.is_err() {
+                bare_failures += 1;
+            }
+            source.clear_buffer();
+        }
+        (retry_failures, bare_failures)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn capture_with_retry_survives_an_aborted_pump() {
+        let (retry_failures, bare_failures) = capture_rejections_after_abort().await;
+        assert_eq!(retry_failures, 0, "the retry path must never give up");
+        assert!(
+            bare_failures > 0,
+            "expected a bare capture to be rejected after an abort"
+        );
     }
 }

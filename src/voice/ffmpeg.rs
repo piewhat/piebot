@@ -865,6 +865,23 @@ fn scale_samples(frame_bytes: &[u8], volume_percent: u8) -> Vec<i16> {
         .collect()
 }
 
+/// How often, and how long, a rejected frame is retried. LiveKit rejects a
+/// capture while an aborted pump's completion callback is still pending, which
+/// clears on the next 10 ms audio tick.
+const CAPTURE_ATTEMPTS: u32 = 20;
+const CAPTURE_RETRY_DELAY: Duration = Duration::from_millis(5);
+
+/// Capture one frame, riding out that short window before giving up.
+pub(crate) async fn capture_with_retry(source: &NativeAudioSource, frame: &AudioFrame<'_>) -> bool {
+    for _ in 1..CAPTURE_ATTEMPTS {
+        if source.capture_frame(frame).await.is_ok() {
+            return true;
+        }
+        tokio::time::sleep(CAPTURE_RETRY_DELAY).await;
+    }
+    source.capture_frame(frame).await.is_ok()
+}
+
 async fn capture_pcm(
     source: &NativeAudioSource,
     frame_bytes: &[u8],
@@ -879,7 +896,7 @@ async fn capture_pcm(
         samples_per_channel: FRAME_SAMPLES as u32,
     };
 
-    if source.capture_frame(&frame).await.is_err() {
+    if !capture_with_retry(source, &frame).await {
         warn!("LiveKit rejected an audio frame; stopping the FFmpeg pump");
         return false;
     }
@@ -896,7 +913,7 @@ async fn publish_pause_frame(source: &NativeAudioSource) -> bool {
         num_channels: NUM_CHANNELS,
         samples_per_channel: FRAME_SAMPLES as u32,
     };
-    if source.capture_frame(&frame).await.is_err() {
+    if !capture_with_retry(source, &frame).await {
         warn!("LiveKit rejected an audio frame while paused; stopping the FFmpeg pump");
         return false;
     }
