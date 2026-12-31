@@ -223,7 +223,7 @@ fn state_line(view: &NowPlayingView) -> String {
 
 /// The volume display shown in place of the normal percent while the 💥 blast
 /// easter egg is active. A fixed string: no user input is ever interpolated.
-pub const BLAST_VOLUME_DISPLAY: &str = "💥 1000% — MAXIMUM OVERDRIVE";
+pub const BLAST_VOLUME_DISPLAY: &str = "💥 1000%";
 
 /// The queue-depth phrase used in the embed's queue field. Only called for a
 /// non-empty queue: the field is omitted when nothing is queued.
@@ -777,6 +777,6 @@ mod tests {
         assert!(description.contains("80% volume"), "{description}");
         assert!(!description.contains(BLAST_VOLUME_DISPLAY), "{description}");
         // The funny string is a fixed constant, never interpolated from input.
-        assert!(BLAST_VOLUME_DISPLAY.contains("MAXIMUM OVERDRIVE"));
+        assert_eq!(BLAST_VOLUME_DISPLAY, "💥 1000%");
     }
 }
