@@ -81,13 +81,45 @@ fn strip_isrc(isrc: &str) -> String {
     isrc.chars().filter(|c| *c != '-').collect()
 }
 
+/// How far (in milliseconds) a YouTube search hit's duration may differ from
+/// the Spotify track's duration before the hit is rejected as unrelated.
+///
+/// The tolerance is the larger of this fixed floor and
+/// [`DURATION_TOLERANCE_PERCENT`] of the expected duration: an official upload
+/// can differ from the Spotify length by a few seconds (intro/outro, a radio
+/// edit), but a quoted-ISRC search can otherwise return a completely
+/// unrelated video, and picking that silently plays the wrong song.
+pub const DURATION_TOLERANCE_MS: u64 = 10_000;
+/// The percentage tolerance applied to the expected duration, see
+/// [`DURATION_TOLERANCE_MS`].
+pub const DURATION_TOLERANCE_PERCENT: u64 = 2;
+
+/// Whether a candidate duration is close enough to the expected duration to be
+/// the same track. Both must be plain lengths (not live streams). An expected
+/// duration of `0` means "unknown" and accepts anything, so a candidate with
+/// missing metadata still resolves rather than being dropped.
+#[must_use]
+pub fn duration_within_tolerance(expected_ms: u64, actual_ms: u64) -> bool {
+    if expected_ms == 0 {
+        return true;
+    }
+    let allowed = DURATION_TOLERANCE_MS.max(expected_ms * DURATION_TOLERANCE_PERCENT / 100);
+    expected_ms.abs_diff(actual_ms) <= allowed
+}
+
 /// Picks the YouTube video id from one `loadtracks` result, as lavasrc's
 /// mirror does: the top track of the result, accepted only when it is a
-/// YouTube track and not a live stream (this playback path downloads a finite
-/// media file). A search, a single track, and a playlist's first track are
-/// all accepted; anything else is no match.
+/// YouTube track, not a live stream (this playback path downloads a finite
+/// media file), and its duration is within [`duration_within_tolerance`] of
+/// the Spotify track's duration (`expected_duration_ms`). A search, a single
+/// track, and a playlist's first track are all accepted; anything else is no
+/// match.
+///
+/// Rejecting a wrong-length hit lets the caller fall through to the next
+/// search query (title + author) instead of queuing an unrelated video, and
+/// means only a validated match is ever memoised.
 #[must_use]
-pub fn pick_youtube_id(result: &Track) -> Option<String> {
+pub fn pick_youtube_id(result: &Track, expected_duration_ms: u64) -> Option<String> {
     let track = match result.data.as_ref()? {
         TrackLoadData::Track(track) => track,
         TrackLoadData::Search(tracks) => tracks.first()?,
@@ -95,6 +127,9 @@ pub fn pick_youtube_id(result: &Track) -> Option<String> {
         TrackLoadData::Error(_) => return None,
     };
     if !is_supported_source(&track.info.source_name) || track.info.is_stream {
+        return None;
+    }
+    if !duration_within_tolerance(expected_duration_ms, track.info.length) {
         return None;
     }
     if track.info.identifier.is_empty() {
@@ -202,6 +237,21 @@ pub async fn resolve_spotify_ids(
     resolved
 }
 
+/// Validates one search result against `candidate` and memoises it only when it
+/// is a valid match, returning the YouTube video id. A rejected hit (wrong
+/// duration, live, wrong source) never reaches the memo, so a later `!play`
+/// retries the search instead of replaying an unrelated video.
+#[must_use]
+fn accept_match(
+    result: &Track,
+    candidate: &SpotifyCandidate,
+    cache: &ResolveCache,
+) -> Option<String> {
+    let youtube_id = pick_youtube_id(result, candidate.duration_ms)?;
+    cache.insert(candidate.identifier.clone(), youtube_id.clone());
+    Some(youtube_id)
+}
+
 /// Resolves one candidate: the memo first, then each search query in order.
 /// Returns `None` when no query produced an acceptable YouTube track.
 async fn resolve_one(
@@ -234,8 +284,10 @@ async fn resolve_one(
                 continue;
             }
         };
-        if let Some(youtube_id) = pick_youtube_id(&result) {
-            cache.insert(candidate.identifier.clone(), youtube_id.clone());
+        // `accept_match` validates the source, liveness, and duration, so only
+        // a verified match is ever memoised (a wrong-length hit falls through
+        // to the next query instead of being cached).
+        if let Some(youtube_id) = accept_match(&result, candidate, cache) {
             return Some(youtube_id);
         }
         debug!(
@@ -266,13 +318,23 @@ mod tests {
         title: &str,
         is_stream: bool,
     ) -> serde_json::Value {
+        track_json_with_length(source, identifier, title, is_stream, 200_000)
+    }
+
+    fn track_json_with_length(
+        source: &str,
+        identifier: &str,
+        title: &str,
+        is_stream: bool,
+        length: u64,
+    ) -> serde_json::Value {
         serde_json::json!({
             "encoded": format!("encoded-{identifier}"),
             "info": {
                 "identifier": identifier,
                 "isSeekable": true,
                 "author": "Artist",
-                "length": 200_000,
+                "length": length,
                 "isStream": is_stream,
                 "position": 0,
                 "title": title,
@@ -341,7 +403,7 @@ mod tests {
             track_json("youtube", "vid1", "One", false),
             track_json("youtube", "vid2", "Two", false),
         ]));
-        assert_eq!(pick_youtube_id(&track), Some("vid1".to_string()));
+        assert_eq!(pick_youtube_id(&track, 200_000), Some("vid1".to_string()));
     }
 
     #[test]
@@ -349,23 +411,23 @@ mod tests {
         let live = result(search_result(vec![track_json(
             "youtube", "live1", "LIVE", true,
         )]));
-        assert_eq!(pick_youtube_id(&live), None);
+        assert_eq!(pick_youtube_id(&live, 200_000), None);
         let other = result(search_result(vec![track_json(
             "soundcloud",
             "sc1",
             "Song",
             false,
         )]));
-        assert_eq!(pick_youtube_id(&other), None);
+        assert_eq!(pick_youtube_id(&other, 200_000), None);
         let no_hits = result(search_result(vec![]));
-        assert_eq!(pick_youtube_id(&no_hits), None);
+        assert_eq!(pick_youtube_id(&no_hits, 200_000), None);
         let error = result(serde_json::json!({
             "loadType": "error",
             "data": { "message": "boom", "severity": "fault", "cause": "test" }
         }));
-        assert_eq!(pick_youtube_id(&error), None);
+        assert_eq!(pick_youtube_id(&error, 200_000), None);
         let empty = result(serde_json::json!({ "loadType": "empty", "data": null }));
-        assert_eq!(pick_youtube_id(&empty), None);
+        assert_eq!(pick_youtube_id(&empty, 200_000), None);
     }
 
     #[test]
@@ -374,7 +436,7 @@ mod tests {
             "loadType": "track",
             "data": track_json("youtube", "vid1", "One", false)
         }));
-        assert_eq!(pick_youtube_id(&track), Some("vid1".to_string()));
+        assert_eq!(pick_youtube_id(&track, 200_000), Some("vid1".to_string()));
     }
 
     #[test]
@@ -387,7 +449,70 @@ mod tests {
                 "pluginInfo": {}
             }
         }));
-        assert_eq!(pick_youtube_id(&track), Some("vid1".to_string()));
+        assert_eq!(pick_youtube_id(&track, 200_000), Some("vid1".to_string()));
+    }
+
+    #[test]
+    fn duration_tolerance_boundary() {
+        // A short track uses the fixed 10 s floor: 200 s +/- 10 s is in.
+        assert!(duration_within_tolerance(200_000, 200_000));
+        assert!(duration_within_tolerance(200_000, 210_000));
+        assert!(duration_within_tolerance(200_000, 190_000));
+        assert!(!duration_within_tolerance(200_000, 210_001));
+        assert!(!duration_within_tolerance(200_000, 189_999));
+
+        // A long track uses the 2% band once it exceeds the 10 s floor:
+        // 1000 s -> 20 s allowed.
+        assert!(duration_within_tolerance(1_000_000, 1_020_000));
+        assert!(!duration_within_tolerance(1_000_000, 1_020_001));
+
+        // An expected duration of 0 means unknown: anything is accepted.
+        assert!(duration_within_tolerance(0, 0));
+        assert!(duration_within_tolerance(0, 86_400_000));
+    }
+
+    #[test]
+    fn pick_rejects_a_search_hit_with_the_wrong_duration() {
+        // Expected 3:20 (200 s); a 4:00 hit is 40 s off and rejected.
+        let wrong = result(search_result(vec![track_json_with_length(
+            "youtube", "vid1", "One", false, 240_000,
+        )]));
+        assert_eq!(pick_youtube_id(&wrong, 200_000), None);
+
+        // A hit inside the tolerance is accepted.
+        let close = result(search_result(vec![track_json_with_length(
+            "youtube", "vid2", "One", false, 205_000,
+        )]));
+        assert_eq!(pick_youtube_id(&close, 200_000), Some("vid2".to_string()));
+    }
+
+    #[test]
+    fn only_a_validated_match_is_memoised() {
+        let cache = ResolveCache::new();
+        let candidate = SpotifyCandidate {
+            identifier: "sp1".to_string(),
+            title: "One".to_string(),
+            author: "Artist".to_string(),
+            duration_ms: 200_000,
+            isrc: Some("USRC17607839".to_string()),
+        };
+        // A wrong-length hit is rejected and, crucially, NOT memoised.
+        let wrong = result(search_result(vec![track_json_with_length(
+            "youtube", "wrong", "One", false, 400_000,
+        )]));
+        assert_eq!(accept_match(&wrong, &candidate, &cache), None);
+        assert_eq!(cache.get("sp1"), None);
+        assert_eq!(cache.len(), 0);
+
+        // A valid hit is memoised.
+        let good = result(search_result(vec![track_json_with_length(
+            "youtube", "good", "One", false, 202_000,
+        )]));
+        assert_eq!(
+            accept_match(&good, &candidate, &cache),
+            Some("good".to_string())
+        );
+        assert_eq!(cache.get("sp1"), Some("good".to_string()));
     }
 
     #[test]

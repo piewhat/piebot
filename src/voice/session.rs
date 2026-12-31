@@ -76,7 +76,7 @@ use crate::{
             format_duration, is_supported_source,
         },
         resolve::{ResolveCache, resolve_spotify_ids},
-        ytdlp::{MediaError, MediaFile, YtdlpResolver},
+        ytdlp::{MediaCache, MediaError, MediaFile, YtdlpResolver},
     },
 };
 
@@ -495,7 +495,10 @@ impl VoiceSessionManager {
                     ytdlp: self.ytdlp.clone(),
                     livekit: self.livekit.clone(),
                     tx: tx.clone(),
-                    state: GuildState::default(),
+                    state: GuildState {
+                        media_cache: self.ytdlp.cache().clone(),
+                        ..GuildState::default()
+                    },
                 };
                 tokio::spawn(actor.run(rx));
                 tx
@@ -1083,6 +1086,17 @@ struct GuildState {
     /// The prefix of the last command seen in this guild, used in
     /// reaction-control replies and the idle card. Set on the first `!play`.
     prefix: String,
+    /// The media cache, shared with the actor's resolver: used to pin the
+    /// playing track's file against eviction and to invalidate a cached file
+    /// that FFmpeg could not decode.
+    media_cache: MediaCache,
+    /// The cached-media path currently pinned against eviction, if the
+    /// playing track's file lives in the cache. Unpinned by `clear_playback`.
+    pinned_media: Option<std::path::PathBuf>,
+    /// Whether the current track has already been re-prepared once after a
+    /// decode failure of its cached file (so a persistently bad file advances
+    /// the queue instead of looping).
+    cache_retry_used: bool,
 }
 
 /// What a guild's now-playing message currently shows.
@@ -1209,8 +1223,48 @@ impl GuildState {
             Playback::Preparing(preparing) => preparing.abort.abort(),
             Playback::Playing(active) | Playback::Paused(active) => active.pump.abort(),
         }
+        // The file is no longer the active track: eviction may reclaim it.
+        self.unpin_media();
         self.next_generation();
         track
+    }
+
+    /// The media path of the current started track (playing or paused) when
+    /// it has a live decoder, for cache pinning/invalidation. `None` while
+    /// idle or still preparing.
+    fn track_media_path(&self) -> Option<std::path::PathBuf> {
+        match &self.playback {
+            Playback::Playing(active) | Playback::Paused(active) => {
+                Some(active.media.path().to_path_buf())
+            }
+            Playback::Idle | Playback::Preparing(_) => None,
+        }
+    }
+
+    /// Whether `path` is the media-cache entry for the current track (as
+    /// opposed to a per-play temp file): only a cache entry is a reusable,
+    /// possibly corrupt, download. A temp file is dropped on failure and the
+    /// queue advances.
+    fn is_cache_entry(&self, path: &std::path::Path) -> bool {
+        self.current_track()
+            .and_then(|track| self.media_cache.path_for(&track.identifier))
+            .is_some_and(|cached| cached == path)
+    }
+
+    /// Unpins the media file pinned for the current track, if any.
+    fn unpin_media(&mut self) {
+        if let Some(path) = self.pinned_media.take() {
+            self.media_cache.unpin(&path);
+        }
+    }
+
+    /// Pins the current track's media file against cache eviction, replacing
+    /// any previous pin. A file that is not a cache entry is simply tracked
+    /// and unpinned later (a no-op for the cache).
+    fn pin_media(&mut self, path: &std::path::Path) {
+        self.unpin_media();
+        self.media_cache.pin(path);
+        self.pinned_media = Some(path.to_path_buf());
     }
 
     /// Puts the current track back at the front of the queue and returns to
@@ -1962,7 +2016,13 @@ impl GuildActor {
                     let held = self.state.queue.drain_pending();
                     self.do_pending_play(play).await;
                     if !held.is_empty() {
+                        // If the requested play produced nothing (a failed
+                        // lookup), the held queue must not sit idle: start it.
+                        let started = !self.state.playback.is_idle();
                         self.state.queue.push(held);
+                        if !started {
+                            let _ = self.kick_start();
+                        }
                     }
                 } else if suspended || self.state.can_resume_queue() {
                     // Resume playback: a track that a move interrupted (it was
@@ -1983,6 +2043,12 @@ impl GuildActor {
                 let play = self.state.pending_play.take();
                 self.state.pending = None;
                 end_session(&mut self.state.session);
+                // The room the track was on is gone: put any playing or
+                // preparing track back at the front of the queue so the next
+                // start retries it (the success arm and the room-disconnect
+                // path do the same), instead of leaving it "playing" with
+                // nowhere to go and `!skip`/`!stop` reporting "not connected".
+                self.state.suspend_playback();
                 if let Some(reply) = reply {
                     let _ = reply.send(format!("Failed to connect to the voice server: {err}"));
                 }
@@ -2140,6 +2206,7 @@ impl GuildActor {
         };
         let truncated = decoded.truncated;
         let skipped_live = decoded.skipped_live;
+        let skipped_too_long = decoded.skipped_too_long;
         let (tracks, unresolved) = decoded.into_queue(&resolved);
         if tracks.is_empty() {
             let _ = req.reply.send(if unresolved > 0 {
@@ -2160,9 +2227,10 @@ impl GuildActor {
             })
             .collect();
         let dropped_notes = format!(
-            "{}{}{}",
+            "{}{}{}{}",
             truncated_note(truncated),
             skipped_live_note(skipped_live),
+            skipped_too_long_note(skipped_too_long),
             unresolved_spotify_note(unresolved)
         );
 
@@ -2814,6 +2882,11 @@ impl GuildActor {
                 // pump that covered the prepare gap (two pumps would race for
                 // the same source).
                 session.pump.abort();
+                // Protect the file being decoded from cache eviction (a long
+                // track outlives the eviction grace window, and `!restart`
+                // re-opens it). The pin is released by `clear_playback`.
+                self.state.pin_media(media.path());
+                self.state.cache_retry_used = false;
                 self.state.playback = Playback::Playing(ActiveTrack {
                     generation,
                     track: track.clone(),
@@ -2911,12 +2984,39 @@ impl GuildActor {
             }
             PumpReport::Interrupted(reason) => self.handle_pump_interrupted(generation, &reason),
             PumpReport::Failed(err) => {
-                warn!(
-                    %err,
-                    guild = %self.guild_id,
-                    "FFmpeg music playback failed; advancing the queue"
-                );
-                self.handle_track_finished(generation);
+                // A decode failure on a cached file can mean the cached copy
+                // itself is bad (a truncated/corrupt download): invalidate the
+                // cache entry and re-prepare the track once (a fresh download
+                // via yt-dlp) before advancing the queue. Only a real cache
+                // entry is invalidated; a temp file is simply dropped.
+                let cached_path = self.state.track_media_path().filter(|path| {
+                    !self.state.cache_retry_used
+                        && self.state.is_cache_entry(path)
+                        && self.state.media_cache.invalidate(path)
+                });
+                if let Some(path) = cached_path {
+                    warn!(
+                        %err,
+                        guild = %self.guild_id,
+                        path = %path.display(),
+                        "FFmpeg failed on a cached media file; invalidating it and re-downloading once"
+                    );
+                    let track = self.state.clear_playback();
+                    self.state.cache_retry_used = true;
+                    if let Some(track) = track {
+                        let spec = self.state.current_spec(0);
+                        self.launch_prepare(track, spec);
+                    } else {
+                        self.play_idle_silence();
+                    }
+                } else {
+                    warn!(
+                        %err,
+                        guild = %self.guild_id,
+                        "FFmpeg music playback failed; advancing the queue"
+                    );
+                    self.handle_track_finished(generation);
+                }
             }
         }
     }
@@ -3202,6 +3302,20 @@ fn truncated_note(truncated: usize) -> String {
     } else {
         format!(
             " (only the first {MAX_PLAYLIST_TRACKS} playlist tracks were queued; {truncated} more left out)"
+        )
+    }
+}
+
+/// Formats the note appended to a reply when tracks longer than
+/// [`crate::voice::queue::MAX_TRACK_DURATION_MS`] were dropped from the result.
+fn skipped_too_long_note(skipped: usize) -> String {
+    if skipped == 0 {
+        String::new()
+    } else {
+        format!(
+            " ({skipped} track{} longer than {} skipped)",
+            plural_s(skipped),
+            format_duration(crate::voice::queue::MAX_TRACK_DURATION_MS)
         )
     }
 }
@@ -4266,6 +4380,9 @@ mod tests {
         assert_eq!(skipped_live_note(0), "");
         assert!(skipped_live_note(1).contains("1 live stream skipped"));
         assert!(skipped_live_note(2).contains("2 live streams skipped"));
+        assert_eq!(skipped_too_long_note(0), "");
+        assert!(skipped_too_long_note(1).contains("1 track longer than 3:00:00 skipped"));
+        assert!(skipped_too_long_note(2).contains("2 tracks longer than 3:00:00 skipped"));
         assert_eq!(unresolved_spotify_note(0), "");
         assert!(unresolved_spotify_note(1).contains("1 Spotify track could not be matched"));
         assert!(unresolved_spotify_note(1).contains("was skipped"));

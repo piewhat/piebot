@@ -17,6 +17,17 @@ pub const MAX_PENDING: usize = 500;
 /// The most tracks taken from one playlist load result; the rest are dropped
 /// rather than silently ballooning a single `!play` into hundreds of tracks.
 pub const MAX_PLAYLIST_TRACKS: usize = 100;
+/// The longest track (in milliseconds) a load result may queue: 3 hours.
+///
+/// The media path downloads the whole track to disk and decodes it with FFmpeg
+/// before playback, so there is a practical ceiling even though the old 200 MiB
+/// download cap is gone. Three hours is deliberately generous — it fits album
+/// mixes, live sets and full DJ sets — while still rejecting the multi-hour
+/// "10 hours of rain" uploads that a search can surface. Tracks whose reported
+/// duration exceeds this are dropped at decode time and counted on
+/// [`DecodedTracks::skipped_too_long`] so the reply can say so.
+pub const MAX_TRACK_DURATION_MS: u64 = 3 * 60 * 60 * 1000;
+
 /// The Lavalink source whose tracks Piebot mirrors to YouTube itself. Lavasrc
 /// reports its Spotify tracks under this source name and only mirrors them in
 /// Lavaplayer's `process()`, which Piebot never runs, so the mirror is done in
@@ -247,6 +258,9 @@ pub struct DecodedTracks {
     /// Live streams dropped from the result (this playback path downloads a
     /// finite track; a live stream never ends and cannot be ranged-fetched).
     pub skipped_live: usize,
+    /// Tracks dropped from the result because they are longer than
+    /// [`MAX_TRACK_DURATION_MS`].
+    pub skipped_too_long: usize,
 }
 
 /// One playable entry from a load result: a YouTube track ready to queue, or
@@ -366,17 +380,23 @@ pub fn decode_load_result(result: Track) -> Result<DecodedTracks, String> {
     let mut entries = Vec::new();
     let mut unsupported = Vec::new();
     let mut live = Vec::new();
+    let mut too_long = Vec::new();
     for track in tracks {
-        if is_spotify_source(&track.info.source_name) {
-            if track.info.is_stream {
-                live.push(track);
-            } else {
-                entries.push(DecodedEntry::Spotify(spotify_candidate(track)));
-            }
-        } else if !is_supported_source(&track.info.source_name) {
+        let spotify = is_spotify_source(&track.info.source_name);
+        if !spotify && !is_supported_source(&track.info.source_name) {
             unsupported.push(track);
-        } else if track.info.is_stream {
+            continue;
+        }
+        if track.info.is_stream {
             live.push(track);
+            continue;
+        }
+        if track.info.length > MAX_TRACK_DURATION_MS {
+            too_long.push(track);
+            continue;
+        }
+        if spotify {
+            entries.push(DecodedEntry::Spotify(spotify_candidate(track)));
         } else {
             entries.push(DecodedEntry::Ready(queued_track(track)));
         }
@@ -390,6 +410,9 @@ pub fn decode_load_result(result: Track) -> Result<DecodedTracks, String> {
         if !live.is_empty() {
             reasons.push(live_stream_message(&live));
         }
+        if !too_long.is_empty() {
+            reasons.push(too_long_message(&too_long));
+        }
         return Err(reasons.join(" "));
     }
 
@@ -397,6 +420,7 @@ pub fn decode_load_result(result: Track) -> Result<DecodedTracks, String> {
         entries,
         truncated,
         skipped_live: live.len(),
+        skipped_too_long: too_long.len(),
     })
 }
 
@@ -431,6 +455,23 @@ fn live_stream_message(tracks: &[TrackData]) -> String {
             [track] => format!("`{}` is live", track.info.title),
             tracks => format!("{} of the results are live", tracks.len()),
         }
+    )
+}
+
+fn too_long_message(tracks: &[TrackData]) -> String {
+    format!(
+        "Tracks longer than {} cannot be played ({}); only tracks up to {} long can be streamed.",
+        format_duration(MAX_TRACK_DURATION_MS),
+        match tracks {
+            [] => "an unsupported result".to_string(),
+            [track] => format!(
+                "`{}` is {}",
+                track.info.title,
+                format_duration(track.info.length)
+            ),
+            tracks => format!("{} of the results are too long", tracks.len()),
+        },
+        format_duration(MAX_TRACK_DURATION_MS),
     )
 }
 
@@ -883,6 +924,71 @@ mod tests {
         let blank_isrc = single_result(spotify_json("sp2", "Song", "Artist", "  "));
         let decoded = decode_load_result(result(blank_isrc)).expect("decodes");
         assert_eq!(decoded.spotify_candidates()[0].isrc, None);
+    }
+
+    #[test]
+    fn decode_rejects_a_track_over_the_duration_limit() {
+        let too_long = track_json("long1", "Ten Hours", "Uploader", MAX_TRACK_DURATION_MS + 1);
+        let message = decode_load_result(result(single_result(too_long)))
+            .expect_err("a track over the limit is an error");
+        assert!(
+            message.contains("longer than 3:00:00"),
+            "message was: {message}"
+        );
+        assert!(message.contains("Ten Hours"), "message was: {message}");
+    }
+
+    #[test]
+    fn decode_accepts_a_track_at_the_duration_limit() {
+        // The boundary is inclusive: exactly MAX_TRACK_DURATION_MS is allowed.
+        let at_limit = track_json("long1", "Three Hours", "Uploader", MAX_TRACK_DURATION_MS);
+        let decoded = decode_load_result(result(single_result(at_limit))).expect("decodes");
+        assert_eq!(decoded.skipped_too_long, 0);
+        assert_eq!(decoded.entries.len(), 1);
+    }
+
+    #[test]
+    fn decode_drops_too_long_playlist_entries_and_counts_them() {
+        let value = serde_json::json!({
+            "loadType": "playlist",
+            "data": {
+                "info": { "name": "Mix", "selectedTrack": 0 },
+                "tracks": [
+                    track_json("a", "One", "x", 60_000),
+                    track_json("long", "Ten Hours", "x", MAX_TRACK_DURATION_MS + 1),
+                    spotify_json("sp1", "Two", "Artist", "ISRC1")
+                ],
+                "pluginInfo": {}
+            }
+        });
+        let decoded = decode_load_result(result(value)).expect("decodes");
+        assert_eq!(decoded.skipped_too_long, 1);
+        assert_eq!(decoded.entries.len(), 2);
+    }
+
+    #[test]
+    fn decode_filters_a_too_long_spotify_candidate() {
+        let mut long = spotify_json("sp1", "Long", "Artist", "ISRC1");
+        long["info"]["length"] = serde_json::json!(MAX_TRACK_DURATION_MS + 1);
+        let decoded = decode_load_result(result(single_result(long.clone())))
+            .expect_err("a too-long spotify track is an error");
+        assert!(decoded.contains("3:00:00"), "message was: {decoded}");
+        // A too-long Spotify candidate is dropped from a playlist but the
+        // short candidate is still queued.
+        let value = serde_json::json!({
+            "loadType": "playlist",
+            "data": {
+                "info": { "name": "Mix", "selectedTrack": 0 },
+                "tracks": [
+                    long.clone(),
+                    spotify_json("sp2", "Short", "Artist", "ISRC2")
+                ],
+                "pluginInfo": {}
+            }
+        });
+        let decoded = decode_load_result(result(value)).expect("decodes");
+        assert_eq!(decoded.skipped_too_long, 1);
+        assert_eq!(decoded.spotify_candidates().len(), 1);
     }
 
     #[test]
