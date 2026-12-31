@@ -1848,6 +1848,7 @@ impl GuildState {
             loading,
             paused_position_ms,
             volume_percent: self.volume.percent(),
+            blasting: self.blast,
             queue_depth: self.queue.pending().len(),
         })
     }
@@ -6099,6 +6100,32 @@ mod tests {
         assert_eq!(view.track.title, "fetching");
         assert!(view.loading);
         assert!(!view.paused);
+    }
+
+    #[test]
+    fn the_view_carries_the_blast_overlay() {
+        let mut state = GuildState {
+            notify_channel: Some(Id::new(42)),
+            ..GuildState::default()
+        };
+        state.playback = playing(&mut state, "song", 0);
+        let view = state.now_playing_view().expect("a view");
+        assert!(!view.blasting);
+        assert_eq!(view.volume_percent, DEFAULT_VOLUME_PERCENT);
+
+        assert!(state.start_blast());
+        let view = state.now_playing_view().expect("a view");
+        assert!(view.blasting, "the view must reflect the active blast");
+        // The setting underneath is untouched: the card only shows the funny
+        // blast display, the `!volume` value stays what it was.
+        assert_eq!(view.volume_percent, DEFAULT_VOLUME_PERCENT);
+
+        assert!(state.end_blast());
+        let view = state.now_playing_view().expect("a view");
+        assert!(
+            !view.blasting,
+            "ending the blast restores the normal volume"
+        );
     }
 
     #[test]

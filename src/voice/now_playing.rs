@@ -181,6 +181,10 @@ pub struct NowPlayingView {
     pub paused_position_ms: Option<u64>,
     /// This guild's playback volume, in percent.
     pub volume_percent: u8,
+    /// Whether the 💥 blast easter egg is active. The embed then shows the
+    /// funny [`BLAST_VOLUME_DISPLAY`] instead of `volume_percent`: the burst is
+    /// deliberately above the `!volume` cap, and the card should say so.
+    pub blasting: bool,
     /// How many tracks are queued behind the current one.
     pub queue_depth: usize,
 }
@@ -217,6 +221,10 @@ fn state_line(view: &NowPlayingView) -> String {
     }
 }
 
+/// The volume display shown in place of the normal percent while the 💥 blast
+/// easter egg is active. A fixed string: no user input is ever interpolated.
+pub const BLAST_VOLUME_DISPLAY: &str = "💥 1000% — MAXIMUM OVERDRIVE";
+
 /// The queue-depth phrase used in the embed's queue field. Only called for a
 /// non-empty queue: the field is omitted when nothing is queued.
 fn queue_line(depth: usize) -> String {
@@ -237,11 +245,12 @@ pub fn build_embed(view: &NowPlayingView) -> RichEmbed {
         Some(author) => description.push_str(&format!("**{}** by {author}\n", track.title)),
         None => description.push_str(&format!("**{}**\n", track.title)),
     }
-    let mut facts = vec![format!(
-        "{} at {}% volume",
-        state_line(view),
-        view.volume_percent
-    )];
+    let volume_display = if view.blasting {
+        BLAST_VOLUME_DISPLAY.to_string()
+    } else {
+        format!("{}% volume", view.volume_percent)
+    };
+    let mut facts = vec![format!("{} at {volume_display}", state_line(view))];
     if let Some(requester) = view.track.requester.as_deref() {
         facts.push(format!("Requested by {requester}"));
     }
@@ -577,6 +586,7 @@ mod tests {
             loading: false,
             paused_position_ms: None,
             volume_percent: 100,
+            blasting: false,
             queue_depth: 3,
         };
         let embed = build_embed(&view);
@@ -612,6 +622,7 @@ mod tests {
                 loading: false,
                 paused_position_ms: None,
                 volume_percent: 100,
+                blasting: false,
                 queue_depth: 0,
             };
             let embed = build_embed(&view);
@@ -632,6 +643,7 @@ mod tests {
             loading: false,
             paused_position_ms: None,
             volume_percent: 100,
+            blasting: false,
             queue_depth: 0,
         };
         let embed = build_embed(&view);
@@ -650,6 +662,7 @@ mod tests {
             loading: false,
             paused_position_ms: None,
             volume_percent: 100,
+            blasting: false,
             queue_depth: 0,
         };
         let embed = build_embed(&view);
@@ -668,6 +681,7 @@ mod tests {
             loading: true,
             paused_position_ms: None,
             volume_percent: 100,
+            blasting: false,
             queue_depth: 0,
         };
         let embed = build_embed(&view);
@@ -697,6 +711,7 @@ mod tests {
             loading: false,
             paused_position_ms: Some(12_000),
             volume_percent: 80,
+            blasting: false,
             queue_depth: 0,
         };
         let embed = build_embed(&view);
@@ -719,6 +734,7 @@ mod tests {
             loading: false,
             paused_position_ms: None,
             volume_percent: 100,
+            blasting: false,
             queue_depth: 1,
         };
         let embed = build_embed(&view);
@@ -729,5 +745,38 @@ mod tests {
         let fields = embed.fields.as_deref().unwrap_or_default();
         let queue = fields.iter().find(|f| f.name == "Queue").unwrap();
         assert_eq!(queue.value, "1 track queued");
+    }
+
+    #[test]
+    fn blast_embed_shows_the_funny_volume_display_instead_of_the_percent() {
+        let view = NowPlayingView {
+            track: track("Song", "Artist", 60_000),
+            paused: false,
+            loading: false,
+            paused_position_ms: None,
+            volume_percent: 80,
+            blasting: true,
+            queue_depth: 0,
+        };
+        let embed = build_embed(&view);
+        let description = embed.description.as_deref().unwrap_or_default();
+        assert!(
+            description.contains(BLAST_VOLUME_DISPLAY),
+            "the blast card must show the funny volume display: {description}"
+        );
+        // The normal percent is not what the card claims while blasting (the
+        // guild's `!volume` setting stays untouched underneath).
+        assert!(!description.contains("80% volume"), "{description}");
+        // Ending the blast returns to the ordinary percent display.
+        let after = NowPlayingView {
+            blasting: false,
+            ..view
+        };
+        let after_embed = build_embed(&after);
+        let description = after_embed.description.as_deref().unwrap_or_default();
+        assert!(description.contains("80% volume"), "{description}");
+        assert!(!description.contains(BLAST_VOLUME_DISPLAY), "{description}");
+        // The funny string is a fixed constant, never interpolated from input.
+        assert!(BLAST_VOLUME_DISPLAY.contains("MAXIMUM OVERDRIVE"));
     }
 }
