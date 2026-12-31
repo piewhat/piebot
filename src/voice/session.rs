@@ -2208,6 +2208,7 @@ impl GuildActor {
             ControlAction::Skip => self.handle_skip(&prefix),
             ControlAction::Prev => self.handle_prev(&prefix),
             ControlAction::Restart => self.handle_restart(&prefix),
+            ControlAction::Shuffle => self.handle_shuffle(&prefix),
             ControlAction::Stop => self.handle_stop(&prefix),
         };
         debug!(
@@ -2955,6 +2956,30 @@ impl GuildActor {
                 format!("Nothing is paused. Start something with `{prefix}play <query>`.")
             }
         }
+    }
+
+    /// Handles the shuffle control: shuffles the pending queue in place.
+    ///
+    /// The current track is not part of the queue (it lives in the playback
+    /// state), so only the tracks waiting behind it are reordered: a shuffle
+    /// never interrupts what is playing. Fewer than two pending tracks is
+    /// nothing to reorder, and the reply says so instead of pretending a
+    /// one-track queue was shuffled.
+    fn handle_shuffle(&mut self, prefix: &str) -> String {
+        if !self.state.is_live() {
+            return "Not connected to voice in this server.".to_string();
+        }
+        let shuffled = self.state.queue.shuffle();
+        if shuffled == 0 {
+            return if self.state.queue.is_empty() {
+                format!(
+                    "Nothing to shuffle — the queue is empty. Add tracks with `{prefix}play <query>`."
+                )
+            } else {
+                "Nothing to shuffle — only one track is queued.".to_string()
+            };
+        }
+        format!("Shuffled {shuffled} queued tracks.")
     }
 
     /// Handles `!restart`: replays the current track from 0:00 by re-decoding
@@ -5887,6 +5912,16 @@ mod tests {
         assert_eq!(
             control_action_for(current, message, channel, &skip),
             Some(ControlAction::Skip)
+        );
+        // The shuffle control maps to its own action on the same message.
+        let shuffle = Emoji::Default(now_playing::SHUFFLE_EMOJI.to_string());
+        assert_eq!(
+            control_action_for(current, message, channel, &shuffle),
+            Some(ControlAction::Shuffle)
+        );
+        assert_eq!(
+            control_action_for(current, Id::new(8), channel, &shuffle),
+            None
         );
         // A different message id or channel id: not ours.
         assert_eq!(

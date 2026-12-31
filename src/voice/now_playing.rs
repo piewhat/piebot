@@ -15,6 +15,7 @@
 //! | ⏮       | previous                  |
 //! | ⏭       | skip                      |
 //! | 🔁       | restart                   |
+//! | 🔀       | shuffle the queue         |
 //! | ⏹       | stop                      |
 //!
 //! A reaction tap is handled by [`reaction_control`], which maps the emoji to a
@@ -47,18 +48,22 @@ pub const SKIP_EMOJI: &str = "⏭";
 pub const PREV_EMOJI: &str = "⏮";
 /// The reaction for restart.
 pub const RESTART_EMOJI: &str = "🔁";
+/// The reaction for shuffling the queue.
+pub const SHUFFLE_EMOJI: &str = "🔀";
 /// The reaction for stop.
 pub const STOP_EMOJI: &str = "⏹";
 
 /// The reaction controls in the order they are added to the message.
 ///
 /// Back sits before forward (⏮ ⏭) so the bar reads left to right the way the
-/// glyphs are drawn: pause, previous, skip, restart, stop.
-pub const CONTROL_EMOJIS: [&str; 5] = [
+/// glyphs are drawn: pause, previous, skip, restart, shuffle, stop. Stop stays
+/// last as the destructive end of the bar.
+pub const CONTROL_EMOJIS: [&str; 6] = [
     PAUSE_EMOJI,
     PREV_EMOJI,
     SKIP_EMOJI,
     RESTART_EMOJI,
+    SHUFFLE_EMOJI,
     STOP_EMOJI,
 ];
 
@@ -73,6 +78,8 @@ pub enum ControlAction {
     Prev,
     /// Restart the current track from 0:00.
     Restart,
+    /// Shuffle the pending queue (the tracks behind the current one).
+    Shuffle,
     /// Stop playback and clear the queue.
     Stop,
 }
@@ -87,6 +94,7 @@ impl ControlAction {
             Self::Skip => SKIP_EMOJI,
             Self::Prev => PREV_EMOJI,
             Self::Restart => RESTART_EMOJI,
+            Self::Shuffle => SHUFFLE_EMOJI,
             Self::Stop => STOP_EMOJI,
         }
     }
@@ -107,6 +115,7 @@ pub fn reaction_control(emoji: &Emoji) -> Option<ControlAction> {
         SKIP_EMOJI => Some(ControlAction::Skip),
         PREV_EMOJI => Some(ControlAction::Prev),
         RESTART_EMOJI => Some(ControlAction::Restart),
+        SHUFFLE_EMOJI => Some(ControlAction::Shuffle),
         STOP_EMOJI => Some(ControlAction::Stop),
         _ => None,
     }
@@ -407,6 +416,7 @@ mod tests {
             ControlAction::Skip,
             ControlAction::Prev,
             ControlAction::Restart,
+            ControlAction::Shuffle,
             ControlAction::Stop,
         ] {
             let emoji = Emoji::Default(action.emoji().to_string());
@@ -447,8 +457,9 @@ mod tests {
     #[test]
     fn control_order_is_the_canonical_sequence() {
         // The reactions are added sequentially in this exact order so the
-        // controls always land the same way (pause, prev, skip, restart, stop):
-        // previous comes before skip so the bar reads back-then-forward.
+        // controls always land the same way (pause, prev, skip, restart,
+        // shuffle, stop): previous comes before skip so the bar reads
+        // back-then-forward, and stop stays last.
         assert_eq!(
             CONTROL_EMOJIS,
             [
@@ -456,6 +467,7 @@ mod tests {
                 PREV_EMOJI,
                 SKIP_EMOJI,
                 RESTART_EMOJI,
+                SHUFFLE_EMOJI,
                 STOP_EMOJI
             ]
         );
@@ -473,6 +485,7 @@ mod tests {
                 ControlAction::Prev,
                 ControlAction::Skip,
                 ControlAction::Restart,
+                ControlAction::Shuffle,
                 ControlAction::Stop,
             ]
         );

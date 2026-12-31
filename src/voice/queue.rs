@@ -254,6 +254,96 @@ impl GuildQueue {
         self.pending.clear();
         dropped
     }
+
+    /// Shuffles the pending tracks in place, returning how many were shuffled.
+    ///
+    /// The current track is not in this queue (it lives in the playback
+    /// state), so it is never touched: only the tracks waiting behind it are
+    /// permuted, and a shuffle cannot stop the track that is playing.
+    ///
+    /// A queue holding fewer than two pending tracks is left as it is and
+    /// reports `0`: shuffling one track (or nothing) has no observable effect,
+    /// so the caller can tell the user there was nothing to shuffle.
+    pub fn shuffle(&mut self) -> usize {
+        if self.pending.len() < 2 {
+            return 0;
+        }
+        let mut rng = ShuffleRng::from_entropy();
+        fisher_yates(&mut self.pending, |bound| rng.below(bound));
+        self.pending.len()
+    }
+}
+
+/// Shuffles `items` in place with Fisher–Yates, drawing each index from
+/// `below(n)` (which must return a value in `0..n`).
+///
+/// The generator is a closure rather than a concrete RNG so the permutation
+/// is unit-testable with a deterministic sequence; [`GuildQueue::shuffle`]
+/// passes the process-entropy [`ShuffleRng`]. Fisher–Yates (rather than a
+/// random sort key) gives every permutation the same probability in one pass.
+fn fisher_yates<T>(items: &mut [T], mut below: impl FnMut(usize) -> usize) {
+    for i in (1..items.len()).rev() {
+        let j = below(i + 1);
+        items.swap(i, j);
+    }
+}
+
+/// A tiny splitmix64 generator for the queue shuffle.
+///
+/// `rand` is not a dependency of this crate, and one shuffle per control tap
+/// needs neither cryptographic quality nor a new dependency: splitmix64 is a
+/// tiny, well-known generator seeded from
+/// [`std::collections::hash_map::RandomState`] (OS entropy per process plus a
+/// per-instance counter) mixed with the clock, so repeated shuffles in the
+/// same process do not repeat a sequence.
+struct ShuffleRng {
+    state: u64,
+}
+
+impl ShuffleRng {
+    /// Seeds a generator from process entropy mixed with the clock.
+    fn from_entropy() -> Self {
+        use std::hash::{BuildHasher, Hasher};
+
+        let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos() as u64);
+        hasher.write_u64(nanos);
+        let seed = hasher.finish();
+        // splitmix64 is well-defined on 0, but an all-zero state is ugly to
+        // read in a debugger; the constant is the golden-ratio increment.
+        Self {
+            state: if seed == 0 {
+                0x9E37_79B9_7F4A_7C15
+            } else {
+                seed
+            },
+        }
+    }
+
+    /// The next 64 bits of the splitmix64 stream.
+    fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    /// A uniform value in `0..bound`, with rejection sampling so a small
+    /// `bound` is not biased by the byte-width of the stream.
+    fn below(&mut self, bound: usize) -> usize {
+        debug_assert!(bound > 0, "bound must be positive");
+        let bound = bound as u64;
+        let limit = u64::MAX - (u64::MAX % bound);
+        loop {
+            let value = self.next_u64();
+            if value < limit {
+                return (value % bound) as usize;
+            }
+        }
+    }
 }
 
 /// How many tracks a [`GuildQueue::push`] accepted and how many it dropped
@@ -702,6 +792,68 @@ mod tests {
         assert_eq!(queue.clear(), 2);
         assert!(queue.is_empty());
         assert_eq!(queue.clear(), 0);
+    }
+
+    #[test]
+    fn fisher_yates_permutes_every_element_for_any_index_sequence() {
+        // A deterministic index stream: the generator is injected, so the
+        // permutation is reproducible and the assertion is about the shuffle
+        // (a permutation of the same elements), not about randomness.
+        let mut items: Vec<u32> = (0..8).collect();
+        let draws = [0usize, 1, 0, 2, 1, 0, 0, 0];
+        let mut next = 0usize;
+        fisher_yates(&mut items, |bound| {
+            let draw = draws[next % draws.len()] % bound;
+            next += 1;
+            draw
+        });
+        assert_eq!(items.len(), 8, "shuffle must not add or drop elements");
+        let mut sorted = items.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, (0..8).collect::<Vec<u32>>());
+    }
+
+    #[test]
+    fn shuffle_reorders_a_multi_track_queue_and_leaves_the_current_track_alone() {
+        let mut queue = GuildQueue::new();
+        // The current track lives in the playback state, not the queue: only
+        // the pending tracks are shuffled.
+        let titles: Vec<String> = (0..24).map(|i| format!("t{i}")).collect();
+        queue.push(titles.iter().map(|t| queued_track_from_test(t)));
+        let before: Vec<String> = queue.pending().iter().map(|t| t.title.clone()).collect();
+
+        assert_eq!(queue.shuffle(), 24);
+        let after: Vec<String> = queue.pending().iter().map(|t| t.title.clone()).collect();
+        assert_eq!(after.len(), before.len());
+        let mut sorted = after.clone();
+        sorted.sort();
+        let mut expected = before.clone();
+        expected.sort();
+        assert_eq!(sorted, expected, "shuffle must permute the same tracks");
+        // A 24-element shuffle landing back in the original order has
+        // probability 1/24! — effectively impossible.
+        assert_ne!(after, before, "a 24-track queue must be reordered");
+    }
+
+    #[test]
+    fn shuffle_is_a_noop_for_fewer_than_two_pending_tracks() {
+        let mut queue = GuildQueue::new();
+        assert_eq!(queue.shuffle(), 0, "an empty queue has nothing to shuffle");
+
+        queue.push([queued_track_from_test("only")]);
+        assert_eq!(queue.shuffle(), 0, "one track cannot be reordered");
+        let titles: Vec<&str> = queue.pending().iter().map(|t| t.title.as_str()).collect();
+        assert_eq!(titles, ["only"]);
+    }
+
+    #[test]
+    fn shuffle_rng_stays_within_the_requested_bound() {
+        let mut rng = ShuffleRng::from_entropy();
+        for bound in [1usize, 2, 3, 7, 64] {
+            for _ in 0..100 {
+                assert!(rng.below(bound) < bound);
+            }
+        }
     }
 
     #[test]
