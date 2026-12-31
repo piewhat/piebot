@@ -55,7 +55,9 @@ use crate::{
     context::{BotContext, display_name},
     error::{AppError, Result},
     voice::{
-        ReactionOutcome, now_playing,
+        ReactionOutcome,
+        lavalink::is_url,
+        now_playing,
         target::{ChannelNameResolution, parse_channel_target, resolve_channel_name},
         voice_states::VoiceLocation,
     },
@@ -63,6 +65,12 @@ use crate::{
 
 /// How many voice-channel names to list in a "did you mean" hint.
 const CHANNEL_HINT_LIMIT: usize = 5;
+
+/// The immediate reply for a `!play` whose query is a URL: a URL may be a
+/// playlist, which Lavalink resolves entry by entry and can take a while. The
+/// message is edited in place with the final answer (the queued count, or the
+/// failure) once the lookup finishes.
+const LOADING_PLAYLIST: &str = "Loading playlist…";
 
 /// Renders a list of channel names as comma-separated backticked names.
 fn format_channel_names(names: &[String]) -> String {
@@ -343,6 +351,17 @@ pub async fn handle_play(
         }
     };
 
+    // A URL may be a playlist, which can take far longer to resolve than a
+    // search: post an immediate "Loading playlist…" reply and edit it in place
+    // with the final answer once the lookup finishes. A plain-text query is a
+    // single search and keeps the single-reply flow.
+    let placeholder = if is_url(&query) {
+        Some(crate::error::fluxer(
+            message.reply(fluxer, LOADING_PLAYLIST).await,
+        )?)
+    } else {
+        None
+    };
     let reply = ctx
         .services
         .voice
@@ -355,7 +374,14 @@ pub async fn handle_play(
             &ctx.config.prefix,
         )
         .await;
-    crate::error::fluxer(message.reply(fluxer, reply).await)?;
+    match placeholder {
+        Some(placeholder) => {
+            crate::error::fluxer(placeholder.edit(fluxer, reply).await)?;
+        }
+        None => {
+            crate::error::fluxer(message.reply(fluxer, reply).await)?;
+        }
+    }
     Ok(())
 }
 

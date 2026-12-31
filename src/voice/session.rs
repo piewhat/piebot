@@ -67,7 +67,7 @@ use crate::{
             self, DEFAULT_VOLUME_PERCENT, MAX_VOLUME_PERCENT, NUM_CHANNELS, PlaybackControl,
             PlaybackSpec, PumpOutcome, SAMPLE_RATE,
         },
-        lavalink::{LavalinkClient, normalize_identifier},
+        lavalink::{LavalinkClient, is_url, normalize_identifier, playlist_name},
         livekit_connect::{self, LiveKitConnectConfig},
         now_playing::{self, ControlAction, NowPlayingMessage, NowPlayingView},
         queue::{
@@ -86,12 +86,13 @@ const REPLY_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// How long `!play` waits for its guild actor's reply. A Spotify single and a
 /// Spotify playlist both need only the one lookup (bounded by
-/// [`LOOKUP_TIMEOUT`], well under the generic reply timeout): Spotify tracks are
-/// matched to YouTube lazily, when each reaches the front of the queue, so
-/// queueing a playlist never searches. A pending join (10 s) + the lookup
-/// (10 s) = 20 s < 60 s. The lookup runs in its own task (not on the actor), so
-/// this only bounds the waiting command handler, never the guild's actor loop.
-const PLAY_REPLY_TIMEOUT: Duration = Duration::from_secs(60);
+/// [`lookup_timeout`], well under the generic reply timeout): Spotify tracks
+/// are matched to YouTube lazily, when each reaches the front of the queue, so
+/// queueing a playlist never searches. A pending join (10 s) + the URL lookup
+/// (60 s) = 70 s < 90 s, so this budget covers the slower playlist lookup. The
+/// lookup runs in its own task (not on the actor), so this only bounds the
+/// waiting command handler, never the guild's actor loop.
+const PLAY_REPLY_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// How long one network step (a media-stream open, a LiveKit connect, a
 /// gateway op 4) may take before it is abandoned. Each guild has its own
@@ -107,10 +108,32 @@ const NETWORK_TIMEOUT: Duration = Duration::from_secs(20);
 /// (each search query bounded by its own timeout); this budget then covers the
 /// download from that video id, exactly as for a YouTube track.
 const MEDIA_OPEN_TIMEOUT: Duration = Duration::from_secs(120);
-/// How long a Lavalink lookup for `!play` may take. The lookup runs in its
-/// own task (see [`GuildActor::do_play`]), so this bounds that task
-/// rather than the guild's actor.
+/// How long a Lavalink lookup for `!play` may take when the query is plain
+/// text (a single search). The lookup runs in its own task (see
+/// [`GuildActor::do_play`]), so this bounds that task rather than the guild's
+/// actor.
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a Lavalink lookup for `!play` may take when the query is a URL.
+/// A URL may be a playlist, which Lavalink resolves entry by entry and can
+/// take far longer than a search (a thousand-track Spotify playlist easily
+/// takes over ten seconds), so URLs get a longer budget. See
+/// [`lookup_timeout`].
+const URL_LOOKUP_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The lookup timeout for `query`: an `http(s)` URL may be a playlist, so it
+/// gets [`URL_LOOKUP_TIMEOUT`]; a plain-text query is a single search and
+/// keeps [`LOOKUP_TIMEOUT`]. Whether a URL is actually a playlist is only
+/// known once the load result arrives, so the rule keys on the query alone
+/// (see [`is_url`]).
+#[must_use]
+fn lookup_timeout(query: &str) -> Duration {
+    if is_url(query) {
+        URL_LOOKUP_TIMEOUT
+    } else {
+        LOOKUP_TIMEOUT
+    }
+}
+
 /// How long a pending join waits for its `VOICE_SERVER_UPDATE` grant before it
 /// is expired. Without this a lost grant leaves the guild wedged: every later
 /// `!play` only replaces the pending play and never sends op 4 again.
@@ -914,6 +937,10 @@ struct LookupTracks {
     tracks: Vec<QueuedTrack>,
     /// The notes appended to the queue reply.
     notes: String,
+    /// The playlist's name when the result was a playlist (used by the
+    /// queue reply: "Queued N tracks from <name>."). `None` for a single
+    /// track or a search.
+    playlist: Option<String>,
 }
 
 /// What one prepare task produced: the opened media (with the video id it was
@@ -2616,7 +2643,11 @@ impl GuildActor {
                     self.release_held(lookup.held);
                     "Not connected to voice in this server.".to_string()
                 } else {
-                    let reply = self.queue_tracks_and_reply(resolved.tracks, &resolved.notes);
+                    let reply = self.queue_tracks_and_reply(
+                        resolved.tracks,
+                        &resolved.notes,
+                        resolved.playlist.as_deref(),
+                    );
                     // The tracks a channel move held aside follow the requested
                     // one (the queue was drained so the requested track starts
                     // immediately); if the lookup produced nothing to start,
@@ -2680,21 +2711,32 @@ impl GuildActor {
             return;
         }
 
-        let reply_msg = self.queue_tracks_and_reply(tracks, "");
+        let reply_msg = self.queue_tracks_and_reply(tracks, "", None);
         let _ = req.reply.send(reply_msg);
     }
 
     /// Pushes `tracks` into this guild's queue and builds the reply: starts
     /// playback immediately when nothing is playing or being prepared,
     /// otherwise queues behind the current track. `extra_notes` is appended to
-    /// the reply (the `!play` decode notes). Returns the reply text; the caller
-    /// answers the waiting command handler.
-    fn queue_tracks_and_reply(&mut self, tracks: Vec<QueuedTrack>, extra_notes: &str) -> String {
+    /// the reply (the `!play` decode notes); `playlist` names the playlist the
+    /// tracks came from (the `!play <playlist URL>` case), which prefixes the
+    /// reply with the queued count. Returns the reply text; the caller answers
+    /// the waiting command handler.
+    fn queue_tracks_and_reply(
+        &mut self,
+        tracks: Vec<QueuedTrack>,
+        extra_notes: &str,
+        playlist: Option<&str>,
+    ) -> String {
         // If nothing is playing or being prepared, start the first track now;
         // otherwise everything queues behind the current track.
         let idle = self.state.playback.is_idle();
         if idle {
+            let loaded = tracks.len();
             let dropped = self.state.queue.push(tracks).dropped;
+            let playlist_prefix = playlist
+                .map(|name| playlist_reply_prefix(loaded - dropped, name))
+                .unwrap_or_default();
             match self.kick_start() {
                 Some(track) => {
                     let extra = if self.state.queue.pending().is_empty() {
@@ -2703,7 +2745,7 @@ impl GuildActor {
                         format!(" (+{} more queued)", self.state.queue.pending().len())
                     };
                     format!(
-                        "Starting: {} (`{}`){extra}{}{extra_notes}",
+                        "{playlist_prefix}Starting: {} (`{}`){extra}{}{extra_notes}",
                         track_byline(&track.title, &track.author),
                         format_duration(track.duration_ms),
                         full_queue_note(dropped),
@@ -2712,7 +2754,7 @@ impl GuildActor {
                 None => {
                     self.play_idle_silence();
                     format!(
-                        "Failed to start playback: no playable tracks{}{extra_notes}",
+                        "{playlist_prefix}Failed to start playback: no playable tracks{}{extra_notes}",
                         full_queue_note(dropped)
                     )
                 }
@@ -2725,6 +2767,14 @@ impl GuildActor {
                 format!(
                     "The queue is full ({} tracks); nothing was added.",
                     self.state.queue.pending().len()
+                )
+            } else if let Some(name) = playlist {
+                // A playlist reply states the queued count and the name; the
+                // per-track byline would just repeat it.
+                format!(
+                    "{}{}{extra_notes}",
+                    playlist_reply_prefix(outcome.accepted, name),
+                    full_queue_note(outcome.dropped)
                 )
             } else {
                 format!(
@@ -3953,11 +4003,13 @@ fn is_systemic_start_error(err: &AppError) -> bool {
 }
 
 /// Runs one `!play` lookup off the actor: resolves `query` through Lavalink
-/// (bounded by [`LOOKUP_TIMEOUT`]) and decodes the load result. Spotify tracks
-/// come back unmatched ([`TrackSource::Spotify`]) and are searched lazily when
-/// they reach the front of the queue (see [`prepare_track`]), so this never
-/// searches. Returns the tracks to queue (with the requester already stamped)
-/// plus the reply notes, or the user-facing error message.
+/// (bounded by [`lookup_timeout`]: a URL gets the longer playlist budget) and
+/// decodes the load result. Spotify tracks come back unmatched
+/// ([`TrackSource::Spotify`]) and are searched lazily when they reach the front
+/// of the queue (see [`prepare_track`]), so this never searches. Returns the
+/// tracks to queue (with the requester already stamped), the playlist's name
+/// when the result was one, and the reply notes, or the user-facing error
+/// message.
 ///
 /// Pure I/O with no actor state: the caller spawns it and applies the result
 /// through [`GuildActor::handle_lookup_done`], so a slow Lavalink never blocks
@@ -3969,13 +4021,15 @@ async fn resolve_query(
 ) -> std::result::Result<LookupTracks, String> {
     // Resolve the query into tracks (search prefix for non-URLs).
     let identifier = normalize_identifier(query);
-    let body = match tokio::time::timeout(LOOKUP_TIMEOUT, lavalink.load_tracks(&identifier)).await {
+    let timeout = lookup_timeout(query);
+    let body = match tokio::time::timeout(timeout, lavalink.load_tracks(&identifier)).await {
         Ok(Ok(body)) => body,
         Ok(Err(err)) => return Err(format!("Failed to reach the music server: {err}")),
         Err(_) => {
             return Err("The music server timed out; please try again in a moment.".to_string());
         }
     };
+    let playlist = playlist_name(&body);
     let decoded = decode_load_result(body)?;
     let skipped_live = decoded.skipped_live;
     let skipped_too_long = decoded.skipped_too_long;
@@ -3997,7 +4051,11 @@ async fn resolve_query(
         skipped_live_note(skipped_live),
         skipped_too_long_note(skipped_too_long)
     );
-    Ok(LookupTracks { tracks, notes })
+    Ok(LookupTracks {
+        tracks,
+        notes,
+        playlist,
+    })
 }
 
 /// Formats a track's `**Title** by Author` byline for a text reply, escaping
@@ -4049,6 +4107,19 @@ fn full_queue_note(dropped: usize) -> String {
             plural_s(dropped)
         )
     }
+}
+
+/// The reply prefix for a playlist result: the queued count and the playlist's
+/// name (escaped: it comes from the music server). `count` is how many tracks
+/// of the playlist were actually queued (the queue cap's drops are noted
+/// separately by [`full_queue_note`]).
+#[must_use]
+fn playlist_reply_prefix(count: usize, name: &str) -> String {
+    format!(
+        "Queued {count} track{} from {}.\n",
+        plural_s(count),
+        escape_markdown(name)
+    )
 }
 
 fn plural_s(count: usize) -> &'static str {
@@ -4759,6 +4830,47 @@ mod tests {
         assert_eq!(full_queue_note(0), "");
         assert_eq!(full_queue_note(1), " (1 track dropped: queue is full)");
         assert_eq!(full_queue_note(3), " (3 tracks dropped: queue is full)");
+    }
+
+    #[test]
+    fn url_queries_get_the_longer_lookup_timeout() {
+        // A URL may be a playlist, which resolves much slower than a search:
+        // URLs take the 60 s budget, plain-text searches keep 10 s.
+        assert_eq!(
+            lookup_timeout("https://www.youtube.com/playlist?list=abc"),
+            URL_LOOKUP_TIMEOUT
+        );
+        assert_eq!(
+            lookup_timeout("http://example.com/a.mp3"),
+            URL_LOOKUP_TIMEOUT
+        );
+        assert_eq!(
+            lookup_timeout("  https://example.com/x  "),
+            URL_LOOKUP_TIMEOUT
+        );
+        assert_eq!(lookup_timeout("never gonna give you up"), LOOKUP_TIMEOUT);
+        assert_eq!(lookup_timeout("ytsearch:daft punk"), LOOKUP_TIMEOUT);
+        // The reply budget must cover a pending join plus the URL lookup, so a
+        // playlist lookup cannot time out the handler at the same moment the
+        // lookup itself gives up.
+        assert!(PLAY_REPLY_TIMEOUT > JOIN_TIMEOUT + URL_LOOKUP_TIMEOUT);
+    }
+
+    #[test]
+    fn the_playlist_reply_prefix_names_the_count_and_the_playlist() {
+        assert_eq!(
+            playlist_reply_prefix(3, "Big Spotify"),
+            "Queued 3 tracks from Big Spotify.\n"
+        );
+        assert_eq!(
+            playlist_reply_prefix(1, "Solo"),
+            "Queued 1 track from Solo.\n"
+        );
+        // The name comes from the music server: markdown in it is escaped.
+        assert_eq!(
+            playlist_reply_prefix(2, "**mix**"),
+            "Queued 2 tracks from \\*\\*mix\\*\\*.\n"
+        );
     }
 
     #[test]

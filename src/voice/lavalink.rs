@@ -105,12 +105,38 @@ impl LavalinkClient {
     }
 }
 
+/// Whether `query` is an `http(s)` URL (as opposed to a plain-text search
+/// query). A URL may name a playlist, which Lavalink resolves much slower than
+/// a search, so it gets a longer lookup timeout (see
+/// `voice::session::lookup_timeout`).
+#[must_use]
+pub fn is_url(query: &str) -> bool {
+    let query = query.trim();
+    query.starts_with("http://") || query.starts_with("https://")
+}
+
+/// The name of the playlist a `loadtracks` response carried, when it was a
+/// playlist result. `None` for a single track, a search, or an empty/error
+/// result. Purely structural: `decode_load_result` drops the name when it
+/// flattens the entries, and the `!play` reply names the playlist.
+#[must_use]
+pub fn playlist_name(load: &lavalink_rs::model::track::Track) -> Option<String> {
+    use lavalink_rs::model::track::{TrackLoadData, TrackLoadType};
+    if load.load_type != TrackLoadType::Playlist {
+        return None;
+    }
+    match load.data.as_ref()? {
+        TrackLoadData::Playlist(playlist) => Some(playlist.info.name.clone()),
+        _ => None,
+    }
+}
+
 /// Normalizes a user query into a Lavalink identifier: URLs pass through;
 /// plain text becomes a YouTube search request.
 #[must_use]
 pub fn normalize_identifier(query: &str) -> String {
     let query = query.trim();
-    if query.starts_with("http://") || query.starts_with("https://") {
+    if is_url(query) {
         query.to_string()
     } else {
         format!("ytsearch:{query}")
@@ -144,5 +170,19 @@ mod tests {
     #[test]
     fn whitespace_is_trimmed() {
         assert_eq!(normalize_identifier("  daft punk  "), "ytsearch:daft punk");
+    }
+
+    #[test]
+    fn only_http_urls_are_urls() {
+        use super::is_url;
+        assert!(is_url("https://www.youtube.com/playlist?list=abc"));
+        assert!(is_url("http://example.com/a.mp3"));
+        // Surrounding whitespace is ignored, as for the identifier.
+        assert!(is_url("  https://example.com/x  "));
+        // Plain text, a search prefix, and other schemes are not URLs.
+        assert!(!is_url("never gonna give you up"));
+        assert!(!is_url("ytsearch:daft punk"));
+        assert!(!is_url("ftp://example.com/a.mp3"));
+        assert!(!is_url(""));
     }
 }
