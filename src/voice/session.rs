@@ -27,6 +27,7 @@
 //! and does not wire the LiveKit `encryption` option.
 
 use std::{
+    collections::HashMap,
     sync::{Arc, OnceLock},
     time::Duration,
 };
@@ -71,9 +72,10 @@ use crate::{
         livekit_connect::{self, LiveKitConnectConfig},
         now_playing::{self, ControlAction, NowPlayingMessage, NowPlayingView},
         queue::{
-            DecodedTracks, GuildQueue, MAX_PLAYLIST_TRACKS, QueuedTrack, TrackHistory,
-            decode_load_result, format_duration, is_supported_source,
+            GuildQueue, MAX_PLAYLIST_TRACKS, QueuedTrack, TrackHistory, decode_load_result,
+            format_duration, is_supported_source,
         },
+        resolve::{ResolveCache, resolve_spotify_ids},
         ytdlp::{MediaError, MediaFile, YtdlpResolver},
     },
 };
@@ -82,6 +84,15 @@ use crate::{
 /// replying "timed out" (the actor may be waiting on a grant, a Lavalink
 /// lookup, or a LiveKit connect).
 const REPLY_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// How long `!play` waits for its guild actor's reply. A Spotify single only
+/// needs the one lookup (bounded by [`LOOKUP_TIMEOUT`], well under the generic
+/// reply timeout), but a Spotify playlist is mirrored to YouTube track by
+/// track (up to 100 searches, see [`crate::voice::resolve`]) under its own
+/// 30 s budget, which the 15 s generic timeout would abort before it can
+/// finish. The sum still fits: a pending join (10 s) + the initial lookup
+/// (10 s) + the resolution budget (30 s) = 50 s < 60 s.
+const PLAY_REPLY_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// How long one network step (a media-stream open, a LiveKit connect, a
 /// gateway op 4) may take before it is abandoned. Each guild has its own
@@ -424,6 +435,9 @@ pub struct VoiceSessionManager {
     ctx: Arc<OnceLock<Context>>,
     /// The Lavalink client, if music is configured.
     lavalink: Option<LavalinkClient>,
+    /// The memo of Spotify id to YouTube id mirrors, shared by every guild
+    /// actor so replaying a saved Spotify playlist skips the searches.
+    resolve_cache: ResolveCache,
     /// Resolves direct media stream URLs with yt-dlp.
     ytdlp: YtdlpResolver,
     /// How to pick the LiveKit endpoint/credential.
@@ -448,6 +462,7 @@ impl VoiceSessionManager {
             guilds: Arc::new(dashmap::DashMap::new()),
             ctx: Arc::new(OnceLock::new()),
             lavalink,
+            resolve_cache: ResolveCache::new(),
             ytdlp,
             livekit,
         }
@@ -476,6 +491,7 @@ impl VoiceSessionManager {
                     guild_id,
                     ctx: Arc::clone(&self.ctx),
                     lavalink: self.lavalink.clone(),
+                    resolve_cache: self.resolve_cache.clone(),
                     ytdlp: self.ytdlp.clone(),
                     livekit: self.livekit.clone(),
                     tx: tx.clone(),
@@ -602,7 +618,9 @@ impl VoiceSessionManager {
         {
             return "The voice supervisor is not running.".to_string();
         }
-        await_reply(reply_rx).await
+        // A `!play` can be waiting on a join and then on resolving a Spotify
+        // playlist track by track, so it gets its own longer reply budget.
+        await_reply_with(reply_rx, PLAY_REPLY_TIMEOUT).await
     }
 
     /// Asks the guild's actor which voice channel its live session is in.
@@ -798,7 +816,12 @@ impl VoiceSessionManager {
 
 /// Waits for a command reply, bounded by [`REPLY_TIMEOUT`].
 async fn await_reply(reply_rx: oneshot::Receiver<String>) -> String {
-    match tokio::time::timeout(REPLY_TIMEOUT, reply_rx).await {
+    await_reply_with(reply_rx, REPLY_TIMEOUT).await
+}
+
+/// Waits for a command reply, bounded by `timeout`.
+async fn await_reply_with(reply_rx: oneshot::Receiver<String>, timeout: Duration) -> String {
+    match tokio::time::timeout(timeout, reply_rx).await {
         Ok(Ok(reply)) => reply,
         Ok(Err(_)) => "The voice supervisor went away.".to_string(),
         Err(_) => "The voice supervisor timed out; please try again in a moment.".to_string(),
@@ -1325,6 +1348,8 @@ struct GuildActor {
     ctx: Arc<OnceLock<Context>>,
     /// The Lavalink client, if music is configured.
     lavalink: Option<LavalinkClient>,
+    /// The shared Spotify id to YouTube id memo (see [`crate::voice::resolve`]).
+    resolve_cache: ResolveCache,
     /// Resolves direct media stream URLs with yt-dlp.
     ytdlp: YtdlpResolver,
     /// How to pick the LiveKit endpoint/credential.
@@ -2104,13 +2129,24 @@ impl GuildActor {
                 return;
             }
         };
-        let DecodedTracks {
-            tracks,
-            truncated,
-            skipped_live,
-        } = decoded;
+        // Spotify tracks come back from lavasrc unmapped: mirror them to
+        // YouTube with a second `loadtracks` search per track (bounded-parallel
+        // under the resolve budget). Pure YouTube results skip this entirely.
+        let candidates = decoded.spotify_candidates();
+        let resolved = if candidates.is_empty() {
+            HashMap::new()
+        } else {
+            resolve_spotify_ids(&lavalink, &candidates, &self.resolve_cache).await
+        };
+        let truncated = decoded.truncated;
+        let skipped_live = decoded.skipped_live;
+        let (tracks, unresolved) = decoded.into_queue(&resolved);
         if tracks.is_empty() {
-            let _ = req.reply.send("No results found.".to_string());
+            let _ = req.reply.send(if unresolved > 0 {
+                "None of the Spotify tracks could be matched to YouTube videos.".to_string()
+            } else {
+                "No results found.".to_string()
+            });
             return;
         }
         // Stamp the requester on every queued track so the now-playing embed
@@ -2124,9 +2160,10 @@ impl GuildActor {
             })
             .collect();
         let dropped_notes = format!(
-            "{}{}",
+            "{}{}{}",
             truncated_note(truncated),
-            skipped_live_note(skipped_live)
+            skipped_live_note(skipped_live),
+            unresolved_spotify_note(unresolved)
         );
 
         let reply_msg = self.queue_tracks_and_reply(tracks, &dropped_notes);
@@ -3182,6 +3219,20 @@ fn skipped_live_note(skipped: usize) -> String {
     }
 }
 
+/// Formats the note appended to a reply when some Spotify tracks could not be
+/// matched to a YouTube video and were left out.
+fn unresolved_spotify_note(unresolved: usize) -> String {
+    if unresolved == 0 {
+        String::new()
+    } else {
+        format!(
+            " ({unresolved} Spotify track{} could not be matched to YouTube and {} skipped)",
+            plural_s(unresolved),
+            if unresolved == 1 { "was" } else { "were" }
+        )
+    }
+}
+
 /// Formats the note appended to a reply when some queued tracks were dropped
 /// because the queue reached its cap.
 fn full_queue_note(dropped: usize) -> String {
@@ -4215,6 +4266,11 @@ mod tests {
         assert_eq!(skipped_live_note(0), "");
         assert!(skipped_live_note(1).contains("1 live stream skipped"));
         assert!(skipped_live_note(2).contains("2 live streams skipped"));
+        assert_eq!(unresolved_spotify_note(0), "");
+        assert!(unresolved_spotify_note(1).contains("1 Spotify track could not be matched"));
+        assert!(unresolved_spotify_note(1).contains("was skipped"));
+        assert!(unresolved_spotify_note(3).contains("3 Spotify tracks could not be matched"));
+        assert!(unresolved_spotify_note(3).contains("were skipped"));
     }
 
     #[test]

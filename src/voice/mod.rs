@@ -10,6 +10,7 @@ pub mod lavalink;
 pub mod livekit_connect;
 pub mod now_playing;
 pub mod queue;
+pub mod resolve;
 mod session;
 pub mod target;
 pub mod voice_states;
