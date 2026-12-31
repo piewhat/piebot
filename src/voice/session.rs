@@ -91,7 +91,9 @@ const REPLY_TIMEOUT: Duration = Duration::from_secs(15);
 /// track (up to 100 searches, see [`crate::voice::resolve`]) under its own
 /// 30 s budget, which the 15 s generic timeout would abort before it can
 /// finish. The sum still fits: a pending join (10 s) + the initial lookup
-/// (10 s) + the resolution budget (30 s) = 50 s < 60 s.
+/// (10 s) + the resolution budget (30 s) = 50 s < 60 s. The lookup and the
+/// resolution run in their own task (not on the actor), so this only bounds
+/// the waiting command handler, never the guild's actor loop.
 const PLAY_REPLY_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// How long one network step (a media-stream open, a LiveKit connect, a
@@ -104,8 +106,9 @@ const NETWORK_TIMEOUT: Duration = Duration::from_secs(20);
 /// URL with yt-dlp, and an extractor-failure retry may run a 60 s self-update
 /// first. Kept above that so an update+retry is not reported as a timeout.
 const MEDIA_OPEN_TIMEOUT: Duration = Duration::from_secs(120);
-/// How long a Lavalink lookup for `!play` may occupy the actor. Kept below
-/// [`REPLY_TIMEOUT`] so a slow search cannot make `!play` report a timeout.
+/// How long a Lavalink lookup for `!play` may take. The lookup runs in its
+/// own task (see [`GuildActor::do_play`]), so this bounds that task
+/// rather than the guild's actor.
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a pending join waits for its `VOICE_SERVER_UPDATE` grant before it
 /// is expired. Without this a lost grant leaves the guild wedged: every later
@@ -366,6 +369,17 @@ enum GuildCommand {
         generation: u64,
         /// The fetched media, or why the fetch failed.
         result: Result<MediaFile>,
+    },
+    /// A lookup task finished resolving a `!play` query through Lavalink and
+    /// mirroring its Spotify tracks to YouTube. `generation` discards a result
+    /// whose lookup was cancelled (`!skip`, `!stop`, `!leave`) or superseded
+    /// by a newer `!play` before it arrived.
+    LookupDone {
+        /// The generation the lookup was spawned for.
+        generation: u64,
+        /// The tracks to queue and the notes for the reply, or the
+        /// user-facing message to answer with.
+        result: std::result::Result<LookupTracks, String>,
     },
     /// The `VOICE_SERVER_UPDATE` grant for the pending join `join_id` never
     /// arrived: expire it so the guild is not wedged.
@@ -885,6 +899,40 @@ struct Preparing {
     abort: AbortHandle,
 }
 
+/// What a finished `!play` lookup resolved to: the tracks to queue plus the
+/// notes the reply should carry (truncated playlist, skipped live/long
+/// tracks, unresolved Spotify tracks). The requester is already stamped on
+/// every track.
+struct LookupTracks {
+    /// The tracks to queue, in load order.
+    tracks: Vec<QueuedTrack>,
+    /// The notes appended to the queue reply.
+    notes: String,
+}
+
+/// A `!play` lookup running off the actor: the Lavalink query and its Spotify
+/// mirroring are in flight, and the actor is free to answer `!skip`/`!stop`/
+/// `!leave` meanwhile. The result comes back as [`GuildCommand::LookupDone`]
+/// and is applied by [`GuildActor::handle_lookup_done`].
+struct Lookup {
+    /// The generation this lookup was spawned for.
+    generation: u64,
+    /// The configured command prefix of the `!play` that asked, interpolated
+    /// into the cancel/supersede reply.
+    prefix: String,
+    /// Where to send the reply once the resolved tracks have been queued (or
+    /// the lookup is cancelled or fails).
+    reply: oneshot::Sender<String>,
+    /// Tracks held aside while this lookup runs: a channel move with a pending
+    /// `!play` drains the queue so the requested track starts immediately, and
+    /// puts the held tracks back behind it once the lookup resolves (or when
+    /// it is cancelled).
+    held: Vec<QueuedTrack>,
+    /// Aborted by `!skip`, `!stop`, `!leave`, a room loss, or a newer
+    /// `!play`.
+    abort: AbortHandle,
+}
+
 /// A track that has its media file and a live decoder: the shared core of the
 /// `Playing` and `Paused` playback states.
 ///
@@ -1063,6 +1111,13 @@ struct GuildState {
     /// tasks and prepare results carry their generation so stale notifications
     /// are discarded.
     track_generation: u64,
+    /// A `!play` lookup (Lavalink query + Spotify mirroring) running off the
+    /// actor, if any. The actor stays free to answer commands meanwhile; the
+    /// resolved tracks come back as [`GuildCommand::LookupDone`].
+    lookup: Option<Lookup>,
+    /// Incremented for every lookup, so a result from a cancelled
+    /// (`!skip`/`!stop`/`!leave`) or superseded lookup is discarded.
+    lookup_generation: u64,
     /// How many tracks in a row have failed to start at the track level
     /// (a prepare error that says the track itself cannot play). Reset when a
     /// track starts successfully. Bounds how far a queue of broken tracks can
@@ -1212,6 +1267,52 @@ impl GuildState {
         generation == self.track_generation
     }
 
+    /// Starts a new lookup generation, invalidating any result notification
+    /// from the previous lookup.
+    fn next_lookup_generation(&mut self) -> u64 {
+        self.lookup_generation += 1;
+        self.lookup_generation
+    }
+
+    /// Whether `generation` is the in-flight lookup's generation (a result
+    /// from an older lookup was cancelled or superseded and is stale).
+    fn is_current_lookup(&self, generation: u64) -> bool {
+        self.lookup
+            .as_ref()
+            .is_some_and(|lookup| lookup.generation == generation)
+    }
+
+    /// Cancels the in-flight lookup, if any: aborts its task, bumps the lookup
+    /// generation so a result already queued behind this is discarded, answers
+    /// its waiting command handler with `message`, and puts any tracks a
+    /// channel move held aside for it back at the front of the queue. Returns
+    /// whether there was a lookup to cancel.
+    fn cancel_lookup(&mut self, message: impl FnOnce(&str) -> String) -> bool {
+        let Some(lookup) = self.lookup.take() else {
+            return false;
+        };
+        lookup.abort.abort();
+        self.next_lookup_generation();
+        let _ = lookup.reply.send(message(&lookup.prefix));
+        // The held tracks were drained from the front of the queue: put them
+        // back there in order.
+        for track in lookup.held.into_iter().rev() {
+            self.queue.requeue_front(track);
+        }
+        true
+    }
+
+    /// Cancels the in-flight lookup, if any, answering its handler as
+    /// superseded by a newer play request (the same text a superseded
+    /// `pending_play` gets).
+    fn supersede_lookup(&mut self) {
+        self.cancel_lookup(|previous_prefix| {
+            format!(
+                "Superseded by a newer play request; please run `{previous_prefix}play <query>` again in a moment."
+            )
+        });
+    }
+
     /// Aborts whatever the current playback is (a prepare or a decoder) and
     /// returns to idle, dropping the temp file. Bumps the generation so a
     /// notification already queued for delivery is discarded. Returns the
@@ -1322,6 +1423,9 @@ impl GuildState {
         // `TrackFinished` already queued behind this `!leave` is discarded
         // rather than advancing a session that no longer exists.
         self.clear_playback();
+        // A lookup in flight belongs to the session that is ending: cancel it
+        // (its held tracks die with the queue below).
+        let _ = self.cancel_lookup(|_| "Join cancelled: left the voice channel.".to_string());
         self.pending = None;
         self.queue = GuildQueue::new();
         self.history.clear();
@@ -1501,6 +1605,10 @@ impl GuildActor {
                 }
                 GuildCommand::Prepared { generation, result } => {
                     self.handle_prepared(generation, result);
+                    self.sync_now_playing().await;
+                }
+                GuildCommand::LookupDone { generation, result } => {
+                    self.handle_lookup_done(generation, result);
                     self.sync_now_playing().await;
                 }
                 GuildCommand::JoinTimeout { join_id } => self.handle_join_timeout(join_id),
@@ -2012,16 +2120,22 @@ impl GuildActor {
                     // A move with a pending `!play`: any pending queue (which
                     // `suspend_playback` prepended the interrupted track to) is
                     // held aside so the requested track starts immediately; the
-                    // held tracks follow it.
+                    // held tracks follow it once the play has resolved.
                     let held = self.state.queue.drain_pending();
                     self.do_pending_play(play).await;
                     if !held.is_empty() {
-                        // If the requested play produced nothing (a failed
-                        // lookup), the held queue must not sit idle: start it.
-                        let started = !self.state.playback.is_idle();
-                        self.state.queue.push(held);
-                        if !started {
-                            let _ = self.kick_start();
+                        if let Some(lookup) = self.state.lookup.as_mut() {
+                            // The query is resolved off the actor: the held
+                            // tracks are put back behind it when it finishes.
+                            lookup.held = held;
+                        } else {
+                            // If the requested play produced nothing (a failed
+                            // lookup), the held queue must not sit idle: start it.
+                            let started = !self.state.playback.is_idle();
+                            self.state.queue.push(held);
+                            if !started {
+                                let _ = self.kick_start();
+                            }
                         }
                     }
                 } else if suspended || self.state.can_resume_queue() {
@@ -2101,6 +2215,10 @@ impl GuildActor {
                         "Superseded by a newer play request; please run `{previous_prefix}play <query>` again in a moment."
                     ));
                 }
+                // A lookup still in flight is superseded by this newer play
+                // too: a play parked behind the move must not land behind an
+                // older lookup's tracks.
+                self.state.supersede_lookup();
                 return;
             }
             self.do_pending_play(req).await;
@@ -2136,10 +2254,13 @@ impl GuildActor {
                 "Superseded by a newer play request; please run `{previous_prefix}play <query>` again in a moment."
             ));
         }
+        // A lookup still in flight is superseded by this parked play too.
+        self.state.supersede_lookup();
     }
 
-    /// Runs a play request once the guild has a live session: a query is
-    /// resolved through Lavalink, a saved playlist's tracks are queued as-is.
+    /// Runs a play request once the guild has a live session: a query spawns
+    /// the Lavalink lookup task off the actor, a saved playlist's tracks are
+    /// queued as-is.
     async fn do_pending_play(&mut self, req: PendingPlay) {
         match req {
             PendingPlay::Query(req) => self.do_play(req).await,
@@ -2147,12 +2268,12 @@ impl GuildActor {
         }
     }
 
-    /// Resolves `req.query` through Lavalink, queues the tracks, and starts
-    /// playback if nothing is playing. Requires a live session in this guild.
-    ///
-    /// The track start itself is asynchronous (the prepare task fetches the
-    /// media off this actor), so the reply names the track that is being
-    /// prepared instead of waiting for the download to finish.
+    /// Starts the `!play` lookup for `req` in its own task and returns
+    /// immediately: the actor stays free to answer `!skip`/`!stop`/`!leave`
+    /// while Lavalink resolves the query and any Spotify tracks are mirrored to
+    /// YouTube. The resolved tracks (or the error message) come back as
+    /// [`GuildCommand::LookupDone`] and are applied by [`Self::handle_lookup_done`],
+    /// which also answers `req.reply`. Requires a live session in this guild.
     async fn do_play(&mut self, req: MusicRequest) {
         let Some(lavalink) = self.lavalink.clone() else {
             let _ = req
@@ -2170,72 +2291,88 @@ impl GuildActor {
             return;
         }
 
-        // Resolve the query into tracks (search prefix for non-URLs).
-        let identifier = normalize_identifier(&req.query);
-        let body =
-            match tokio::time::timeout(LOOKUP_TIMEOUT, lavalink.load_tracks(&identifier)).await {
-                Ok(Ok(body)) => body,
-                Ok(Err(err)) => {
-                    let _ = req
-                        .reply
-                        .send(format!("Failed to reach the music server: {err}"));
-                    return;
-                }
-                Err(_) => {
-                    let _ = req.reply.send(
-                        "The music server timed out; please try again in a moment.".to_string(),
-                    );
-                    return;
-                }
-            };
-        let decoded = match decode_load_result(body) {
-            Ok(decoded) => decoded,
-            Err(msg) => {
-                let _ = req.reply.send(msg);
-                return;
-            }
-        };
-        // Spotify tracks come back from lavasrc unmapped: mirror them to
-        // YouTube with a second `loadtracks` search per track (bounded-parallel
-        // under the resolve budget). Pure YouTube results skip this entirely.
-        let candidates = decoded.spotify_candidates();
-        let resolved = if candidates.is_empty() {
-            HashMap::new()
-        } else {
-            resolve_spotify_ids(&lavalink, &candidates, &self.resolve_cache).await
-        };
-        let truncated = decoded.truncated;
-        let skipped_live = decoded.skipped_live;
-        let skipped_too_long = decoded.skipped_too_long;
-        let (tracks, unresolved) = decoded.into_queue(&resolved);
-        if tracks.is_empty() {
-            let _ = req.reply.send(if unresolved > 0 {
-                "None of the Spotify tracks could be matched to YouTube videos.".to_string()
-            } else {
-                "No results found.".to_string()
-            });
+        // A second `!play` supersedes a lookup still in flight: abort it and
+        // answer its handler now so it is not left waiting on a stale result.
+        // Any tracks a channel move held aside for it stay in the queue.
+        self.state.supersede_lookup();
+
+        let generation = self.state.next_lookup_generation();
+        let tx = self.tx.clone();
+        let cache = self.resolve_cache.clone();
+        let query = req.query.clone();
+        let requester = req.requester.clone();
+        let handle = tokio::spawn(async move {
+            let result = resolve_query(&lavalink, &cache, &query, requester.as_deref()).await;
+            let _ = tx.send(GuildCommand::LookupDone { generation, result });
+        });
+        self.state.lookup = Some(Lookup {
+            generation,
+            prefix: req.prefix,
+            reply: req.reply,
+            held: Vec::new(),
+            abort: handle.abort_handle(),
+        });
+    }
+
+    /// Applies the result of a `!play` lookup task. A result whose generation
+    /// is not the in-flight lookup's is discarded (the lookup was cancelled by
+    /// `!skip`/`!stop`/`!leave` or superseded by a newer `!play`), as is one
+    /// that arrives after the session ended. A live result queues its tracks,
+    /// starts playback when idle, and answers the waiting `!play` handler.
+    fn handle_lookup_done(
+        &mut self,
+        generation: u64,
+        result: std::result::Result<LookupTracks, String>,
+    ) {
+        if !self.state.is_current_lookup(generation) {
+            debug!(
+                guild = %self.guild_id,
+                "Discarding a stale lookup result (generation {generation})."
+            );
             return;
         }
-        // Stamp the requester on every queued track so the now-playing embed
-        // credits whoever queued it (and `!prev` keeps the credit).
-        let requester = req.requester.clone();
-        let tracks: Vec<QueuedTrack> = tracks
-            .into_iter()
-            .map(|track| QueuedTrack {
-                requester: requester.clone(),
-                ..track
-            })
-            .collect();
-        let dropped_notes = format!(
-            "{}{}{}{}",
-            truncated_note(truncated),
-            skipped_live_note(skipped_live),
-            skipped_too_long_note(skipped_too_long),
-            unresolved_spotify_note(unresolved)
-        );
+        let Some(lookup) = self.state.lookup.take() else {
+            return;
+        };
 
-        let reply_msg = self.queue_tracks_and_reply(tracks, &dropped_notes);
-        let _ = req.reply.send(reply_msg);
+        let reply = match result {
+            Ok(resolved) => {
+                if !self.state.is_live() {
+                    self.release_held(lookup.held);
+                    "Not connected to voice in this server.".to_string()
+                } else {
+                    let reply = self.queue_tracks_and_reply(resolved.tracks, &resolved.notes);
+                    // The tracks a channel move held aside follow the requested
+                    // one (the queue was drained so the requested track starts
+                    // immediately); if the lookup produced nothing to start,
+                    // the held queue must not sit idle.
+                    self.release_held(lookup.held);
+                    reply
+                }
+            }
+            Err(message) => {
+                // A failed lookup still releases the held queue so it does not
+                // sit idle with nowhere to go.
+                self.release_held(lookup.held);
+                message
+            }
+        };
+        let _ = lookup.reply.send(reply);
+    }
+
+    /// Puts tracks a channel move held aside back into the queue when a lookup
+    /// finishes, starting them when nothing else is playing or being prepared
+    /// (the requested play produced nothing to start). A no-op for an empty
+    /// `held`.
+    fn release_held(&mut self, held: Vec<QueuedTrack>) {
+        if held.is_empty() {
+            return;
+        }
+        let started = !self.state.playback.is_idle();
+        self.state.queue.push(held);
+        if !started {
+            let _ = self.kick_start();
+        }
     }
 
     /// Queues a saved playlist's tracks (`!playlist play <name>`): the same
@@ -2349,8 +2486,19 @@ impl GuildActor {
         if !self.state.is_live() {
             return "Not connected to voice in this server.".to_string();
         }
+        // A lookup still in flight has not queued anything yet: cancel it so a
+        // slow play request cannot land behind this skip. The skip itself
+        // never waits for the lookup.
+        let cancelled_lookup = self
+            .state
+            .cancel_lookup(|_| "The pending play request was cancelled by a skip.".to_string());
         let skipped_title = self.state.current_track().map(|t| t.title.clone());
         if skipped_title.is_none() && self.state.queue.pending().is_empty() {
+            if cancelled_lookup {
+                return format!(
+                    "Cancelled the pending play request. Start something with `{prefix}play <query>`."
+                );
+            }
             return format!(
                 "Nothing is playing. Start something with `{prefix}play <query>`, or `{prefix}leave` to disconnect."
             );
@@ -2400,7 +2548,15 @@ impl GuildActor {
         if !self.state.is_live() {
             return "Not connected to voice in this server.".to_string();
         }
+        let cancelled_lookup = self
+            .state
+            .cancel_lookup(|_| "The pending play request was cancelled by a stop.".to_string());
         if self.state.playback.is_idle() && self.state.queue.is_empty() {
+            if cancelled_lookup {
+                return format!(
+                    "Cancelled the pending play request. Start something with `{prefix}play <query>`."
+                );
+            }
             return format!(
                 "Nothing is playing. Start something with `{prefix}play <query>`, or `{prefix}leave` to disconnect."
             );
@@ -3132,6 +3288,11 @@ impl GuildActor {
             .as_ref()
             .and_then(|session| session.channel_id);
         end_session(&mut self.state.session);
+        // A lookup started for the dead room: cancel it so its reply does not
+        // claim tracks were queued into a session that is gone.
+        self.state.cancel_lookup(|_| {
+            "The voice connection was lost before the play request resolved.".to_string()
+        });
         // A track that was playing or being prepared belongs to the dead room:
         // put it back at the front of the queue so the next start retries it.
         self.state.suspend_playback();
@@ -3304,6 +3465,70 @@ fn truncated_note(truncated: usize) -> String {
             " (only the first {MAX_PLAYLIST_TRACKS} playlist tracks were queued; {truncated} more left out)"
         )
     }
+}
+
+/// Runs one `!play` lookup off the actor: resolves `query` through Lavalink
+/// (bounded by [`LOOKUP_TIMEOUT`]), decodes the load result, and mirrors any
+/// Spotify tracks to YouTube (`resolve_spotify_ids`, bounded by its own
+/// budget). Returns the tracks to queue (with the requester already stamped)
+/// plus the reply notes, or the user-facing error message.
+///
+/// Pure I/O with no actor state: the caller spawns it and applies the result
+/// through [`GuildActor::handle_lookup_done`], so a slow Lavalink or Spotify
+/// mirror never blocks the guild's actor loop.
+async fn resolve_query(
+    lavalink: &LavalinkClient,
+    cache: &ResolveCache,
+    query: &str,
+    requester: Option<&str>,
+) -> std::result::Result<LookupTracks, String> {
+    // Resolve the query into tracks (search prefix for non-URLs).
+    let identifier = normalize_identifier(query);
+    let body = match tokio::time::timeout(LOOKUP_TIMEOUT, lavalink.load_tracks(&identifier)).await {
+        Ok(Ok(body)) => body,
+        Ok(Err(err)) => return Err(format!("Failed to reach the music server: {err}")),
+        Err(_) => {
+            return Err("The music server timed out; please try again in a moment.".to_string());
+        }
+    };
+    let decoded = decode_load_result(body)?;
+    // Spotify tracks come back from lavasrc unmapped: mirror them to YouTube
+    // with a second `loadtracks` search per track (bounded-parallel under the
+    // resolve budget). Pure YouTube results skip this entirely.
+    let candidates = decoded.spotify_candidates();
+    let resolved = if candidates.is_empty() {
+        HashMap::new()
+    } else {
+        resolve_spotify_ids(lavalink, &candidates, cache).await
+    };
+    let truncated = decoded.truncated;
+    let skipped_live = decoded.skipped_live;
+    let skipped_too_long = decoded.skipped_too_long;
+    let (tracks, unresolved) = decoded.into_queue(&resolved);
+    if tracks.is_empty() {
+        return Err(if unresolved > 0 {
+            "None of the Spotify tracks could be matched to YouTube videos.".to_string()
+        } else {
+            "No results found.".to_string()
+        });
+    }
+    // Stamp the requester on every queued track so the now-playing embed
+    // credits whoever queued it (and `!prev` keeps the credit).
+    let tracks: Vec<QueuedTrack> = tracks
+        .into_iter()
+        .map(|track| QueuedTrack {
+            requester: requester.map(str::to_string),
+            ..track
+        })
+        .collect();
+    let notes = format!(
+        "{}{}{}{}",
+        truncated_note(truncated),
+        skipped_live_note(skipped_live),
+        skipped_too_long_note(skipped_too_long),
+        unresolved_spotify_note(unresolved)
+    );
+    Ok(LookupTracks { tracks, notes })
 }
 
 /// Formats the note appended to a reply when tracks longer than
@@ -3807,6 +4032,70 @@ mod tests {
             .iter()
             .map(|t| t.title.as_str())
             .collect()
+    }
+
+    /// A `Lookup` state for a never-completing lookup task, so the state-level
+    /// lookup bookkeeping can be tested without a live actor or Lavalink.
+    fn lookup(
+        state: &mut GuildState,
+        held: Vec<QueuedTrack>,
+    ) -> (Lookup, oneshot::Receiver<String>) {
+        let generation = state.next_lookup_generation();
+        let (reply, reply_rx) = oneshot::channel();
+        (
+            Lookup {
+                generation,
+                prefix: "!".to_string(),
+                reply,
+                held,
+                abort: pending_abort_handle(),
+            },
+            reply_rx,
+        )
+    }
+
+    #[test]
+    fn a_stale_lookup_generation_is_not_current() {
+        let mut state = GuildState::default();
+        // No lookup in flight: no generation is current.
+        assert!(!state.is_current_lookup(0));
+        let (running, _reply) = lookup(&mut state, Vec::new());
+        let first = running.generation;
+        state.lookup = Some(running);
+        assert!(state.is_current_lookup(first));
+        // Cancelling bumps the generation, so a result already queued behind
+        // the cancel is stale even if the slot were somehow repopulated.
+        assert!(state.cancel_lookup(|_| "cancelled".to_string()));
+        assert!(state.lookup.is_none());
+        assert!(!state.is_current_lookup(first));
+        let (second, _reply) = lookup(&mut state, Vec::new());
+        let second_generation = second.generation;
+        assert_ne!(first, second_generation);
+        state.lookup = Some(second);
+        assert!(state.is_current_lookup(second_generation));
+        assert!(!state.is_current_lookup(first));
+    }
+
+    #[test]
+    fn cancelling_a_lookup_without_one_is_a_noop() {
+        let mut state = GuildState::default();
+        let before = state.next_lookup_generation();
+        assert!(!state.cancel_lookup(|_| "never sent".to_string()));
+        // The generation does not advance when there was nothing to cancel.
+        assert_eq!(state.lookup_generation, before);
+    }
+
+    #[test]
+    fn cancelling_a_lookup_answers_it_and_restores_held_tracks_in_order() {
+        let mut state = GuildState::default();
+        let (running, mut reply_rx) = lookup(&mut state, vec![track("b"), track("c")]);
+        state.lookup = Some(running);
+        assert!(state.cancel_lookup(|prefix| format!("{prefix}play cancelled")));
+        assert_eq!(
+            reply_rx.try_recv().expect("the handler is answered"),
+            "!play cancelled"
+        );
+        assert_eq!(pending_titles(&state), ["b", "c"]);
     }
 
     #[test]
