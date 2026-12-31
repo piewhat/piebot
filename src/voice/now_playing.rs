@@ -37,7 +37,7 @@ use fluxer_neptunium::{
 };
 
 use crate::error::Result;
-use crate::voice::queue::{QueuedTrack, format_duration};
+use crate::voice::queue::{QueuedTrack, display_author, format_duration};
 
 /// The reaction for pause/resume toggle.
 pub const PAUSE_EMOJI: &str = "⏯";
@@ -180,7 +180,12 @@ fn queue_line(depth: usize) -> String {
 pub fn build_embed(view: &NowPlayingView) -> RichEmbed {
     let track = &view.track;
     let mut description = String::new();
-    description.push_str(&format!("**{}** by {}\n", track.title, track.author));
+    // Omit `by …` when the source reported no artist (empty or a placeholder
+    // like `unknown`): showing `by unknown` is noise.
+    match display_author(&track.author) {
+        Some(author) => description.push_str(&format!("**{}** by {author}\n", track.title)),
+        None => description.push_str(&format!("**{}**\n", track.title)),
+    }
     let mut facts = vec![format!(
         "{} at {}% volume",
         state_line(view),
@@ -511,6 +516,47 @@ mod tests {
         assert!(
             fields.iter().all(|f| !f.value.contains(PAUSE_EMOJI)),
             "the embed must not explain the control emojis"
+        );
+    }
+
+    #[test]
+    fn unknown_artist_is_not_rendered_as_a_byline() {
+        // A placeholder/empty artist (as some sources report) omits the
+        // `by …` part entirely instead of showing `by unknown`.
+        for author in ["", "unknown", "Unknown artist", "Unknown artist(s)"] {
+            let view = NowPlayingView {
+                track: track("Never Gonna Give You Up", author, 213_000),
+                paused: false,
+                loading: false,
+                paused_position_ms: None,
+                volume_percent: 100,
+                queue_depth: 0,
+            };
+            let embed = build_embed(&view);
+            let description = embed.description.as_deref().unwrap_or_default();
+            assert!(
+                description.contains("**Never Gonna Give You Up**"),
+                "author {author:?}: {description}"
+            );
+            assert!(
+                !description.contains("by "),
+                "author {author:?}: {description}"
+            );
+        }
+        // A real artist is still shown.
+        let view = NowPlayingView {
+            track: track("Song", "Rick Astley", 60_000),
+            paused: false,
+            loading: false,
+            paused_position_ms: None,
+            volume_percent: 100,
+            queue_depth: 0,
+        };
+        let embed = build_embed(&view);
+        let description = embed.description.as_deref().unwrap_or_default();
+        assert!(
+            description.contains("**Song** by Rick Astley"),
+            "{description}"
         );
     }
 

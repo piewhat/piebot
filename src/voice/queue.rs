@@ -10,13 +10,14 @@ use std::collections::VecDeque;
 
 use lavalink_rs::model::track::{Track, TrackData, TrackLoadData};
 
-/// The most tracks a guild queue may hold behind the current track. A
-/// playlist load returns an unbounded list, so the queue caps what it accepts
-/// instead of trusting the upstream result size.
-pub const MAX_PENDING: usize = 500;
-/// The most tracks taken from one playlist load result; the rest are dropped
-/// rather than silently ballooning a single `!play` into hundreds of tracks.
-pub const MAX_PLAYLIST_TRACKS: usize = 100;
+/// The most tracks a guild queue may hold behind the current track.
+///
+/// There is no playlist-length cap at decode time: a playlist is queued in
+/// full (a 1000-track playlist queues all 1000). This is only a memory
+/// backstop against an unbounded upstream result (a malformed or malicious
+/// playlist far past any real one), set high enough that no real playlist
+/// reaches it.
+pub const MAX_PENDING: usize = 10_000;
 /// The longest known track (in milliseconds) a load result may queue: 24 hours.
 ///
 /// Long tracks are no longer downloaded in full before they play: a body over
@@ -106,6 +107,38 @@ pub fn format_duration(ms: u64) -> String {
     } else {
         format!("{minutes}:{seconds:02}")
     }
+}
+
+/// The placeholders a source uses for a track whose artist/author it did not
+/// report: lavasrc's Spotify branch fills `unknown` (or `Unknown`) when the
+/// artist list is empty, and other paths spell it out as `Unknown artist(s)`.
+const UNKNOWN_AUTHOR_PLACEHOLDERS: [&str; 4] = [
+    "unknown",
+    "unknown artist",
+    "unknown artists",
+    "unknown artist(s)",
+];
+
+/// The track's author/artist for display, or `None` when the source did not
+/// report one (empty, whitespace, or a placeholder like `unknown`): callers
+/// omit the `by …` part instead of showing `by unknown`.
+///
+/// `QueuedTrack::author` itself is kept verbatim (it is part of the search
+/// query `resolve::search_queries` builds), so only the displayed text drops
+/// it.
+#[must_use]
+pub fn display_author(author: &str) -> Option<&str> {
+    let trimmed = author.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if UNKNOWN_AUTHOR_PLACEHOLDERS
+        .iter()
+        .any(|placeholder| trimmed.eq_ignore_ascii_case(placeholder))
+    {
+        return None;
+    }
+    Some(trimmed)
 }
 
 /// The per-guild music queue state: the tracks queued behind the current one.
@@ -269,8 +302,6 @@ pub struct DecodedTracks {
     /// The result's playable entries in playlist order: ready YouTube tracks
     /// plus the Spotify ones still awaiting their YouTube mirror.
     pub entries: Vec<DecodedEntry>,
-    /// Playlist entries beyond [`MAX_PLAYLIST_TRACKS`], not decoded.
-    pub truncated: usize,
     /// Live streams dropped from the result (this playback path downloads a
     /// finite track; a live stream never ends and cannot be ranged-fetched).
     pub skipped_live: usize,
@@ -353,10 +384,9 @@ impl SpotifyCandidate {
 /// server-side extraction error is returned as a user-facing message.
 ///
 /// A search only queues its top match: `!play <text>` is a request for one
-/// song, not for the whole search result list. A playlist queues at most
-/// [`MAX_PLAYLIST_TRACKS`] tracks, since a single `!play` should not enqueue
-/// an arbitrarily large list; the number left out is reported on the
-/// returned [`DecodedTracks`] so the reply can mention it.
+/// song, not for the whole search result list. A playlist is queued in full:
+/// there is no playlist-length cap (the queue has only a high memory
+/// backstop, [`MAX_PENDING`]).
 ///
 /// Only YouTube tracks can be streamed (their video id is resolved with
 /// yt-dlp). Spotify tracks are not rejected: they are returned as
@@ -374,18 +404,10 @@ pub fn decode_load_result(result: Track) -> Result<DecodedTracks, String> {
         };
     };
 
-    let mut truncated = 0;
     let tracks: Vec<TrackData> = match data {
         TrackLoadData::Track(track) => vec![track],
         TrackLoadData::Search(tracks) => tracks.into_iter().take(1).collect(),
-        TrackLoadData::Playlist(playlist) => {
-            let mut tracks = playlist.tracks;
-            if tracks.len() > MAX_PLAYLIST_TRACKS {
-                truncated = tracks.len() - MAX_PLAYLIST_TRACKS;
-                tracks.truncate(MAX_PLAYLIST_TRACKS);
-            }
-            tracks
-        }
+        TrackLoadData::Playlist(playlist) => playlist.tracks,
         TrackLoadData::Error(error) => return Err(error.message),
     };
 
@@ -434,7 +456,6 @@ pub fn decode_load_result(result: Track) -> Result<DecodedTracks, String> {
 
     Ok(DecodedTracks {
         entries,
-        truncated,
         skipped_live: live.len(),
         skipped_too_long: too_long.len(),
     })
@@ -767,7 +788,6 @@ mod tests {
             "video123", "Song", "Artist", 210_000,
         ))))
         .expect("decodes");
-        assert_eq!(decoded.truncated, 0);
         assert_eq!(decoded.skipped_live, 0);
         let tracks = resolved_tracks(decoded);
         assert_eq!(tracks.len(), 1);
@@ -869,9 +889,11 @@ mod tests {
     }
 
     #[test]
-    fn decode_playlist_is_capped_at_max_playlist_tracks() {
-        let extra = 5;
-        let tracks: Vec<_> = (0..MAX_PLAYLIST_TRACKS + extra)
+    fn decode_playlist_is_not_capped() {
+        // There is no playlist-length cap: every track of the playlist is
+        // decoded and queued, well past the old 100-track limit.
+        let count = 1_000;
+        let tracks: Vec<_> = (0..count)
             .map(|i| track_json(&format!("t{i}"), "Song", "Artist", 1))
             .collect();
         let value = serde_json::json!({
@@ -883,8 +905,7 @@ mod tests {
             }
         });
         let decoded = decode_load_result(result(value)).expect("decodes");
-        assert_eq!(decoded.entries.len(), MAX_PLAYLIST_TRACKS);
-        assert_eq!(decoded.truncated, extra);
+        assert_eq!(decoded.entries.len(), count);
     }
 
     #[test]
@@ -1014,7 +1035,8 @@ mod tests {
     fn decode_playlist_treats_the_unknown_duration_sentinel_as_unknown() {
         // A whole playlist of entries with the sentinel length must all decode,
         // not be flagged as "too long", and carry an unknown (0) duration.
-        let tracks: Vec<_> = (0..MAX_PLAYLIST_TRACKS)
+        let count = 150;
+        let tracks: Vec<_> = (0..count)
             .map(|i| {
                 track_json(
                     &format!("t{i}"),
@@ -1034,7 +1056,7 @@ mod tests {
         });
         let decoded = decode_load_result(result(value)).expect("decodes");
         assert_eq!(decoded.skipped_too_long, 0);
-        assert_eq!(decoded.entries.len(), MAX_PLAYLIST_TRACKS);
+        assert_eq!(decoded.entries.len(), count);
         let tracks = resolved_tracks(decoded);
         assert!(tracks.iter().all(|track| track.duration_ms == 0));
     }
@@ -1104,6 +1126,21 @@ mod tests {
                 .expect_err("empty is an error")
                 .contains("No results")
         );
+    }
+
+    #[test]
+    fn unknown_artist_placeholders_are_not_displayed() {
+        // A real artist is shown (trimmed).
+        assert_eq!(display_author("Rick Astley"), Some("Rick Astley"));
+        assert_eq!(display_author("  Rick Astley "), Some("Rick Astley"));
+        // Missing/placeholder artists are dropped so no `by unknown` is shown.
+        assert_eq!(display_author(""), None);
+        assert_eq!(display_author("   "), None);
+        assert_eq!(display_author("unknown"), None);
+        assert_eq!(display_author("Unknown"), None);
+        assert_eq!(display_author("Unknown Artist"), None);
+        assert_eq!(display_author("Unknown artists"), None);
+        assert_eq!(display_author("unknown artist(s)"), None);
     }
 
     #[test]

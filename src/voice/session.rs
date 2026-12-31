@@ -72,7 +72,7 @@ use crate::{
         livekit_connect::{self, LiveKitConnectConfig},
         now_playing::{self, ControlAction, NowPlayingMessage, NowPlayingView},
         queue::{
-            GuildQueue, MAX_PLAYLIST_TRACKS, QueuedTrack, TrackHistory, decode_load_result,
+            GuildQueue, QueuedTrack, TrackHistory, decode_load_result, display_author,
             format_duration, is_supported_source,
         },
         resolve::{ResolveCache, resolve_spotify_ids},
@@ -899,14 +899,16 @@ struct Preparing {
     /// Whether this prepare is the retry of an interrupted track (carried into
     /// the new [`ActiveTrack`] so a second interruption advances the queue).
     retried: bool,
+    /// Whether the started track should come up paused (a `SourceClosed`
+    /// recovery of a track the user had paused).
+    paused: bool,
     /// Aborted by `!skip`, `!stop`, `!leave`, or a newer start.
     abort: AbortHandle,
 }
 
 /// What a finished `!play` lookup resolved to: the tracks to queue plus the
-/// notes the reply should carry (truncated playlist, skipped live/long
-/// tracks, unresolved Spotify tracks). The requester is already stamped on
-/// every track.
+/// notes the reply should carry (skipped live/long tracks, unresolved Spotify
+/// tracks). The requester is already stamped on every track.
 struct LookupTracks {
     /// The tracks to queue, in load order.
     tracks: Vec<QueuedTrack>,
@@ -1100,17 +1102,30 @@ struct SourceRecovery {
     identifier: String,
     /// Where the track stopped, to resume from on the new session.
     offset_ms: u64,
+    /// Whether the track was paused when its source closed: the recovered
+    /// start restores the pause instead of playing a track the user paused.
+    was_paused: bool,
     /// Whether the rejoin's grant has not arrived yet (the offset is still
     /// owed to the next start). Cleared once the recovered start launches.
     pending: bool,
+}
+
+/// Where a recovered start resumes from: the offset the track stopped at and
+/// whether it was paused there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct RecoveryResume {
+    /// Milliseconds into the track to start the decode at.
+    offset_ms: u64,
+    /// Whether the track was paused when its source closed.
+    paused: bool,
 }
 
 /// What a `SourceClosed` report should do, decided from the guild state:
 /// try to rejoin and resume, or give up and tell the user.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SourceClosedAction {
-    /// Rejoin the channel and resume the track from the captured offset.
-    Recover,
+    /// Rejoin this channel and resume the track from the captured offset.
+    Recover(Id<ChannelMarker>),
     /// Give up (the track already spent its recovery, or there is no channel
     /// to rejoin) and post the note.
     GiveUp,
@@ -1125,24 +1140,28 @@ fn source_closed_action(
     track_identifier: &str,
     channel_id: Option<Id<ChannelMarker>>,
 ) -> SourceClosedAction {
-    if channel_id.is_none() {
+    let Some(channel_id) = channel_id else {
         return SourceClosedAction::GiveUp;
-    }
+    };
     match recovery {
         // A recovery was already spent on this track: no second attempt.
         Some(record) if record.identifier == track_identifier => SourceClosedAction::GiveUp,
-        _ => SourceClosedAction::Recover,
+        _ => SourceClosedAction::Recover(channel_id),
     }
 }
 
 /// The chat note posted when playback stopped because a `SourceClosed`
-/// recovery did not bring it back: what happened and how to resume. Pure so
-/// the wording and the prefix interpolation are unit-testable.
+/// recovery did not bring it back: what happened and how to resume.
+///
+/// After a failed rejoin there is no session, so `!skip` would only answer
+/// "Not connected": the command that works is a no-arg `!join`, whose fresh
+/// grant starts the queued track again. Pure so the wording and the prefix
+/// interpolation are unit-testable.
 #[must_use]
 fn source_recovery_failed_note(prefix: &str) -> String {
     format!(
-        "Playback stopped: the audio connection dropped. Run `{prefix}skip` or \
-         `{prefix}play <query>` to resume."
+        "Playback stopped: the audio connection dropped. Run `{prefix}join` to reconnect and \
+         resume."
     )
 }
 
@@ -1333,22 +1352,34 @@ impl GuildState {
             .is_some_and(|recovery| recovery.pending)
     }
 
-    /// The offset a start for `track_identifier` should resume from: the
-    /// in-flight `SourceClosed` recovery's offset when it is for this track,
-    /// `0` otherwise. The pending flag is cleared either way, so a stale
-    /// offset can never leak onto a later start.
-    fn take_recovery_offset_for(&mut self, track_identifier: &str) -> u64 {
+    /// Where a start for `track_identifier` should resume from: the in-flight
+    /// `SourceClosed` recovery's offset and paused flag when it is for this
+    /// track, and `0` / not paused otherwise. The pending flag is cleared
+    /// either way, so a stale offset can never leak onto a later start.
+    fn take_recovery_resume_for(&mut self, track_identifier: &str) -> RecoveryResume {
         let Some(recovery) = self.source_recovery.as_mut() else {
-            return 0;
+            return RecoveryResume::default();
         };
         if !recovery.pending {
-            return 0;
+            return RecoveryResume::default();
         }
         recovery.pending = false;
         if recovery.identifier == track_identifier {
-            recovery.offset_ms
+            RecoveryResume {
+                offset_ms: recovery.offset_ms,
+                paused: recovery.was_paused,
+            }
         } else {
-            0
+            RecoveryResume::default()
+        }
+    }
+
+    /// Records that the in-flight prepare is a recovered track that was paused
+    /// when its source closed, so the started track is restored paused (and
+    /// does not play until the user resumes it).
+    fn mark_preparing_paused(&mut self, paused: bool) {
+        if let Playback::Preparing(preparing) = &mut self.playback {
+            preparing.paused = paused;
         }
     }
 
@@ -2573,9 +2604,8 @@ impl GuildActor {
                         format!(" (+{} more queued)", self.state.queue.pending().len())
                     };
                     format!(
-                        "Starting: **{}** by {} (`{}`){extra}{}{}{extra_notes}",
-                        track.title,
-                        track.author,
+                        "Starting: {} (`{}`){extra}{}{}{extra_notes}",
+                        track_byline(&track.title, &track.author),
                         format_duration(track.duration_ms),
                         failed_tracks_note(&outcome.failures),
                         full_queue_note(dropped),
@@ -2607,11 +2637,10 @@ impl GuildActor {
                 format!(
                     "{}{}{extra_notes}",
                     match extra {
-                        0 => format!("Queued: **{}** by {}.", first.title, first.author),
+                        0 => format!("Queued: {}.", track_byline(&first.title, &first.author)),
                         n => format!(
-                            "Queued **{}** by {} and {n} more track{}.",
-                            first.title,
-                            first.author,
+                            "Queued {} and {n} more track{}.",
+                            track_byline(&first.title, &first.author),
                             if n == 1 { "" } else { "s" }
                         ),
                     },
@@ -2668,15 +2697,18 @@ impl GuildActor {
         let note = failed_tracks_note(&outcome.failures);
         match (skipped_title, outcome.started) {
             (Some(skipped), Some(track)) => format!(
-                "Skipped **{skipped}**. Starting: **{}** by {}.{note}",
-                track.title, track.author
+                "Skipped **{skipped}**. Starting: {}.{note}",
+                track_byline(&track.title, &track.author)
             ),
             (Some(skipped), None) => {
                 self.play_idle_silence();
                 format!("Skipped **{skipped}**. The queue is empty.{note}")
             }
             (None, Some(track)) => {
-                format!("Starting: **{}** by {}.{note}", track.title, track.author)
+                format!(
+                    "Starting: {}.{note}",
+                    track_byline(&track.title, &track.author)
+                )
             }
             (None, None) => {
                 self.play_idle_silence();
@@ -2752,31 +2784,27 @@ impl GuildActor {
         match &self.state.playback {
             Playback::Idle => {}
             Playback::Preparing(preparing) => lines.push(format!(
-                "Preparing: **{}** by {} (`{}`)",
-                escape_markdown(&preparing.track.title),
-                escape_markdown(&preparing.track.author),
+                "Preparing: {} (`{}`)",
+                track_byline(&preparing.track.title, &preparing.track.author),
                 format_duration(preparing.track.duration_ms)
             )),
             Playback::Playing(active) => lines.push(format!(
-                "Now playing: **{}** by {} (`{}`)",
-                escape_markdown(&active.track.title),
-                escape_markdown(&active.track.author),
+                "Now playing: {} (`{}`)",
+                track_byline(&active.track.title, &active.track.author),
                 format_duration(active.track.duration_ms)
             )),
             Playback::Paused(active) => lines.push(format!(
-                "Paused: **{}** by {} (`{}`) at `{}`",
-                escape_markdown(&active.track.title),
-                escape_markdown(&active.track.author),
+                "Paused: {} (`{}`) at `{}`",
+                track_byline(&active.track.title, &active.track.author),
                 format_duration(active.track.duration_ms),
                 format_duration(active.control.position_ms())
             )),
         }
         for (index, track) in self.state.queue.pending().iter().enumerate() {
             lines.push(format!(
-                "{}. {} by {} (`{}`)",
+                "{}. {} (`{}`)",
                 index + 1,
-                escape_markdown(&track.title),
-                escape_markdown(&track.author),
+                track_byline(&track.title, &track.author),
                 format_duration(track.duration_ms)
             ));
         }
@@ -2878,9 +2906,8 @@ impl GuildActor {
                 let track = preparing.track;
                 self.launch_prepare(track.clone(), self.state.current_spec(0));
                 format!(
-                    "Restarting **{}** by {} from the beginning.",
-                    escape_markdown(&track.title),
-                    escape_markdown(&track.author)
+                    "Restarting {} from the beginning.",
+                    track_byline(&track.title, &track.author)
                 )
             }
             Playback::Playing(active) | Playback::Paused(active) => {
@@ -2894,9 +2921,8 @@ impl GuildActor {
                     drop(active);
                     self.launch_prepare(track.clone(), self.state.current_spec(0));
                     return format!(
-                        "Restarting **{}** by {} from the beginning.",
-                        escape_markdown(&track.title),
-                        escape_markdown(&track.author)
+                        "Restarting {} from the beginning.",
+                        track_byline(&track.title, &track.author)
                     );
                 }
                 // A complete file: re-decode the same file from 0:00, keeping
@@ -2933,9 +2959,8 @@ impl GuildActor {
                     ..active
                 });
                 format!(
-                    "Restarting **{}** by {} from the beginning.",
-                    escape_markdown(&track.title),
-                    escape_markdown(&track.author)
+                    "Restarting {} from the beginning.",
+                    track_byline(&track.title, &track.author)
                 )
             }
         }
@@ -2962,9 +2987,8 @@ impl GuildActor {
         let spec = self.state.current_spec(0);
         self.launch_prepare(previous.clone(), spec);
         format!(
-            "Replaying: **{}** by {} (`{}`).",
-            escape_markdown(&previous.title),
-            escape_markdown(&previous.author),
+            "Replaying: {} (`{}`).",
+            track_byline(&previous.title, &previous.author),
             format_duration(previous.duration_ms)
         )
     }
@@ -3106,10 +3130,12 @@ impl GuildActor {
                 continue;
             }
             // A track resumed after a closed source starts at the position it
-            // stopped at; any other start begins at 0:00.
-            let offset_ms = self.state.take_recovery_offset_for(&track.identifier);
-            let spec = self.state.current_spec(offset_ms);
+            // stopped at, and stays paused if it was paused there; any other
+            // start begins at 0:00.
+            let resume = self.state.take_recovery_resume_for(&track.identifier);
+            let spec = self.state.current_spec(resume.offset_ms);
             self.launch_prepare(track.clone(), spec);
+            self.state.mark_preparing_paused(resume.paused);
             return StartOutcome {
                 started: Some(track),
                 failures,
@@ -3168,6 +3194,7 @@ impl GuildActor {
             track,
             spec,
             retried,
+            paused: false,
             abort: handle.abort_handle(),
         });
     }
@@ -3198,6 +3225,7 @@ impl GuildActor {
         let track = preparing.track;
         let spec = preparing.spec;
         let retried = preparing.retried;
+        let was_paused = preparing.paused;
 
         // The session may have been torn down while the media was fetched.
         if !self.state.is_live() {
@@ -3211,6 +3239,12 @@ impl GuildActor {
         match result {
             Ok(media) => {
                 let control = PlaybackControl::new(spec.offset_ms, self.state.volume.percent());
+                if was_paused {
+                    // A track recovered while the user had it paused comes back
+                    // paused at the offset: the pump publishes silence until
+                    // `!resume`, instead of starting to play on its own.
+                    control.set_paused(true);
+                }
                 let Some(session) = self.state.session.as_mut() else {
                     return;
                 };
@@ -3257,20 +3291,32 @@ impl GuildActor {
                 // one started; the same track keeps its record so an automatic
                 // recovery cannot reset its own bound.
                 self.state.note_track_started(&track.identifier);
-                self.state.playback = Playback::Playing(ActiveTrack {
-                    generation,
-                    track: track.clone(),
-                    media,
-                    control,
-                    pump,
-                    retried,
-                });
+                self.state.playback = if was_paused {
+                    Playback::Paused(ActiveTrack {
+                        generation,
+                        track: track.clone(),
+                        media,
+                        control,
+                        pump,
+                        retried,
+                    })
+                } else {
+                    Playback::Playing(ActiveTrack {
+                        generation,
+                        track: track.clone(),
+                        media,
+                        control,
+                        pump,
+                        retried,
+                    })
+                };
                 self.state.reset_start_failures();
                 info!(
                     guild = %self.guild_id,
                     title = %track.title,
                     identifier = %track.identifier,
                     offset_ms = spec.offset_ms,
+                    paused = was_paused,
                     volume_percent = self.state.volume.percent(),
                     "Started YouTube track decoding"
                 );
@@ -3389,68 +3435,63 @@ impl GuildActor {
     /// track: a `SourceClosed` for a track that already spent its recovery
     /// posts a chat note and stops instead of retrying forever. A failure to
     /// even start the rejoin (no channel, op 4 failed) posts the same note.
+    ///
+    /// Only a music pump reports [`PumpReport::SourceClosed`], and a music
+    /// pump only runs under a started track (playing or paused), so there is
+    /// always a current track here: the silence pump logs and exits without
+    /// reporting, and a report from a replaced pump is discarded as stale by
+    /// generation before it reaches this handler. A report with no current
+    /// track is therefore a logic error, not an idle path; it is logged and
+    /// dropped rather than given its own recovery behaviour.
+    ///
+    /// The failure note goes to [`Self::post_system_note`], which prefers the
+    /// captured `!play` channel ([`GuildState::notify_channel`]) and falls
+    /// back to the guild's system channel; a failed rejoin does not clear
+    /// `notify_channel`, so the note still lands where playback was started.
     async fn handle_source_closed(&mut self) {
-        let offset_ms = self.state.live_position_ms();
-        let identifier = self
+        let Some(identifier) = self
             .state
             .playback
             .track()
-            .map(|track| track.identifier.clone());
+            .map(|track| track.identifier.clone())
+        else {
+            debug!(
+                guild = %self.guild_id,
+                "Discarding a SourceClosed report with no current track."
+            );
+            return;
+        };
+        let offset_ms = self.state.live_position_ms();
+        let was_paused = self.state.playback.is_paused();
         let channel_id = self.recovery_channel();
-        let action = source_closed_action(
-            self.state.source_recovery.as_ref(),
-            identifier.as_deref().unwrap_or_default(),
-            channel_id,
-        );
+        let action =
+            source_closed_action(self.state.source_recovery.as_ref(), &identifier, channel_id);
         // Put the interrupted track back at the front of the queue (once),
         // dropping its temp file: the new session's start re-prepares it. The
         // position was captured above, before the control is dropped.
         self.state.suspend_playback();
-        match (action, identifier.as_deref()) {
-            (SourceClosedAction::Recover, Some(track)) => {
+        match action {
+            SourceClosedAction::Recover(channel_id) => {
                 warn!(
                     guild = %self.guild_id,
-                    track = %track,
+                    track = %identifier,
                     offset_ms,
+                    was_paused,
                     channel_id = ?channel_id,
                     "The LiveKit audio source closed; rejoining to resume the track"
                 );
                 self.state.source_recovery = Some(SourceRecovery {
-                    identifier: track.to_string(),
+                    identifier,
                     offset_ms,
+                    was_paused,
                     pending: true,
                 });
                 self.start_source_recovery(channel_id).await;
             }
-            (SourceClosedAction::Recover, None) => {
-                // The source closed under the silence: nothing to resume, but
-                // the room is still unusable, so re-establish it.
+            SourceClosedAction::GiveUp => {
                 warn!(
                     guild = %self.guild_id,
-                    "The LiveKit audio source closed while idle; rejoining"
-                );
-                self.state.source_recovery = Some(SourceRecovery {
-                    identifier: String::new(),
-                    offset_ms: 0,
-                    pending: false,
-                });
-                self.start_source_recovery(channel_id).await;
-            }
-            (SourceClosedAction::GiveUp, None) => {
-                // The source closed under the silence and a rejoin was already
-                // tried: nothing was playing, so there is no playback note to
-                // post. Drop the bound and leave the silence to retry.
-                warn!(
-                    guild = %self.guild_id,
-                    "The LiveKit audio source closed while idle again; giving up"
-                );
-                self.state.clear_source_recovery();
-                self.play_idle_silence();
-            }
-            (SourceClosedAction::GiveUp, Some(track)) => {
-                warn!(
-                    guild = %self.guild_id,
-                    track = %track,
+                    track = %identifier,
                     offset_ms,
                     "The LiveKit audio source closed again; stopping playback"
                 );
@@ -3472,14 +3513,10 @@ impl GuildActor {
     /// Starts the rejoin half of a `SourceClosed` recovery: closes the dead
     /// room and sends op 4 for `channel_id`, so a fresh grant arrives and
     /// starts a new session (which resumes the queued track at the recorded
-    /// offset). The pending join is bounded by [`JOIN_TIMEOUT`] like any other
-    /// join. A join that cannot be started at all fails the recovery (the
-    /// caller posts the note).
-    async fn start_source_recovery(&mut self, channel_id: Option<Id<ChannelMarker>>) {
-        let Some(channel_id) = channel_id else {
-            self.fail_source_recovery();
-            return;
-        };
+    /// offset, still paused when it was paused). The pending join is bounded
+    /// by [`JOIN_TIMEOUT`] like any other join. A join that cannot be started
+    /// at all fails the recovery (the caller posts the note).
+    async fn start_source_recovery(&mut self, channel_id: Id<ChannelMarker>) {
         let prefix = self.state.prefix.clone();
         // The old room (and its source) is closed so the rejoin's grant builds
         // a fresh one instead of moving a connection that can no longer
@@ -3812,18 +3849,6 @@ fn is_systemic_start_error(err: &AppError) -> bool {
     }
 }
 
-/// Formats the note appended to a reply when a playlist was truncated at
-/// [`MAX_PLAYLIST_TRACKS`].
-fn truncated_note(truncated: usize) -> String {
-    if truncated == 0 {
-        String::new()
-    } else {
-        format!(
-            " (only the first {MAX_PLAYLIST_TRACKS} playlist tracks were queued; {truncated} more left out)"
-        )
-    }
-}
-
 /// Runs one `!play` lookup off the actor: resolves `query` through Lavalink
 /// (bounded by [`LOOKUP_TIMEOUT`]), decodes the load result, and mirrors any
 /// Spotify tracks to YouTube (`resolve_spotify_ids`, bounded by its own
@@ -3858,7 +3883,6 @@ async fn resolve_query(
     } else {
         resolve_spotify_ids(lavalink, &candidates, cache).await
     };
-    let truncated = decoded.truncated;
     let skipped_live = decoded.skipped_live;
     let skipped_too_long = decoded.skipped_too_long;
     let (tracks, unresolved) = decoded.into_queue(&resolved);
@@ -3879,13 +3903,23 @@ async fn resolve_query(
         })
         .collect();
     let notes = format!(
-        "{}{}{}{}",
-        truncated_note(truncated),
+        "{}{}{}",
         skipped_live_note(skipped_live),
         skipped_too_long_note(skipped_too_long),
         unresolved_spotify_note(unresolved)
     );
     Ok(LookupTracks { tracks, notes })
+}
+
+/// Formats a track's `**Title** by Author` byline for a text reply, escaping
+/// both as untrusted markdown. When the source reported no artist (empty or a
+/// placeholder like `unknown`), the `by …` part is omitted: `**Title**`.
+fn track_byline(title: &str, author: &str) -> String {
+    let title = escape_markdown(title);
+    match display_author(author) {
+        Some(author) => format!("**{title}** by {}", escape_markdown(author)),
+        None => format!("**{title}**"),
+    }
 }
 
 /// Formats the note appended to a reply when tracks longer than
@@ -4154,9 +4188,13 @@ async fn connect_room(
         LocalAudioTrack::create_audio_track("piebot-audio", RtcAudioSource::Native(source.clone()));
     // Publish explicitly as a microphone source: Fluxer grants voice
     // permissions per participant channel permissions, and the SDK's
-    // default source can come through as an unspecified kind.
+    // default source can come through as an unspecified kind. Music, not
+    // speech: 128 kbps stereo, and no silence suppression (DTX would gate
+    // quiet passages of the music).
     let publish_options = TrackPublishOptions {
         source: TrackSource::Microphone,
+        audio_encoding: Some(livekit::options::audio::MUSIC_HIGH_QUALITY_STEREO.encoding),
+        dtx: false,
         ..Default::default()
     };
     // Bounded: a publish that never completes must not hold the actor (this
@@ -4451,6 +4489,7 @@ mod tests {
             track: track(title),
             spec: PlaybackSpec::default(),
             retried: false,
+            paused: false,
             abort: pending_abort_handle(),
         })
     }
@@ -4870,12 +4909,13 @@ mod tests {
         // No recovery record: the first SourceClosed may try a rejoin.
         assert_eq!(
             source_closed_action(None, "track-a", Some(Id::new(10))),
-            SourceClosedAction::Recover
+            SourceClosedAction::Recover(Id::new(10))
         );
         // A recovery was already spent on this track: give up (no loop).
         let spent = SourceRecovery {
             identifier: "track-a".to_string(),
             offset_ms: 12_000,
+            was_paused: false,
             pending: false,
         };
         assert_eq!(
@@ -4885,7 +4925,7 @@ mod tests {
         // The same record does not block a different track: it starts clean.
         assert_eq!(
             source_closed_action(Some(&spent), "track-b", Some(Id::new(10))),
-            SourceClosedAction::Recover
+            SourceClosedAction::Recover(Id::new(10))
         );
         // No channel to rejoin: never attempt (and never loop).
         assert_eq!(
@@ -4895,34 +4935,76 @@ mod tests {
     }
 
     #[test]
-    fn a_recovery_offset_resumes_only_its_own_track_once() {
+    fn a_recovery_resume_applies_only_to_its_own_track_once() {
         let mut state = GuildState::default();
-        // Nothing recovering: every start begins at 0:00.
-        assert_eq!(state.take_recovery_offset_for("a"), 0);
+        // Nothing recovering: every start begins at 0:00 and playing.
+        assert_eq!(
+            state.take_recovery_resume_for("a"),
+            RecoveryResume::default()
+        );
         assert!(!state.is_recovering());
 
         state.source_recovery = Some(SourceRecovery {
             identifier: "a".to_string(),
             offset_ms: 83_045,
+            was_paused: true,
             pending: true,
         });
         assert!(state.is_recovering());
-        // The recovered track resumes from the captured offset, once.
-        assert_eq!(state.take_recovery_offset_for("a"), 83_045);
+        // The recovered track resumes from the captured offset, paused, once.
+        assert_eq!(
+            state.take_recovery_resume_for("a"),
+            RecoveryResume {
+                offset_ms: 83_045,
+                paused: true,
+            }
+        );
         assert!(!state.is_recovering());
-        // A second start (a retry, a skip back) begins at 0:00: the offset was
-        // spent, so it cannot leak onto a later start.
-        assert_eq!(state.take_recovery_offset_for("a"), 0);
+        // A second start (a retry, a skip back) begins at 0:00 playing: the
+        // offset and pause were spent, so they cannot leak onto a later start.
+        assert_eq!(
+            state.take_recovery_resume_for("a"),
+            RecoveryResume::default()
+        );
 
-        // A different track at the front does not inherit the offset, and the
+        // A different track at the front does not inherit the resume, and the
         // pending flag is still cleared.
         state.source_recovery = Some(SourceRecovery {
             identifier: "a".to_string(),
             offset_ms: 20_000,
+            was_paused: true,
             pending: true,
         });
-        assert_eq!(state.take_recovery_offset_for("b"), 0);
+        assert_eq!(
+            state.take_recovery_resume_for("b"),
+            RecoveryResume::default()
+        );
         assert!(!state.is_recovering());
+    }
+
+    #[test]
+    fn a_recovered_paused_track_is_restored_paused() {
+        // The recovery record records whether the track was paused when its
+        // source closed, and the prepare that the recovered start launches
+        // carries the flag so the started track comes up paused instead of
+        // playing a track the user had paused.
+        let mut state = GuildState::default();
+        state.playback = preparing(&mut state, "playing");
+        state.source_recovery = Some(SourceRecovery {
+            identifier: "playing".to_string(),
+            offset_ms: 12_000,
+            was_paused: true,
+            pending: true,
+        });
+        let resume = state.take_recovery_resume_for("playing");
+        assert!(resume.paused);
+        assert_eq!(resume.offset_ms, 12_000);
+        state.mark_preparing_paused(resume.paused);
+        let Playback::Preparing(preparing) = &state.playback else {
+            panic!("expected Preparing");
+        };
+        assert!(preparing.paused);
+        assert_eq!(preparing.spec.offset_ms, 0, "the spec is set by the caller");
     }
 
     #[test]
@@ -4934,6 +5016,7 @@ mod tests {
             source_recovery: Some(SourceRecovery {
                 identifier: "a".to_string(),
                 offset_ms: 5_000,
+                was_paused: false,
                 pending: false,
             }),
             ..GuildState::default()
@@ -4950,20 +5033,22 @@ mod tests {
         assert!(state.source_recovery.is_none());
         assert_eq!(
             source_closed_action(state.source_recovery.as_ref(), "b", Some(Id::new(10))),
-            SourceClosedAction::Recover
+            SourceClosedAction::Recover(Id::new(10))
         );
     }
 
     #[test]
-    fn the_source_recovery_failed_note_names_both_resume_commands() {
+    fn the_source_recovery_failed_note_names_the_join_command() {
+        // After a failed rejoin there is no session, so `!skip` would only say
+        // "Not connected": the note names the command that actually works.
         let note = source_recovery_failed_note("!");
         assert!(note.contains("Playback stopped"), "{note}");
-        assert!(note.contains("`!skip`"), "{note}");
-        assert!(note.contains("`!play <query>`"), "{note}");
+        assert!(note.contains("`!join`"), "{note}");
+        assert!(!note.contains("skip"), "{note}");
         // The prefix is interpolated, not hard-coded.
         let custom = source_recovery_failed_note(">>");
-        assert!(custom.contains("`>>skip`"), "{custom}");
-        assert!(custom.contains("`>>play <query>`"), "{custom}");
+        assert!(custom.contains("`>>join`"), "{custom}");
+        assert!(!custom.contains("skip"), "{custom}");
     }
 
     #[test]
@@ -5222,9 +5307,20 @@ mod tests {
     }
 
     #[test]
-    fn truncated_and_live_notes_are_silent_at_zero() {
-        assert_eq!(truncated_note(0), "");
-        assert!(truncated_note(5).contains("5 more"));
+    fn track_byline_omits_an_unknown_artist() {
+        // A real artist is shown (both parts escaped).
+        assert_eq!(
+            track_byline("Song *one*", "Rick Astley"),
+            "**Song \\*one\\*** by Rick Astley"
+        );
+        // A placeholder/empty artist omits the `by …` part.
+        for author in ["", "unknown", "Unknown Artist"] {
+            assert_eq!(track_byline("Song", author), "**Song**");
+        }
+    }
+
+    #[test]
+    fn skipped_notes_are_silent_at_zero() {
         assert_eq!(skipped_live_note(0), "");
         assert!(skipped_live_note(1).contains("1 live stream skipped"));
         assert!(skipped_live_note(2).contains("2 live streams skipped"));
