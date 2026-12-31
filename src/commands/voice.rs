@@ -378,11 +378,16 @@ pub async fn handle_play(
         )
         .await;
     match placeholder {
+        // The placeholder is edited in place, so the URL flow keeps replying to
+        // the command message (an edit cannot carry a message reference).
         Some(placeholder) => {
             crate::error::fluxer(placeholder.edit(fluxer, reply).await)?;
         }
+        // A `!play` behind a current track replies to the player message, like
+        // the other playback commands; a first play falls back to the command
+        // message when there is no player message to reference yet.
         None => {
-            crate::error::fluxer(message.reply(fluxer, reply).await)?;
+            send_playback_reply(ctx, fluxer, message, guild_id, reply).await?;
         }
     }
     Ok(())
