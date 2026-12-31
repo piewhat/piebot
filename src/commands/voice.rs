@@ -9,7 +9,7 @@
 //! registry (tracked from `VOICE_STATE_UPDATE` events and the `GUILD_CREATE`
 //! snapshot).
 //!
-//! `!play <query|url>` resolves the query through the Lavalink music server
+//! `!play <query|url>` resolves the query through yt-dlp or Spotify
 //! and starts playback (or queues behind the current track). The caller must
 //! be in a voice channel: the bot auto-joins it when not connected, moves to
 //! it when connected elsewhere, and plays as-is when already there. A
@@ -59,10 +59,10 @@ use crate::{
     error::{AppError, Result},
     voice::{
         ReactionOutcome,
-        lavalink::is_url,
         now_playing::{self, ControlAction},
         target::{ChannelNameResolution, parse_channel_target, resolve_channel_name},
         voice_states::VoiceLocation,
+        youtube::is_url,
     },
 };
 
@@ -70,7 +70,7 @@ use crate::{
 const CHANNEL_HINT_LIMIT: usize = 5;
 
 /// The immediate reply for a `!play` whose query is a URL: a URL may be a
-/// playlist, which Lavalink resolves entry by entry and can take a while. The
+/// playlist, which can take a while. The
 /// message is edited in place with the final answer (the queued count, or the
 /// failure) once the lookup finishes.
 const LOADING_PLAYLIST: &str = "Loading playlist…";

@@ -79,9 +79,6 @@ COPY . .
 
 # Compile only: `cargo install --path .` refuses to install a package without
 # a version constraint, so the runtime stage copies the binary from here.
-# The lavalink-rs dependency is new to this branch. Cargo resolves it and
-# updates Cargo.lock during the image build; run `cargo check` locally and
-# commit the resulting lockfile after validating the selected dependency graph.
 RUN cargo build --release
 
 FROM debian:trixie-slim AS runtime

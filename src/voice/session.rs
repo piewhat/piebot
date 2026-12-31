@@ -2,20 +2,20 @@
 //!
 //! Every guild the bot is asked to voice in gets its own actor task
 //! ([`GuildActor`]), so the bot can play in several guilds at once and a slow
-//! request in one guild (a Lavalink lookup, a LiveKit connect, a gateway
+//! request in one guild (a track lookup, a LiveKit connect, a gateway
 //! op 4) never blocks another guild. [`VoiceSessionManager`] routes each
 //! command and each voice event to its guild's actor by guild id; the actor
 //! is spawned lazily on the first `!join`/`!play` for that guild.
 //!
 //! The supervisor connects to a Fluxer voice channel, receives a LiveKit
 //! grant, publishes a microphone-source audio track, and owns the music queue.
-//! Lavalink v4 resolves searches and playlists through `lavalink-rs`; the
+//! Searches and playlists are resolved through yt-dlp; the
 //! direct audio stream URL is resolved with yt-dlp and fetched with Reqwest,
 //! and FFmpeg decodes the compressed media to 48 kHz stereo s16le PCM for
 //! LiveKit.
 //!
-//! Piebot owns queueing and playback lifecycle. It does not create Lavalink
-//! players or use Lavalink's Discord voice integration. The LiveKit source
+//! Piebot owns queueing and playback lifecycle. It does not use a
+//! separate player server. The LiveKit source
 //! remains published while idle, but idle frames are silence rather than an
 //! audible test tone.
 //!
@@ -67,20 +67,20 @@ use crate::{
             self, BLAST_VOLUME_PERCENT, DEFAULT_VOLUME_PERCENT, MAX_VOLUME_PERCENT, NUM_CHANNELS,
             PlaybackControl, PlaybackSpec, PumpOutcome, SAMPLE_RATE,
         },
-        lavalink::{LavalinkClient, is_url, normalize_identifier, playlist_name},
         livekit_connect::{self, LiveKitConnectConfig},
         now_playing::{self, ControlAction, NowPlayingMessage, NowPlayingView},
         queue::{
-            GuildQueue, QueuedTrack, TrackHistory, TrackSource as QueuedSource, decode_load_result,
-            display_author, format_duration,
+            GuildQueue, QueuedTrack, TrackHistory, TrackSource as QueuedSource, display_author,
+            format_duration,
         },
         resolve::{ResolveCache, SpotifyMatch, match_spotify_track, memoized_video_id},
+        youtube::{Catalog, is_url},
         ytdlp::{ChunkedStream, MediaCache, MediaError, MediaSource, YtdlpResolver},
     },
 };
 
 /// How long a command handler waits for its guild actor to answer before
-/// replying "timed out" (the actor may be waiting on a grant, a Lavalink
+/// replying "timed out" (the actor may be waiting on a grant, a track
 /// lookup, or a LiveKit connect).
 const REPLY_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -108,13 +108,13 @@ const NETWORK_TIMEOUT: Duration = Duration::from_secs(20);
 /// (each search query bounded by its own timeout); this budget then covers the
 /// download from that video id, exactly as for a YouTube track.
 const MEDIA_OPEN_TIMEOUT: Duration = Duration::from_secs(120);
-/// How long a Lavalink lookup for `!play` may take when the query is plain
+/// How long a track lookup for `!play` may take when the query is plain
 /// text (a single search). The lookup runs in its own task (see
 /// [`GuildActor::do_play`]), so this bounds that task rather than the guild's
 /// actor.
-const LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long a Lavalink lookup for `!play` may take when the query is a URL.
-/// A URL may be a playlist, which Lavalink resolves entry by entry and can
+const LOOKUP_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long a track lookup for `!play` may take when the query is a URL.
+/// A URL may be a playlist, which can
 /// take far longer than a search (a thousand-track Spotify playlist easily
 /// takes over ten seconds), so URLs get a longer budget. See
 /// [`lookup_timeout`].
@@ -199,7 +199,7 @@ struct MusicRequest {
 }
 
 /// The what/who for one `!playlist play`: the already-resolved tracks of a
-/// saved playlist, queued like a `!play` result without a Lavalink lookup.
+/// saved playlist, queued like a `!play` result without a track lookup.
 struct PlayTracksRequest {
     /// The saved playlist's name (for the reply).
     playlist_name: String,
@@ -240,7 +240,7 @@ pub struct TrackPlayback {
 }
 
 /// Something to play once the caller's voice channel is available: either a
-/// `!play` query to resolve through Lavalink or a saved playlist's tracks.
+/// `!play` query to resolve through the catalog or a saved playlist's tracks.
 ///
 /// Both share the join/move plumbing (`handle_play`): they are held while a
 /// join or channel move completes and run as soon as the grant arrives.
@@ -395,7 +395,7 @@ enum GuildCommand {
         /// What the prepare produced.
         outcome: PreparedOutcome,
     },
-    /// A lookup task finished resolving a `!play` query through Lavalink.
+    /// A lookup task finished resolving a `!play` query through the catalog.
     /// `generation` discards a result whose lookup was cancelled (`!skip`,
     /// `!stop`, `!leave`) or superseded by a newer `!play` before it arrived.
     LookupDone {
@@ -493,8 +493,8 @@ pub struct VoiceSessionManager {
     /// bot. The first capture wins; every guild actor reads it to send
     /// gateway messages.
     ctx: Arc<OnceLock<Context>>,
-    /// The Lavalink client, if music is configured.
-    lavalink: Option<LavalinkClient>,
+    /// The track catalog, if music is configured.
+    catalog: Option<Catalog>,
     /// The memo of Spotify id to YouTube video id matches, shared by every
     /// guild actor so replaying the same Spotify track skips its search.
     resolve_cache: ResolveCache,
@@ -510,18 +510,18 @@ impl VoiceSessionManager {
     /// lives for the process (a panic in it only kills music for that guild,
     /// not the bot).
     ///
-    /// `Lavalink` is `None` when music is not configured; the music
+    /// `catalog` is `None` when music is not configured; the music
     /// commands then reply "Music is not configured on this bot."
     #[must_use]
     pub fn spawn(
-        lavalink: Option<LavalinkClient>,
+        catalog: Option<Catalog>,
         ytdlp: YtdlpResolver,
         livekit: LiveKitConnectConfig,
     ) -> Self {
         Self {
             guilds: Arc::new(dashmap::DashMap::new()),
             ctx: Arc::new(OnceLock::new()),
-            lavalink,
+            catalog,
             resolve_cache: ResolveCache::new(),
             ytdlp,
             livekit,
@@ -550,7 +550,7 @@ impl VoiceSessionManager {
                 let actor = GuildActor {
                     guild_id,
                     ctx: Arc::clone(&self.ctx),
-                    lavalink: self.lavalink.clone(),
+                    catalog: self.catalog.clone(),
                     resolve_cache: self.resolve_cache.clone(),
                     ytdlp: self.ytdlp.clone(),
                     livekit: self.livekit.clone(),
@@ -1028,7 +1028,7 @@ enum StartFailure {
     /// A Spotify track that no YouTube search matched (or that has nothing
     /// searchable at all): about the track itself, so it is skipped.
     NoMatch,
-    /// The YouTube search itself could not run (Lavalink unreachable, every
+    /// The YouTube search itself could not run (yt-dlp failing, every
     /// query timed out): systemic, so the track stays queued.
     SearchUnavailable(String),
 }
@@ -1090,7 +1090,7 @@ fn failure_disposition(failure: &StartFailure, may_try_next: bool) -> FailureDis
 /// The prepare decision for a finished Spotify match: the YouTube video id to
 /// download, or the failure the actor must apply. Pure so the routing of a
 /// no-match track (skipped) versus an unavailable search (systemic) is
-/// unit-testable without a live Lavalink.
+/// unit-testable without a live lookup.
 fn match_decision(matched: SpotifyMatch) -> std::result::Result<String, StartFailure> {
     match matched {
         SpotifyMatch::Matched(video_id) => Ok(video_id),
@@ -1099,7 +1099,7 @@ fn match_decision(matched: SpotifyMatch) -> std::result::Result<String, StartFai
     }
 }
 
-/// A `!play` lookup running off the actor: the Lavalink query is in flight and
+/// A `!play` lookup running off the actor: the track lookup is in flight and
 /// the actor is free to answer `!skip`/`!stop`/`!leave` meanwhile. The result
 /// comes back as [`GuildCommand::LookupDone`] and is applied by
 /// [`GuildActor::handle_lookup_done`].
@@ -1374,7 +1374,7 @@ struct GuildState {
     /// tasks and prepare results carry their generation so stale notifications
     /// are discarded.
     track_generation: u64,
-    /// A `!play` lookup (a Lavalink query) running off the actor, if any. The
+    /// A `!play` lookup (a track lookup) running off the actor, if any. The
     /// actor stays free to answer commands meanwhile; the resolved tracks come
     /// back as [`GuildCommand::LookupDone`].
     lookup: Option<Lookup>,
@@ -1868,7 +1868,7 @@ impl GuildState {
     }
 }
 
-/// One guild's actor: owns that guild's [`GuildState`], its gateway/Lavalink/
+/// One guild's actor: owns that guild's [`GuildState`], its gateway/lookup/
 /// LiveKit dependencies, and its own command loop. Slow network work in one
 /// guild's actor never blocks another guild's actor.
 struct GuildActor {
@@ -1876,8 +1876,8 @@ struct GuildActor {
     guild_id: Id<GuildMarker>,
     /// The shared gateway context (captured once, first wins).
     ctx: Arc<OnceLock<Context>>,
-    /// The Lavalink client, if music is configured.
-    lavalink: Option<LavalinkClient>,
+    /// The track catalog, if music is configured.
+    catalog: Option<Catalog>,
     /// The shared Spotify id to YouTube id memo (see [`crate::voice::resolve`]).
     resolve_cache: ResolveCache,
     /// Resolves direct media stream URLs with yt-dlp.
@@ -2643,7 +2643,7 @@ impl GuildActor {
     /// the bot is not connected there, then queues the tracks and starts
     /// playback if nothing is playing. Both request kinds share this
     /// join/move/supersede plumbing; only the queueing step differs
-    /// ([`Self::do_play`] resolves a query through Lavalink,
+    /// ([`Self::do_play`] resolves a query through the catalog,
     /// [`Self::do_play_tracks`] uses the saved playlist's tracks as-is).
     async fn handle_play(&mut self, req: PendingPlay) {
         // Remember where this request came from: the now-playing message is
@@ -2725,7 +2725,7 @@ impl GuildActor {
     }
 
     /// Runs a play request once the guild has a live session: a query spawns
-    /// the Lavalink lookup task off the actor, a saved playlist's tracks are
+    /// the track lookup task off the actor, a saved playlist's tracks are
     /// queued as-is.
     async fn do_pending_play(&mut self, req: PendingPlay) {
         match req {
@@ -2736,13 +2736,13 @@ impl GuildActor {
 
     /// Starts the `!play` lookup for `req` in its own task and returns
     /// immediately: the actor stays free to answer `!skip`/`!stop`/`!leave`
-    /// while Lavalink resolves the query. Spotify tracks come back unmatched and
+    /// while the catalog resolves the query. Spotify tracks come back unmatched and
     /// are searched lazily when they play, so this never searches. The resolved
     /// tracks (or the error message) come back as
     /// [`GuildCommand::LookupDone`] and are applied by [`Self::handle_lookup_done`],
     /// which also answers `req.reply`. Requires a live session in this guild.
     async fn do_play(&mut self, req: MusicRequest) {
-        let Some(lavalink) = self.lavalink.clone() else {
+        let Some(catalog) = self.catalog.clone() else {
             let _ = req
                 .reply
                 .send("Music is not configured on this bot.".to_string());
@@ -2768,7 +2768,7 @@ impl GuildActor {
         let query = req.query.clone();
         let requester = req.requester.clone();
         let handle = tokio::spawn(async move {
-            let result = resolve_query(&lavalink, &query, requester.as_deref()).await;
+            let result = resolve_query(&catalog, &query, requester.as_deref()).await;
             let _ = tx.send(GuildCommand::LookupDone { generation, result });
         });
         self.state.lookup = Some(Lookup {
@@ -2846,7 +2846,7 @@ impl GuildActor {
     }
 
     /// Queues a saved playlist's tracks (`!playlist play <name>`): the same
-    /// queue-and-start path as a `!play` result, without the Lavalink lookup.
+    /// queue-and-start path as a `!play` result, without the track lookup.
     /// The identifiers were resolved and stored when the playlist was saved;
     /// the prepare task resolves each one with yt-dlp when it starts.
     async fn do_play_tracks(&mut self, req: PlayTracksRequest) {
@@ -3471,11 +3471,11 @@ impl GuildActor {
         let generation = self.state.next_generation();
         let ytdlp = self.ytdlp.clone();
         let tx = self.tx.clone();
-        let lavalink = self.lavalink.clone();
+        let catalog = self.catalog.clone();
         let cache = self.resolve_cache.clone();
         let preparing_track = track.clone();
         let handle = tokio::spawn(async move {
-            let outcome = prepare_track(&preparing_track, lavalink.as_ref(), &cache, &ytdlp).await;
+            let outcome = prepare_track(&preparing_track, catalog.as_ref(), &cache, &ytdlp).await;
             let _ = tx.send(GuildCommand::Prepared {
                 generation,
                 outcome,
@@ -3633,7 +3633,7 @@ impl GuildActor {
                     FailureDisposition::Requeue => {
                         // Nothing is wrong with the track itself: keep it queued
                         // (one copy, at the front) and stop, so a broken yt-dlp
-                        // or an unreachable Lavalink does not burn through the
+                        // or an broken yt-dlp does not burn through the
                         // tracks behind it.
                         warn!(
                             guild = %self.guild_id,
@@ -4168,19 +4168,19 @@ async fn watch_room(
 ///
 async fn prepare_track(
     track: &QueuedTrack,
-    lavalink: Option<&LavalinkClient>,
+    catalog: Option<&Catalog>,
     cache: &ResolveCache,
     ytdlp: &YtdlpResolver,
 ) -> PreparedOutcome {
     let video_id = match memoized_video_id(cache, track) {
         Some(video_id) => video_id,
         None => {
-            let Some(lavalink) = lavalink else {
+            let Some(catalog) = catalog else {
                 return PreparedOutcome::Failed(StartFailure::SearchUnavailable(
                     "music is not configured on this bot".to_string(),
                 ));
             };
-            match match_decision(match_spotify_track(lavalink, cache, track).await) {
+            match match_decision(match_spotify_track(catalog, cache, track).await) {
                 Ok(video_id) => video_id,
                 Err(failure) => return PreparedOutcome::Failed(failure),
             }
@@ -4212,7 +4212,7 @@ fn is_systemic_start_error(err: &AppError) -> bool {
     }
 }
 
-/// Runs one `!play` lookup off the actor: resolves `query` through Lavalink
+/// Runs one `!play` lookup off the actor: resolves `query` through the catalog
 /// (bounded by [`lookup_timeout`]: a URL gets the longer playlist budget) and
 /// decodes the load result. Spotify tracks come back unmatched
 /// ([`TrackSource::Spotify`]) and are searched lazily when they reach the front
@@ -4222,25 +4222,18 @@ fn is_systemic_start_error(err: &AppError) -> bool {
 /// message.
 ///
 /// Pure I/O with no actor state: the caller spawns it and applies the result
-/// through [`GuildActor::handle_lookup_done`], so a slow Lavalink never blocks
+/// through [`GuildActor::handle_lookup_done`], so a slow lookup never blocks
 /// the guild's actor loop.
 async fn resolve_query(
-    lavalink: &LavalinkClient,
+    catalog: &Catalog,
     query: &str,
     requester: Option<&str>,
 ) -> std::result::Result<LookupTracks, String> {
-    // Resolve the query into tracks (search prefix for non-URLs).
-    let identifier = normalize_identifier(query);
-    let timeout = lookup_timeout(query);
-    let body = match tokio::time::timeout(timeout, lavalink.load_tracks(&identifier)).await {
-        Ok(Ok(body)) => body,
-        Ok(Err(err)) => return Err(format!("Failed to reach the music server: {err}")),
-        Err(_) => {
-            return Err("The music server timed out; please try again in a moment.".to_string());
-        }
-    };
-    let playlist = playlist_name(&body);
-    let decoded = decode_load_result(body)?;
+    let found = tokio::time::timeout(lookup_timeout(query), catalog.load(query))
+        .await
+        .map_err(|_| "The lookup timed out; please try again in a moment.".to_string())??;
+    let playlist = found.playlist;
+    let decoded = found.decoded;
     let skipped_live = decoded.skipped_live;
     let skipped_too_long = decoded.skipped_too_long;
     let tracks = decoded.entries;
@@ -4342,7 +4335,7 @@ fn plural_s(count: usize) -> &'static str {
 const QUEUE_MESSAGE_CHAR_LIMIT: usize = 2000;
 
 /// Escapes markdown syntax characters in untrusted text (track titles and
-/// authors come from Lavalink): bold/italic/strikethrough markers, code and
+/// authors come from YouTube or Spotify): bold/italic/strikethrough markers, code and
 /// spoiler fences, table pipes, quote markers, and link brackets. A stray
 /// `**` would otherwise swallow the rest of the reply's formatting.
 fn escape_markdown(text: &str) -> String {
@@ -4885,7 +4878,7 @@ mod tests {
     }
 
     /// A `Lookup` state for a never-completing lookup task, so the state-level
-    /// lookup bookkeeping can be tested without a live actor or Lavalink.
+    /// lookup bookkeeping can be tested without a live actor or network.
     fn lookup(
         state: &mut GuildState,
         held: Vec<QueuedTrack>,
@@ -5670,46 +5663,13 @@ mod tests {
     #[test]
     fn a_thousand_spotify_entries_queue_without_any_search() {
         // A 1000-entry Spotify playlist decodes to 1000 unmatched entries and
-        // queues all of them. There is no Lavalink client in this test, so a
+        // queues all of them. There is no catalog in this test, so a
         // search at queue time would be impossible: the load path never
         // searches, the entries are matched lazily when they play.
         let count = 1_000;
-        let tracks: Vec<serde_json::Value> = (0..count)
-            .map(|i| {
-                serde_json::json!({
-                    "encoded": format!("enc-sp{i}"),
-                    "info": {
-                        "identifier": format!("sp{i}"),
-                        "isSeekable": true,
-                        "author": "Artist",
-                        "length": 180_000,
-                        "isStream": false,
-                        "position": 0,
-                        "title": format!("Song {i}"),
-                        "uri": "https://example.invalid/track",
-                        "artworkUrl": null,
-                        "isrc": "USRC17607839",
-                        "sourceName": "spotify"
-                    },
-                    "pluginInfo": {},
-                    "userData": null
-                })
-            })
-            .collect();
-        let value = serde_json::json!({
-            "loadType": "playlist",
-            "data": {
-                "info": { "name": "Big Spotify", "selectedTrack": 0 },
-                "tracks": tracks,
-                "pluginInfo": {}
-            }
-        });
-        let result: lavalink_rs::model::track::Track =
-            serde_json::from_value(value).expect("valid Lavalink response");
-        let decoded = decode_load_result(result).expect("decodes");
-        assert_eq!(decoded.entries.len(), count);
+        let entries = (0..count).map(|i| spotify_track(&format!("sp{i}"), &format!("Song {i}")));
         let mut queue = GuildQueue::new();
-        let outcome = queue.push(decoded.entries);
+        let outcome = queue.push(entries);
         assert_eq!(outcome.accepted, count);
         assert_eq!(queue.pending().len(), count);
         assert!(
@@ -5826,7 +5786,7 @@ mod tests {
 
     #[tokio::test]
     async fn prepare_track_downloads_a_youtube_track_without_searching() {
-        // A YouTube track goes straight to the download: with no Lavalink
+        // A YouTube track goes straight to the download: with no catalog
         // client it still produces a media failure (yt-dlp is missing in this
         // test), never a search failure.
         let cache = ResolveCache::new();
@@ -5839,9 +5799,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn prepare_track_matches_a_memoised_spotify_track_without_lavalink() {
+    async fn prepare_track_matches_a_memoised_spotify_track_without_a_catalog() {
         // A Spotify track already in the memo needs no search either: with no
-        // Lavalink client the prepare proceeds straight to the download.
+        // catalog the prepare proceeds straight to the download.
         let cache = ResolveCache::new();
         cache.insert("sp1".to_string(), "cachedVid".to_string());
         let ytdlp = YtdlpResolver::new("/nonexistent/yt-dlp").expect("resolver");
@@ -5854,7 +5814,7 @@ mod tests {
 
     #[tokio::test]
     async fn prepare_track_reports_an_unavailable_search_for_an_unmatched_track() {
-        // A Spotify track that needs a search and has no Lavalink client is a
+        // A Spotify track that needs a search and has no catalog is a
         // systemic failure (the search could not run), not a no-match.
         let cache = ResolveCache::new();
         let ytdlp = YtdlpResolver::new("/nonexistent/yt-dlp").expect("resolver");

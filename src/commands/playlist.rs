@@ -8,7 +8,7 @@
 //!
 //! Playing a playlist (`!playlist play <name>`) sends the stored URL through
 //! the same lookup-and-queue path as `!play <url>` (presence gate →
-//! "Loading playlist…" reply → Lavalink lookup → queue, with Spotify entries
+//! "Loading playlist…" reply → track lookup → queue, with Spotify entries
 //! matched lazily by the prepare task), so edits made on YouTube or Spotify
 //! are picked up on the next play. Saving stores only the URL: nothing is
 //! downloaded up front. The local media cache fills on first play — the first
@@ -412,7 +412,7 @@ fn play_channel_for(
 /// Plays a linked playlist's URL exactly as `!play <url>` would: the caller
 /// must be in a voice channel, a "Loading playlist…" placeholder is posted
 /// and edited in place, and the URL goes through `VoiceSessionManager::play`
-/// (Lavalink lookup → queue, with Spotify entries matched lazily by the
+/// (track lookup → queue, with Spotify entries matched lazily by the
 /// prepare task).
 async fn play_linked(
     ctx: &BotContext,
@@ -434,7 +434,7 @@ async fn play_linked(
         return Ok(());
     };
 
-    // The URL may be a playlist, which Lavalink resolves entry by entry and
+    // The URL may be a playlist, which
     // can take a while: post the loading placeholder up front (same as
     // `!play <url>`) and edit it with the final answer.
     let placeholder = crate::error::fluxer(message.reply(fluxer, "Loading playlist…").await)?;

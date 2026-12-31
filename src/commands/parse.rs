@@ -210,7 +210,7 @@ pub fn split_save_args(rest: &str) -> Option<(String, String)> {
     let rest = rest.trim();
     let (url, name) = rest.split_once(char::is_whitespace)?;
     let name = name.trim();
-    if name.is_empty() || !crate::voice::lavalink::is_url(url) {
+    if name.is_empty() || !crate::voice::youtube::is_url(url) {
         return None;
     }
     Some((url.to_string(), name.to_string()))
@@ -371,7 +371,7 @@ pub const COMMANDS: &[CommandInfo] = &[
         category: Category::Music,
         description: "Play a song or playlist from the music server.",
         usage: "{prefix}play <query or URL>",
-        details: "Searches Lavalink for the query and plays the top YouTube result, or plays \
+        details: "Searches YouTube for the query and plays the top YouTube result, or plays \
                   a YouTube URL directly. Other media sources can be resolved but are not yet \
                   supported by the stream adapter. You must be in a voice channel: the bot \
                   joins your channel if it is not connected, moves there if it is connected \

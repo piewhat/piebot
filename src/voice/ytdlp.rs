@@ -1,6 +1,6 @@
 //! yt-dlp-based media stream resolution.
 //!
-//! Lavalink (with `lavasrc`) resolves searches and playlists into YouTube
+//! Searches and playlists are resolved to YouTube
 //! tracks, but the compressed media is resolved separately with the `yt-dlp`
 //! binary. yt-dlp returns a direct `googlevideo.com` URL for an audio-only
 //! format with a real `Content-Length` and byte-range support. Reqwest fetches
@@ -791,6 +791,48 @@ struct BoundedOutput {
 /// python process and any `deno` it spawned running. On timeout or drop the
 /// whole group receives `SIGKILL`. The private `TMPDIR` holds PyInstaller's
 /// ~85 MB `_MEI*` extraction and is removed after the run, even when killed.
+/// Runs `yt-dlp -J` on `target` (a search or a YouTube URL built by the
+/// caller) and returns the JSON. The error is a short message for chat: stderr
+/// is only logged.
+pub async fn dump_json(
+    path: &Path,
+    target: &str,
+    timeout: Duration,
+) -> std::result::Result<Vec<u8>, String> {
+    let args: Vec<String> = [
+        "--ignore-config",
+        "-q",
+        "--no-warnings",
+        "--js-runtimes",
+        "deno",
+        "--flat-playlist",
+        "--playlist-end",
+        "10000",
+        "--ignore-no-formats-error",
+        "-J",
+        "--",
+        target,
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+    let output = run_bounded(path, &args, timeout)
+        .await
+        .map_err(|err| match err {
+            RunError::Timeout => "the lookup timed out".to_string(),
+            RunError::Io(err) => {
+                warn!("Could not run yt-dlp for a lookup: {err}");
+                "yt-dlp could not be run".to_string()
+            }
+        })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        warn!(%target, stderr = %stderr.trim(), "yt-dlp lookup failed");
+        return Err("yt-dlp could not load that".to_string());
+    }
+    Ok(output.stdout)
+}
+
 async fn run_bounded(
     path: &Path,
     args: &[String],

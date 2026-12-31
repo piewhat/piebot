@@ -27,8 +27,7 @@ Set these in a `.env` file in the repository root:
 | `DATABASE_URL` | PostgreSQL connection string, e.g. `postgres://USER:PASSWORD@HOST/DB` |
 | `GOOGLE_API_KEY` | Google Cloud API key for Custom Search |
 | `GOOGLE_SEARCH_CX` | Programmable Search Engine id |
-| `LAVALINK_URL` | Lavalink v4 base URL, e.g. `http://localhost:2333`. When unset, music commands are disabled. |
-| `LAVALINK_PASSWORD` | Lavalink server password (plain Authorization header) |
+| `SPOTIFY_CLIENT_ID` / `SPOTIFY_CLIENT_SECRET` | Spotify client credentials, needed for Spotify links |
 | `MEDIA_CACHE_DIR` | Media disk cache directory (default `<tmp>/piebot-cache`; the Docker image uses `/var/lib/piebot/media-cache`) |
 | `MEDIA_CACHE_MAX_BYTES` | Media cache size cap in bytes (default 2 GiB; `0` disables the cap) |
 | `MEDIA_CACHE_MAX_AGE_DAYS` | Delete cached tracks older than this many days (default 30; `0` never) |
@@ -52,20 +51,17 @@ Star reactions automatically feed the starboard.
 ## Building
 
 The repository ships a committed `.sqlx` offline query cache, so
-`cargo build` works without a live database (`SQLX_OFFLINE=true`). This music
-adapter adds `lavalink-rs`; run `cargo check` or `cargo build` once to resolve
-and update `Cargo.lock` before using `--locked` builds. Migrations run with
+`cargo build` works without a live database (`SQLX_OFFLINE=true`). Run `cargo build`
+once to update `Cargo.lock` before using `--locked` builds. Migrations run with
 `sqlx-cli` against your `DATABASE_URL`.
 
 ## Music
 
-Music playback uses standard Lavalink v4 configured through
-`LAVALINK_URL`/`LAVALINK_PASSWORD`. Install and enable the official
-[YouTube Source plugin](https://github.com/lavalink-devs/youtube-source) on the
-Lavalink server (with `lavasrc` if you want Spotify links translated to YouTube).
-Lavalink resolves searches and playlists only: Piebot uses `lavalink-rs` for
-typed track resolution, then resolves the direct audio stream URL for the
-YouTube video id with [yt-dlp](https://github.com/yt-dlp/yt-dlp)
+[yt-dlp](https://github.com/yt-dlp/yt-dlp) searches YouTube and reads YouTube
+video and playlist links; other URLs are refused. Spotify track, album and
+playlist links are read from the Spotify Web API, and each track is matched on
+YouTube just before it plays. Piebot then resolves the direct audio stream URL
+for the YouTube video id with yt-dlp
 (`yt-dlp -q --no-warnings --no-playlist --js-runtimes deno -f
 "bestaudio[ext=m4a]/bestaudio" -g https://www.youtube.com/watch?v=<id>`),
 fetches that `googlevideo.com` URL with Reqwest, and decodes it through FFmpeg
@@ -79,12 +75,7 @@ used to solve YouTube's player challenges) must be present in the runtime
 image - the supplied Dockerfile installs all three. Set `YTDLP_PATH` if the
 yt-dlp binary is not `yt-dlp` on `PATH`.
 
-Piebot owns its queue and LiveKit playback lifecycle; it does not create
-Lavalink players or depend on NodeLink's `/v4/loadstream` extension. The current
-stream adapter supports YouTube tracks only. The Lavalink client also opens a
-Lavalink v4 WebSocket connection using the bot's Fluxer user ID; no Lavalink
-player or Discord voice-state integration is used. Other Lavalink sources can be
-resolved, but playback will report that their source is unsupported.
+Piebot owns its queue and LiveKit playback lifecycle.
 
 ### Media disk cache
 

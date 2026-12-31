@@ -221,26 +221,6 @@ async fn run() -> Result<()> {
         instance_root,
     };
 
-    // Lavalink is optional. Its typed client is used for v4 track resolution;
-    // the media stream URL is resolved with yt-dlp, fetched with Reqwest, and
-    // decoded by FFmpeg before the samples are sent to LiveKit.
-    let lavalink_url = std::env::var("LAVALINK_URL")
-        .ok()
-        .or_else(|| std::env::var("NODELINK_URL").ok());
-    let mut lavalink = if let Some(url) = lavalink_url {
-        let password = std::env::var("LAVALINK_PASSWORD")
-            .ok()
-            .or_else(|| std::env::var("NODELINK_PASSWORD").ok())
-            .unwrap_or_default();
-        if password.is_empty() {
-            warn!("LAVALINK_PASSWORD is empty; Lavalink requests may be rejected.");
-        }
-        Some(crate::voice::lavalink::LavalinkClient::new(url, password, u64::from(user_id)).await?)
-    } else {
-        info!("LAVALINK_URL is not set; music playback is disabled.");
-        None
-    };
-
     // Voice transport override: when set, the bot connects to the operator's
     // LiveKit server (LIVEKIT_URL) instead of the endpoint from the Fluxer
     // voice grant; with API credentials it mints its own join tokens.
@@ -252,27 +232,22 @@ async fn run() -> Result<()> {
     // with a warning instead of preventing the bot from booting.
     let ytdlp = ytdlp::YtdlpResolver::from_env()
         .map_err(|err| err.raise(AppError::config("Failed to initialize the yt-dlp resolver")))?;
-    if lavalink.is_some() {
-        let path = ytdlp.path();
-        if yt_dlp_usable(path).await {
-            info!(
-                ytdlp = %path.display(),
-                "Music media will be resolved with yt-dlp"
-            );
-            // Probe first, then update, then re-probe: the binary is known
-            // good before the updater touches it, and a replacement that does
-            // not answer `--version` disables music instead of failing every
-            // resolve later.
-            if !update_ytdlp(path).await {
-                lavalink = None;
-            }
-        } else {
-            warn!(
-                ytdlp = %path.display(),
-                "yt-dlp is not usable; music playback is disabled."
-            );
-            lavalink = None;
-        }
+    // Music needs a working yt-dlp. Probe first, then update, then re-probe:
+    // the binary is known good before the updater touches it.
+    let path = ytdlp.path();
+    let usable = yt_dlp_usable(path).await && update_ytdlp(path).await;
+    let catalog = usable.then(|| {
+        info!(ytdlp = %path.display(), "Music is enabled");
+        crate::voice::youtube::Catalog::new(
+            path.to_path_buf(),
+            crate::voice::spotify::SpotifyClient::from_env(),
+        )
+    });
+    if catalog.is_none() {
+        warn!(
+            ytdlp = %path.display(),
+            "yt-dlp is not usable; music playback is disabled."
+        );
     }
 
     let livekit_config = crate::voice::livekit_connect::LiveKitConnectConfig::from_env()
@@ -285,7 +260,7 @@ async fn run() -> Result<()> {
         );
     }
 
-    let services = Services::new(db, lavalink, ytdlp, livekit_config);
+    let services = Services::new(db, catalog, ytdlp, livekit_config);
     let ctx = Arc::new(BotContext::new(config, services));
 
     let handler = commands::Handler {
