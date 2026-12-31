@@ -470,9 +470,6 @@ pub struct VoiceSessionManager {
     resolve_cache: ResolveCache,
     /// Resolves direct media stream URLs with yt-dlp.
     ytdlp: YtdlpResolver,
-    /// Bounds the concurrent background prefetches of linked playlists (see
-    /// [`crate::voice::prefetch`]).
-    prefetch_semaphore: Arc<tokio::sync::Semaphore>,
     /// How to pick the LiveKit endpoint/credential.
     livekit: LiveKitConnectConfig,
 }
@@ -497,27 +494,8 @@ impl VoiceSessionManager {
             lavalink,
             resolve_cache: ResolveCache::new(),
             ytdlp,
-            prefetch_semaphore: crate::voice::prefetch::new_semaphore(),
             livekit,
         }
-    }
-
-    /// Starts the bounded background download of a linked playlist's tracks
-    /// into the media cache (`!playlist save <playlist-url> <name>`). A no-op when
-    /// music is not configured (there is no Lavalink to resolve the URL).
-    /// The task shares the Spotify-match memo with playback, so a track
-    /// matched here needs no search when it is played.
-    pub fn prefetch_linked_playlist(&self, url: String) {
-        let Some(lavalink) = self.lavalink.clone() else {
-            return;
-        };
-        crate::voice::prefetch::spawn_prefetch(
-            lavalink,
-            self.resolve_cache.clone(),
-            self.ytdlp.clone(),
-            Arc::clone(&self.prefetch_semaphore),
-            url,
-        );
     }
 
     /// Captures the gateway context from any event handler. The supervisor

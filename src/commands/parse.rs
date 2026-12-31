@@ -475,8 +475,8 @@ pub const COMMANDS: &[CommandInfo] = &[
                   playlist URL as your own playlist called `name`. Only the URL is stored: \
                   playing it resolves the URL then, exactly like `{prefix}play <url>`, so edits \
                   you make to the playlist on YouTube or Spotify are picked up on the next \
-                  play. Saving also starts downloading its tracks into the local cache in the \
-                  background, so they play without re-downloading.\n\
+                  play. Nothing is downloaded when you save: each track is downloaded and \
+                  cached the first time it is played.\n\
                   Saving over an existing name replaces it.\n\
                   `{prefix}playlist play <name>` — queues every track that the saved playlist \
                   currently holds and starts playback when nothing is playing.\n\

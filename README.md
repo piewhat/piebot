@@ -112,9 +112,9 @@ needed.
   place by a same-filesystem `rename` (atomic), and a cross-filesystem
   fallback copies to a `.part` staging name first. A cached file is never
   deleted when a track finishes or is skipped.
-- Playlist prefetch is not implemented: a saved playlist's tracks are cached
-  as they are played. The first play of each track downloads (and caches) it,
-  and every later play is a cache hit.
+- Saved playlists download nothing up front: `!playlist save` stores only the
+  URL, and the playlist's tracks are cached as they are played. The first play
+  of each track downloads (and caches) it, and every later play is a cache hit.
 
 ## Voice
 

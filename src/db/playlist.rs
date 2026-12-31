@@ -30,8 +30,8 @@ use super::database_error;
 use crate::error::Result;
 
 /// The most tracks kept in one legacy snapshot playlist. Linked playlists
-/// hold no track rows; the media cache prefetch is bounded separately (see
-/// [`crate::voice::prefetch::MAX_PREFETCH_TRACKS`]).
+/// hold no track rows: only the URL is stored, and the tracks are resolved on
+/// each play.
 pub const MAX_TRACKS_PER_PLAYLIST: usize = 1000;
 
 /// The most saved playlists one user may own in a guild.

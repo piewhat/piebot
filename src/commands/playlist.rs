@@ -10,10 +10,10 @@
 //! the same lookup-and-queue path as `!play <url>` (presence gate →
 //! "Loading playlist…" reply → Lavalink lookup → queue, with Spotify entries
 //! matched lazily by the prepare task), so edits made on YouTube or Spotify
-//! are picked up on the next play. Saving also starts a bounded background
-//! download of the playlist's tracks into the local media cache
-//! ([`crate::voice::prefetch`]), so a play is mostly a cache hit; the save
-//! reply does not wait for it.
+//! are picked up on the next play. Saving stores only the URL: nothing is
+//! downloaded up front. The local media cache fills on first play — the first
+//! time a track is played it downloads and is cached, and later plays are
+//! cache hits.
 //!
 //! Saving over an existing name **overwrites** it (keeps the playlist row and
 //! its creation time): re-saving a URL under the same name is the natural way
@@ -266,32 +266,24 @@ async fn handle_save(
     )
     .await?;
 
-    let reply = match outcome {
+    Ok(match outcome {
         playlist_db::SaveOutcome::Created => {
-            format!("Saved `{name}`: <{raw_url}>.")
+            format!(
+                "Saved playlist `{name}` (linked to <{raw_url}>). Play it with `{prefix}playlist play {name}`."
+            )
         }
         playlist_db::SaveOutcome::Overwritten => {
-            format!("Replaced `{name}` with <{raw_url}>.")
+            format!(
+                "Replaced playlist `{name}` with <{raw_url}>. Play it with `{prefix}playlist play {name}`."
+            )
         }
         playlist_db::SaveOutcome::LimitReached => {
-            return Ok(format!(
+            format!(
                 "You already have {MAX_PLAYLISTS_PER_USER} playlists in this server, the maximum. \
                  Delete one with `{prefix}playlist delete <name>` first."
-            ));
+            )
         }
-    };
-
-    // Cache the playlist's tracks in the background: the save reply does not
-    // wait for the lookup or the downloads. A later `!playlist play` still
-    // resolves the URL fresh, so the cache only spares the downloads.
-    ctx.services
-        .voice
-        .prefetch_linked_playlist(raw_url.to_string());
-
-    Ok(format!(
-        "{reply} Its tracks are being downloaded to the cache in the background, so \
-         `{prefix}playlist play {name}` plays them without re-downloading."
-    ))
+    })
 }
 
 async fn handle_play(
