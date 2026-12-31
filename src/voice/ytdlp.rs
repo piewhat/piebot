@@ -48,6 +48,10 @@ use tracing::{info, warn};
 
 use crate::error::{AppError, Result};
 
+use super::cache::env_u64;
+
+pub use super::cache::{MediaCache, evict_media_cache};
+
 /// Whether a media failure is about the track or about the media path.
 ///
 /// The distinction decides what the voice session does when a prepare fails:
@@ -102,6 +106,13 @@ pub enum MediaError {
     /// The media download ended before its announced length.
     #[error("The media download was truncated before the track was complete.")]
     DownloadTruncated,
+    /// The media download grew past the configured byte backstop
+    /// (`MEDIA_MAX_DOWNLOAD_BYTES`).
+    #[error("The media download exceeded the {mib} MiB download limit.")]
+    DownloadTooLarge {
+        /// The backstop that was crossed, in MiB.
+        mib: u64,
+    },
     /// A temp file for the download could not be created, written, or flushed.
     #[error("{0}")]
     TempFile(TempFileError),
@@ -169,9 +180,16 @@ impl MediaError {
             // yt-dlp resolving it to nothing usable. The session bounds a run
             // of these with `MAX_CONSECUTIVE_START_FAILURES`, so a genuinely
             // broken yt-dlp cannot drain the whole queue either.
-            Self::YtdlpExit { .. } | Self::UrlInvalid { .. } | Self::ResolveFailed(_) => {
-                FailureKind::Track
-            }
+            //
+            // A download that crossed the byte backstop is also about the
+            // track: the backstop is generous (2 GiB by default, far beyond
+            // any track the session's duration gate admits), so a body that
+            // big is a pathological or deliberately huge track, and dropping
+            // it lets the queue move on instead of stalling on it forever.
+            Self::YtdlpExit { .. }
+            | Self::UrlInvalid { .. }
+            | Self::ResolveFailed(_)
+            | Self::DownloadTooLarge { .. } => FailureKind::Track,
             // Everything else is about the media path (the binary, the
             // network, the disk): the track may well play once that is fixed.
             Self::YtdlpNotStarted
@@ -242,290 +260,19 @@ const MEDIA_FILE_PREFIX: &str = "piebot-media-";
 const MEDIA_FILE_SUFFIX: &str = ".bin";
 /// Media files older than this are swept at startup. A live download is
 /// removed by its [`MediaFile`] when decoding ends, and one fetch is bounded
-/// far below an hour (200 MiB cap, 30 s read timeout), so an hour-old file can
-/// only be a leftover from a process that died without running its destructors
-/// (SIGKILL, OOM).
+/// well below an hour (a generous [`MEDIA_MAX_DOWNLOAD_BYTES`] byte backstop
+/// and a 30 s read timeout), so an hour-old file can only be a leftover from a
+/// process that died without running its destructors (SIGKILL, OOM).
 const STALE_MEDIA_AGE: Duration = Duration::from_secs(60 * 60);
 /// Parent directory for the per-invocation yt-dlp `TMPDIR`s.
 const YTDLP_TMP_DIR_NAME: &str = "piebot-ytdlp";
-
-/// Environment variable overriding the media cache directory. The cache is a
-/// content cache keyed by YouTube video id: a finished download is moved here
-/// and later prepares of the same track reuse it without running yt-dlp or
-/// fetching the stream again (so replaying a saved playlist is free).
-const MEDIA_CACHE_DIR_ENV: &str = "MEDIA_CACHE_DIR";
-/// Default cache directory: a sibling of [`MEDIA_DIR_NAME`] in the temp
-/// directory. Deliberately inside its own `piebot-cache` directory so
-/// [`sweep_stale_media_files`] only ever touches `piebot-media-*` temp files.
-const DEFAULT_MEDIA_CACHE_DIR_NAME: &str = "piebot-cache";
-/// Environment variable capping the total size of cached media files.
-const MEDIA_CACHE_MAX_BYTES_ENV: &str = "MEDIA_CACHE_MAX_BYTES";
-/// Default cache size cap: 2 GiB. `0` disables the size-based eviction.
-const DEFAULT_MEDIA_CACHE_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
-/// Environment variable setting how many days a cached track is kept.
-const MEDIA_CACHE_MAX_AGE_DAYS_ENV: &str = "MEDIA_CACHE_MAX_AGE_DAYS";
-/// Default cache age limit: 30 days. `0` disables the age-based eviction.
-const DEFAULT_MEDIA_CACHE_MAX_AGE_DAYS: u64 = 30;
-/// Suffix of a cached media file: `<cache_dir>/<video_id>.media`. The video
-/// id is validated as `[A-Za-z0-9_-]{1,64}`, so the name is a safe file name
-/// on every platform; there is no `.m4a` extension because FFmpeg probes the
-/// container from the content itself.
-const MEDIA_CACHE_FILE_SUFFIX: &str = ".media";
-/// Suffix of a staging copy made inside the cache directory when a `rename`
-/// out of the temp directory fails (a different filesystem: `EXDEV`). The
-/// final `.media` name only ever appears via a same-directory `rename`, so an
-/// existing `.media` file is always complete.
-const MEDIA_CACHE_STAGING_SUFFIX: &str = ".part";
-/// A cached file modified this recently is never evicted: a prepare may be
-/// about to hand the file to FFmpeg (or the file was just inserted).
-const MEDIA_CACHE_EVICTION_GRACE: Duration = Duration::from_secs(5 * 60);
-/// A staging (`.part`) copy older than this is a leftover from a process that
-/// died mid-copy and is swept by [`evict_cache_in`].
-const STALE_CACHE_STAGING_AGE: Duration = STALE_MEDIA_AGE;
-
-/// Configuration for the on-disk media cache (see [`MediaCache`]).
-///
-/// Read from the environment in [`MediaCache::from_env`], following the
-/// `YTDLP_PATH` style: an unset, empty, or unparseable value falls back to
-/// the default with a warning. The cache is keyed by YouTube video id, so the
-/// stored `saved_playlist_tracks.identifier` is already the key and no
-/// database change is needed.
-#[derive(Debug, Clone)]
-pub struct MediaCache {
-    /// Directory holding `<video_id>.media` files.
-    dir: PathBuf,
-    /// Total size cap in bytes (`0` = no size-based eviction).
-    max_bytes: u64,
-    /// Age limit for cached files (`0` = no age-based eviction).
-    max_age: Duration,
-}
-
-impl Default for MediaCache {
-    /// The default cache configuration: `<temp_dir>/piebot-cache` with a
-    /// [`DEFAULT_MEDIA_CACHE_MAX_BYTES`] cap and a
-    /// [`DEFAULT_MEDIA_CACHE_MAX_AGE_DAYS`] age limit.
-    fn default() -> Self {
-        Self {
-            dir: std::env::temp_dir().join(DEFAULT_MEDIA_CACHE_DIR_NAME),
-            max_bytes: DEFAULT_MEDIA_CACHE_MAX_BYTES,
-            max_age: Duration::from_secs(DEFAULT_MEDIA_CACHE_MAX_AGE_DAYS * 24 * 60 * 60),
-        }
-    }
-}
-
-impl MediaCache {
-    /// Builds the cache configuration from the environment.
-    #[must_use]
-    pub fn from_env() -> Self {
-        let dir = std::env::var(MEDIA_CACHE_DIR_ENV)
-            .ok()
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| std::env::temp_dir().join(DEFAULT_MEDIA_CACHE_DIR_NAME));
-        let max_bytes = env_u64(MEDIA_CACHE_MAX_BYTES_ENV).unwrap_or(DEFAULT_MEDIA_CACHE_MAX_BYTES);
-        let max_age_days =
-            env_u64(MEDIA_CACHE_MAX_AGE_DAYS_ENV).unwrap_or(DEFAULT_MEDIA_CACHE_MAX_AGE_DAYS);
-        Self {
-            dir,
-            max_bytes,
-            max_age: Duration::from_secs(max_age_days.saturating_mul(24 * 60 * 60)),
-        }
-    }
-
-    /// The cache path for a video id, or `None` when the id is not a valid
-    /// YouTube video id (it could not have been fetched either).
-    fn path_for(&self, video_id: &str) -> Option<PathBuf> {
-        is_valid_video_id(video_id).then(|| {
-            self.dir
-                .join(format!("{video_id}{MEDIA_CACHE_FILE_SUFFIX}"))
-        })
-    }
-
-    /// Looks up a complete cached file for `video_id`. A hit also refreshes
-    /// the file's mtime so eviction's least-recently-used ordering reflects
-    /// the last play. Missing, empty, or non-file entries are misses.
-    fn probe(&self, video_id: &str) -> Option<PathBuf> {
-        let path = self.path_for(video_id)?;
-        let metadata = std::fs::metadata(&path).ok()?;
-        if !metadata.is_file() || metadata.len() == 0 {
-            return None;
-        }
-        // Best effort: opening read-write and setting the mtime to now works
-        // for the file's owner (we created it).
-        if let Ok(file) = std::fs::OpenOptions::new().write(true).open(&path) {
-            let _ = file.set_modified(SystemTime::now());
-        }
-        Some(path)
-    }
-
-    /// Inserts a finished download at `dest` from the temp file `temp`.
-    ///
-    /// The common case is a `rename` (same filesystem, atomic, and the final
-    /// name never exists half-written). When `temp` and the cache are on
-    /// different filesystems (`EXDEV`) the file is copied to a staging name
-    /// inside the cache directory and `rename`d into place, so a `.media`
-    /// file still only ever appears complete. An existing non-empty `dest` is
-    /// left alone (another download won the race). Returns whether `dest`
-    /// holds a valid cached file afterwards.
-    fn insert(&self, temp: &Path, dest: &Path) -> bool {
-        if self.probe_path_is_complete(dest) {
-            // Another download already cached this track; the caller's temp
-            // file stays a temp file and is removed when its handle drops.
-            return false;
-        }
-        if std::fs::create_dir_all(&self.dir).is_err() {
-            warn!(dir = %self.dir.display(), "Failed to create the media cache directory");
-            return false;
-        }
-        if std::fs::rename(temp, dest).is_err() {
-            // Most likely `EXDEV` (the temp dir and the cache dir are on
-            // different filesystems): copy to a staging name inside the
-            // cache dir, then `rename` into place, so the `.media` name only
-            // ever appears complete.
-            let staging = dest.with_file_name(format!(
-                "{}.{}{}",
-                dest.file_name()
-                    .and_then(|name| name.to_str())
-                    .unwrap_or("staging"),
-                std::process::id(),
-                MEDIA_CACHE_STAGING_SUFFIX
-            ));
-            let moved =
-                std::fs::copy(temp, &staging).is_ok() && std::fs::rename(&staging, dest).is_ok();
-            if !moved {
-                let _ = std::fs::remove_file(&staging);
-                warn!(
-                    path = %dest.display(),
-                    "Failed to move the downloaded media into the cache; keeping the temp file"
-                );
-                return false;
-            }
-            // The copy left the temp file behind; remove it now that the
-            // cache holds a complete copy.
-            let _ = std::fs::remove_file(temp);
-        }
-        true
-    }
-
-    /// Whether `path` already holds a complete cached file.
-    fn probe_path_is_complete(&self, path: &Path) -> bool {
-        std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
-    }
-
-    /// Runs eviction against the wall clock. Returns the number of files
-    /// removed.
-    pub fn evict(&self) -> usize {
-        evict_cache_in(&self.dir, self.max_bytes, self.max_age, SystemTime::now())
-    }
-}
-
-/// Parses a non-negative integer environment variable, warning on a value
-/// that does not parse and returning `None` (the caller uses its default).
-fn env_u64(name: &str) -> Option<u64> {
-    let raw = std::env::var(name).ok()?;
-    let raw = raw.trim();
-    if raw.is_empty() {
-        return None;
-    }
-    match raw.parse::<u64>() {
-        Ok(value) => Some(value),
-        Err(_) => {
-            warn!(
-                var = name,
-                value = raw,
-                "Ignoring an invalid media cache setting; using the default"
-            );
-            None
-        }
-    }
-}
-
-/// Evicts cached media from `dir` at time `now`: files older than `max_age`
-/// are removed, then while the total size exceeds `max_bytes` the
-/// oldest-by-mtime files are removed (an LRU-ish order, kept current because
-/// a cache hit refreshes the mtime). Files modified within
-/// [`MEDIA_CACHE_EVICTION_GRACE`] are never evicted (a live prepare may be
-/// about to open one, or it was just inserted). Stale `.part` staging copies
-/// older than [`STALE_CACHE_STAGING_AGE`] are cleaned up too but do not count
-/// toward the size total. A `max_age` of zero, a `max_bytes` of zero, or a
-/// missing directory makes the corresponding pass a no-op; unreadable entries
-/// are skipped. Returns the number of files removed.
-fn evict_cache_in(dir: &Path, max_bytes: u64, max_age: Duration, now: SystemTime) -> usize {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return 0;
-    };
-    struct Entry {
-        path: PathBuf,
-        len: u64,
-        modified: SystemTime,
-    }
-    let mut files: Vec<Entry> = Vec::new();
-    let mut removed = 0;
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            continue;
-        };
-        let Ok(metadata) = entry.metadata() else {
-            continue;
-        };
-        if !metadata.is_file() {
-            continue;
-        }
-        let Ok(modified) = metadata.modified() else {
-            continue;
-        };
-        let age = now.duration_since(modified).unwrap_or(Duration::ZERO);
-        if name.ends_with(MEDIA_CACHE_STAGING_SUFFIX) {
-            if age > STALE_CACHE_STAGING_AGE && std::fs::remove_file(entry.path()).is_ok() {
-                removed += 1;
-            }
-            continue;
-        }
-        if !name.ends_with(MEDIA_CACHE_FILE_SUFFIX) {
-            continue;
-        }
-        if max_age > Duration::ZERO
-            && age > max_age
-            && age > MEDIA_CACHE_EVICTION_GRACE
-            && std::fs::remove_file(entry.path()).is_ok()
-        {
-            removed += 1;
-            continue;
-        }
-        files.push(Entry {
-            path: entry.path(),
-            len: metadata.len(),
-            modified,
-        });
-    }
-    // Size pass: oldest first, skipping files still inside the grace window.
-    let mut total: u64 = files.iter().map(|entry| entry.len).sum();
-    if max_bytes > 0 && total > max_bytes {
-        files.sort_by_key(|entry| entry.modified);
-        for entry in &files {
-            if total <= max_bytes {
-                break;
-            }
-            let age = now.duration_since(entry.modified).unwrap_or(Duration::ZERO);
-            if age < MEDIA_CACHE_EVICTION_GRACE {
-                continue;
-            }
-            if std::fs::remove_file(&entry.path).is_ok() {
-                total = total.saturating_sub(entry.len);
-                removed += 1;
-            }
-        }
-    }
-    removed
-}
-
-/// Evicts the media cache configured by the environment (startup eviction
-/// from `main`). Returns the number of files removed.
-pub fn evict_media_cache() -> usize {
-    MediaCache::from_env().evict()
-}
+/// Environment variable capping how many bytes one media download may write.
+const MEDIA_MAX_DOWNLOAD_BYTES_ENV: &str = "MEDIA_MAX_DOWNLOAD_BYTES";
+/// Default byte backstop for a single media download: 2 GiB. This is not a
+/// duration limit — the session's duration gate decides what is too long
+/// (at 128 kbps audio 2 GiB is roughly 37 hours) — but a sanity bound so a
+/// pathological response can never fill the disk.
+const DEFAULT_MEDIA_MAX_DOWNLOAD_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 /// Literal yt-dlp arguments used for every resolution. `--ignore-config`
 /// stops a user/global yt-dlp config from changing behaviour; `--js-runtimes
@@ -559,19 +306,27 @@ pub struct YtdlpResolver {
     /// The on-disk media cache (`MEDIA_CACHE_DIR` / `MEDIA_CACHE_MAX_BYTES` /
     /// `MEDIA_CACHE_MAX_AGE_DAYS`).
     cache: MediaCache,
+    /// Byte backstop for one media download (`MEDIA_MAX_DOWNLOAD_BYTES`; `0`
+    /// disables it).
+    max_download_bytes: u64,
 }
 
 impl YtdlpResolver {
     /// Builds a resolver from the environment: `YTDLP_PATH` when set and
     /// non-empty, otherwise `yt-dlp` from `PATH`. The media cache is
     /// configured from `MEDIA_CACHE_DIR`, `MEDIA_CACHE_MAX_BYTES`, and
-    /// `MEDIA_CACHE_MAX_AGE_DAYS` (see [`MediaCache::from_env`]).
+    /// `MEDIA_CACHE_MAX_AGE_DAYS` (see [`MediaCache::from_env`]); the download
+    /// backstop comes from `MEDIA_MAX_DOWNLOAD_BYTES`.
     pub fn from_env() -> Result<Self> {
         let path = std::env::var(YTDLP_PATH_ENV)
             .ok()
             .filter(|value| !value.trim().is_empty())
             .unwrap_or_else(|| DEFAULT_YTDLP_PATH.to_string());
-        Ok(Self::new(path)?.with_cache(MediaCache::from_env()))
+        let max_download_bytes =
+            env_u64(MEDIA_MAX_DOWNLOAD_BYTES_ENV).unwrap_or(DEFAULT_MEDIA_MAX_DOWNLOAD_BYTES);
+        Ok(Self::new(path)?
+            .with_cache(MediaCache::from_env())
+            .with_max_download_bytes(max_download_bytes))
     }
 
     /// Replaces the cache configuration (used by [`Self::from_env`] and by
@@ -580,6 +335,21 @@ impl YtdlpResolver {
     pub fn with_cache(mut self, cache: MediaCache) -> Self {
         self.cache = cache;
         self
+    }
+
+    /// Replaces the per-download byte backstop (`0` disables it).
+    #[must_use]
+    pub fn with_max_download_bytes(mut self, max_bytes: u64) -> Self {
+        self.max_download_bytes = max_bytes;
+        self
+    }
+
+    /// The on-disk media cache, so the voice session can pin the media file of
+    /// the track it is playing (and unpin it or invalidate it when the track
+    /// ends or FFmpeg fails on a cached file).
+    #[must_use]
+    pub fn cache(&self) -> &MediaCache {
+        &self.cache
     }
 
     /// Builds a resolver for a specific yt-dlp binary with the default
@@ -599,6 +369,7 @@ impl YtdlpResolver {
             path: path.into(),
             client,
             cache: MediaCache::default(),
+            max_download_bytes: DEFAULT_MEDIA_MAX_DOWNLOAD_BYTES,
         })
     }
 
@@ -698,6 +469,23 @@ impl YtdlpResolver {
         }
 
         let expected_len = expected_body_len(status, response.headers(), response.content_length());
+        if expected_len
+            .is_some_and(|total| exceeds_download_limit(0, total, self.max_download_bytes))
+        {
+            // Fail before writing anything when the announced length already
+            // crosses the backstop (an honest server announcing a huge body).
+            warn!(
+                video_id = %video_id,
+                expected = ?expected_len,
+                max_bytes = self.max_download_bytes,
+                "The announced media length crosses the byte backstop; not downloading"
+            );
+            return Err(exn::Exn::new(AppError::Media(
+                MediaError::DownloadTooLarge {
+                    mib: limit_mib(self.max_download_bytes),
+                },
+            )));
+        }
 
         let (media, mut handle) = MediaFile::create(video_id).await?;
         let mut body = response;
@@ -718,6 +506,20 @@ impl YtdlpResolver {
                     return Err(exn::Exn::new(AppError::Media(MediaError::DownloadFailed)));
                 }
             };
+            if exceeds_download_limit(written, chunk.len() as u64, self.max_download_bytes) {
+                // Dropping `media` below deletes the partial temp file.
+                warn!(
+                    video_id = %video_id,
+                    written,
+                    max_bytes = self.max_download_bytes,
+                    "The media download crossed the byte backstop; discarding the partial file"
+                );
+                return Err(exn::Exn::new(AppError::Media(
+                    MediaError::DownloadTooLarge {
+                        mib: limit_mib(self.max_download_bytes),
+                    },
+                )));
+            }
             written += chunk.len() as u64;
             handle.write_all(&chunk).await.map_err(|err| {
                 warn!(video_id = %video_id, written, error = %err, "Failed to write the media temp file");
@@ -1533,7 +1335,19 @@ fn has_n_param(url: &Url) -> bool {
 /// base64url characters; the check is slightly permissive (up to 64 chars)
 /// but rejects whitespace, `&`, `?`, `/`, and anything else that would let a
 /// value change the meaning of the watch URL it is placed into.
-fn is_valid_video_id(video_id: &str) -> bool {
+/// Whether writing `chunk_len` more bytes on top of `written` would cross
+/// `max_bytes` (`0` disables the backstop). Checked before the write so the
+/// temp file never grows past the cap.
+pub(crate) fn exceeds_download_limit(written: u64, chunk_len: u64, max_bytes: u64) -> bool {
+    max_bytes > 0 && written.saturating_add(chunk_len) > max_bytes
+}
+
+/// A byte limit rounded up to whole MiB for a user-facing message.
+fn limit_mib(max_bytes: u64) -> u64 {
+    max_bytes.saturating_add(1024 * 1024 - 1) / (1024 * 1024)
+}
+
+pub(crate) fn is_valid_video_id(video_id: &str) -> bool {
     !video_id.is_empty()
         && video_id.len() <= 64
         && video_id
@@ -1638,13 +1452,13 @@ fn tail(text: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        MEDIA_CACHE_FILE_SUFFIX, MEDIA_CACHE_STAGING_SUFFIX, MEDIA_FILE_PREFIX, MEDIA_FILE_SUFFIX,
-        MediaCache, MediaFile, RedirectDecision, STREAM_ATTEMPTS, STREAM_RETRY_BASE,
-        YTDLP_BASE_ARGS, YTDLP_UPDATE_ARGS, classify_update_output, content_range_total,
-        describe_error, evict_cache_in, exit_code_label, expected_body_len, extractor_failure,
-        has_n_param, is_retryable_status, is_success_status, is_truncated_download,
-        is_valid_video_id, known_length, parse_stream_url, redirect_decision, resolve_args,
-        retry_delay, sweep_stale_media_files_in, tail, unique_media_path, validate_stream_url,
+        FailureKind, MEDIA_FILE_PREFIX, MEDIA_FILE_SUFFIX, MediaError, MediaFile, RedirectDecision,
+        STREAM_ATTEMPTS, STREAM_RETRY_BASE, YTDLP_BASE_ARGS, YTDLP_UPDATE_ARGS,
+        classify_update_output, content_range_total, describe_error, exceeds_download_limit,
+        exit_code_label, expected_body_len, extractor_failure, has_n_param, is_retryable_status,
+        is_success_status, is_truncated_download, is_valid_video_id, known_length, limit_mib,
+        parse_stream_url, redirect_decision, resolve_args, retry_delay, sweep_stale_media_files_in,
+        tail, unique_media_path, validate_stream_url,
     };
     use reqwest::{StatusCode, Url, header::HeaderMap, header::HeaderValue};
 
@@ -2060,6 +1874,34 @@ mod tests {
     }
 
     #[test]
+    fn the_download_backstop_triggers_only_past_the_limit_and_never_at_zero() {
+        let mib = 1024 * 1024;
+        let limit = 2 * 1024 * mib;
+        // Below, at, and one byte past the limit.
+        assert!(!exceeds_download_limit(0, 1, limit));
+        assert!(!exceeds_download_limit(limit, 0, limit));
+        assert!(!exceeds_download_limit(limit - 1, 1, limit));
+        assert!(exceeds_download_limit(limit, 1, limit));
+        // A `0` limit disables the backstop entirely.
+        assert!(!exceeds_download_limit(u64::MAX - 1, 10, 0));
+        // A saturated add never wraps to a false negative.
+        assert!(exceeds_download_limit(u64::MAX - 1, 10, limit));
+        assert_eq!(limit_mib(limit), 2048);
+        assert_eq!(limit_mib(1), 1);
+        assert_eq!(limit_mib(1024 * 1024 + 1), 2);
+    }
+
+    #[test]
+    fn a_too_large_download_is_a_track_level_failure() {
+        let err = MediaError::DownloadTooLarge { mib: 2048 };
+        assert_eq!(err.kind(), FailureKind::Track);
+        assert_eq!(
+            err.to_string(),
+            "The media download exceeded the 2048 MiB download limit."
+        );
+    }
+
+    #[test]
     fn a_cached_media_file_survives_drop_and_a_temp_file_does_not() {
         let dir = std::env::temp_dir().join(format!(
             "piebot-cached-media-test-{}-{}",
@@ -2067,7 +1909,10 @@ mod tests {
             super::MEDIA_FILE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         std::fs::create_dir_all(&dir).expect("test dir");
-        let cached_path = dir.join(format!("dQw4w9WgXcQ{MEDIA_CACHE_FILE_SUFFIX}"));
+        let cached_path = dir.join(format!(
+            "dQw4w9WgXcQ{}",
+            super::super::cache::MEDIA_CACHE_FILE_SUFFIX
+        ));
         let temp_path = dir.join("temp.bin");
         std::fs::write(&cached_path, b"cached audio").expect("cached file");
         std::fs::write(&temp_path, b"temp audio").expect("temp file");
@@ -2085,177 +1930,6 @@ mod tests {
         drop(disarmed);
         assert!(cached_path.exists(), "an armed-off handle deletes nothing");
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn cache_paths_are_validated_and_use_a_safe_name() {
-        let cache = MediaCache {
-            dir: std::env::temp_dir().join("piebot-cache-path-test"),
-            ..MediaCache::default()
-        };
-        let path = cache.path_for("dQw4w9WgXcQ").expect("a valid id");
-        assert_eq!(
-            path.file_name().and_then(|n| n.to_str()),
-            Some("dQw4w9WgXcQ.media")
-        );
-        assert_eq!(path.parent(), Some(cache.dir.as_path()));
-        // Only a valid YouTube video id maps to a cache path: an invalid id
-        // is never used as a file name (it could not have been downloaded
-        // either).
-        assert!(cache.path_for("").is_none());
-        assert!(cache.path_for("../../evil").is_none());
-        assert!(cache.path_for("a/b").is_none());
-        assert!(cache.path_for(&"x".repeat(65)).is_none());
-        // The cache lives in its own directory, never `piebot-media`, so the
-        // temp-file sweep cannot touch it.
-        assert_ne!(
-            cache.dir.file_name().and_then(|n| n.to_str()),
-            Some(super::MEDIA_DIR_NAME)
-        );
-    }
-
-    #[test]
-    fn a_cache_hit_requires_a_non_empty_file() {
-        let dir = std::env::temp_dir().join(format!(
-            "piebot-cache-hit-test-{}-{}",
-            std::process::id(),
-            super::MEDIA_FILE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&dir).expect("test dir");
-        let cache = MediaCache {
-            dir: dir.clone(),
-            ..MediaCache::default()
-        };
-        // No file yet: a miss, and `probe` does not create anything.
-        assert!(cache.probe("dQw4w9WgXcQ").is_none());
-        // An empty file is not a usable track: a miss.
-        let path = cache.path_for("dQw4w9WgXcQ").expect("valid id");
-        std::fs::write(&path, b"").expect("empty file");
-        assert!(cache.probe("dQw4w9WgXcQ").is_none());
-        // A non-empty file is a hit, and probing refreshes its mtime.
-        std::fs::write(&path, b"audio").expect("cached file");
-        assert_eq!(cache.probe("dQw4w9WgXcQ"), Some(path.clone()));
-        assert!(path.exists(), "probing never removes the cached file");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn cache_insert_moves_a_temp_file_into_place() {
-        let dir = std::env::temp_dir().join(format!(
-            "piebot-cache-insert-test-{}-{}",
-            std::process::id(),
-            super::MEDIA_FILE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        let cache = MediaCache {
-            dir: dir.join("cache"),
-            ..MediaCache::default()
-        };
-        std::fs::create_dir_all(&cache.dir).expect("cache dir");
-        let temp = dir.join("temp.bin");
-        std::fs::write(&temp, b"downloaded audio").expect("temp file");
-        let dest = cache.path_for("dQw4w9WgXcQ").expect("valid id");
-
-        assert!(cache.insert(&temp, &dest));
-        assert!(dest.exists(), "the file is now in the cache");
-        assert!(!temp.exists(), "the temp file moved away");
-        assert_eq!(
-            std::fs::read(&dest).expect("cached content"),
-            b"downloaded audio"
-        );
-        assert_eq!(cache.probe("dQw4w9WgXcQ"), Some(dest.clone()));
-
-        // A second insert for the same id keeps the existing cached file and
-        // reports `false`, so the caller keeps its temp handle.
-        let temp2 = dir.join("temp2.bin");
-        std::fs::write(&temp2, b"different bytes").expect("second temp file");
-        assert!(!cache.insert(&temp2, &dest));
-        assert!(
-            temp2.exists(),
-            "the losing temp file is left for its handle"
-        );
-        assert_eq!(
-            std::fs::read(&dest).expect("cached content"),
-            b"downloaded audio"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn eviction_removes_old_files_then_oldest_over_the_size_cap() {
-        let dir = std::env::temp_dir().join(format!(
-            "piebot-cache-evict-test-{}-{}",
-            std::process::id(),
-            super::MEDIA_FILE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&dir).expect("test dir");
-        let now = std::time::SystemTime::now();
-        let ages = [
-            ("oldest", std::time::Duration::from_secs(20 * 24 * 60 * 60)),
-            ("older", std::time::Duration::from_secs(10 * 24 * 60 * 60)),
-            ("newer", std::time::Duration::from_secs(2 * 24 * 60 * 60)),
-        ];
-        let mut paths = Vec::new();
-        for (name, age) in ages {
-            let path = dir.join(format!("{name}{MEDIA_CACHE_FILE_SUFFIX}"));
-            std::fs::write(&path, vec![0u8; 100]).expect("cache file");
-            let file = std::fs::OpenOptions::new()
-                .write(true)
-                .open(&path)
-                .expect("open cache file");
-            file.set_modified(now - age).expect("set mtime");
-            paths.push(path);
-        }
-        // A file modified 1 second ago must never be evicted by the grace
-        // window, and an unrelated file is never touched.
-        let fresh = dir.join(format!("fresh{MEDIA_CACHE_FILE_SUFFIX}"));
-        std::fs::write(&fresh, vec![0u8; 100]).expect("fresh file");
-        let unrelated = dir.join("notes.txt");
-        std::fs::write(&unrelated, b"keep me").expect("unrelated file");
-        let stale_part = dir.join(format!("x{MEDIA_CACHE_STAGING_SUFFIX}"));
-        std::fs::write(&stale_part, b"partial").expect("staging file");
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .open(&stale_part)
-            .expect("open staging file");
-        file.set_modified(now - std::time::Duration::from_secs(2 * 60 * 60))
-            .expect("set mtime");
-
-        // Age pass: only the 20-day file is older than a 15-day limit.
-        let removed = evict_cache_in(
-            &dir,
-            0,
-            std::time::Duration::from_secs(15 * 24 * 60 * 60),
-            now,
-        );
-        assert_eq!(removed, 2, "the old .media file and the stale .part file");
-        assert!(!paths[0].exists());
-        assert!(paths[1].exists() && paths[2].exists() && fresh.exists());
-        assert!(unrelated.exists(), "unrelated files are never touched");
-
-        // Size pass: 300 bytes of .media files remain (older, newer, fresh)
-        // against a 150-byte cap, oldest first; the fresh file is skipped by
-        // the grace window so only the other two go.
-        let removed = evict_cache_in(&dir, 150, std::time::Duration::ZERO, now);
-        assert_eq!(removed, 2);
-        assert!(!paths[1].exists(), "the older file is evicted");
-        assert!(!paths[2].exists(), "the newer file is evicted next");
-        assert!(fresh.exists(), "a file inside the grace window stays");
-        assert!(unrelated.exists());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn eviction_on_a_missing_directory_is_a_no_op() {
-        let dir = std::env::temp_dir().join("piebot-cache-does-not-exist-test");
-        assert_eq!(
-            evict_cache_in(
-                &dir,
-                super::DEFAULT_MEDIA_CACHE_MAX_BYTES,
-                MediaCache::default().max_age,
-                std::time::SystemTime::now()
-            ),
-            0
-        );
     }
 
     #[cfg(unix)]
