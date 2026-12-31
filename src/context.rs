@@ -182,6 +182,8 @@ pub struct BotContext {
     pub services: Services,
     /// Starboard state.
     pub starboard: StarboardState,
+    /// Browsable `!image` result lists, keyed by the bot's reply message.
+    pub image_results: crate::commands::ImageResultsState,
 }
 
 impl BotContext {
@@ -192,6 +194,7 @@ impl BotContext {
             config,
             services,
             starboard: StarboardState::default(),
+            image_results: crate::commands::ImageResultsState::default(),
         }
     }
 

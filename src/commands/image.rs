@@ -1,36 +1,66 @@
 use std::{sync::OnceLock, time::Duration};
 
 use exn::{Exn, ResultExt};
-use fluxer_neptunium::{
-    cache::CachedMessage,
-    model::channel::message::embed::{EmbedMediaInput, RichEmbed},
-    prelude::*,
-};
+use fluxer_neptunium::{cache::CachedMessage, prelude::*};
 use serde::Deserialize;
 
 use crate::{
-    commands::parse::ImageArgs,
+    commands::{
+        image_results::{self, ImageResult},
+        parse::ImageArgs,
+    },
+    context::BotContext,
     error::{AppError, Result},
 };
 
 /// Total timeout (connect + body) for one image search request.
 const IMAGE_SEARCH_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// How many results to request per search (the CSE API maximum for `num`).
+const RESULTS_PER_PAGE: u32 = 10;
+
 #[derive(Deserialize)]
 struct SearchResult {
     items: Option<Vec<SearchItem>>,
 }
 
+/// One item of a CSE image search response. Only the fields the bot shows are
+/// read: `link` is the image itself, `title` its caption, and `image` carries
+/// the hosting page (`contextLink`).
 #[derive(Deserialize)]
 struct SearchItem {
     link: String,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    image: Option<SearchItemImage>,
+}
+
+#[derive(Deserialize)]
+struct SearchItemImage {
+    #[serde(default, rename = "contextLink")]
+    context_link: Option<String>,
+}
+
+impl SearchItem {
+    /// Converts the API item into the browsable result shape.
+    fn into_result(self) -> ImageResult {
+        ImageResult {
+            image_url: self.link,
+            title: self.title,
+            context_link: self
+                .image
+                .and_then(|image| image.context_link)
+                .filter(|link| !link.is_empty()),
+        }
+    }
 }
 
 /// The classification of an image search API response.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum SearchOutcome {
-    /// The first image link in the result set.
-    Found(String),
+    /// The image results in the order the API returned them.
+    Found(Vec<ImageResult>),
     /// A successful response with no image results.
     NoResults,
     /// A non-success HTTP status (e.g. 403 quota exceeded, 429 rate limited).
@@ -49,11 +79,12 @@ fn classify_response(status: reqwest::StatusCode, body: &str) -> SearchOutcome {
         return SearchOutcome::HttpError(status.as_u16());
     }
     match serde_json::from_str::<SearchResult>(body) {
-        Ok(SearchResult { items }) => items
-            .and_then(|items| items.into_iter().next())
-            .map_or(SearchOutcome::NoResults, |item| {
-                SearchOutcome::Found(item.link)
-            }),
+        Ok(SearchResult { items }) => match items {
+            Some(items) if !items.is_empty() => {
+                SearchOutcome::Found(items.into_iter().map(SearchItem::into_result).collect())
+            }
+            _ => SearchOutcome::NoResults,
+        },
         Err(_) => SearchOutcome::Malformed,
     }
 }
@@ -97,17 +128,30 @@ fn credentials() -> Option<(&'static str, &'static str)> {
 /// Builds the Google Custom Search JSON API URL for an image search.
 ///
 /// `safe=active` enables SafeSearch filtering: this bot serves general
-/// servers, so unfiltered internet image results are not acceptable.
+/// servers, so unfiltered internet image results are not acceptable. `num`
+/// requests a whole page of results (the CSE maximum) so the next/previous
+/// arrows have somewhere to flip to.
 fn search_url(api_key: &str, cx: &str, query: &str) -> String {
     format!(
         "https://www.googleapis.com/customsearch/v1?\
-         key={api_key}&cx={cx}&q={query_encoded}&searchType=image&num=1&safe=active",
+         key={api_key}&cx={cx}&q={query_encoded}&searchType=image\
+         &num={RESULTS_PER_PAGE}&safe=active",
         query_encoded = urlencoding::encode(query)
     )
 }
 
 /// Handles the `!image <query>` command (Google Programmable Search).
-pub async fn handle(fluxer: &Context, message: &CachedMessage, args: ImageArgs) -> Result<()> {
+///
+/// Posts the first result as an embed and — when the search returned more
+/// than one image — adds the next/previous arrows, remembering the whole
+/// result list under the bot's reply message id so the reaction handler in
+/// [`image_results`] can flip through it.
+pub async fn handle(
+    app: &BotContext,
+    fluxer: &Context,
+    message: &CachedMessage,
+    args: ImageArgs,
+) -> Result<()> {
     let query = args.query.trim();
     if query.is_empty() {
         crate::error::fluxer(
@@ -149,13 +193,35 @@ pub async fn handle(fluxer: &Context, message: &CachedMessage, args: ImageArgs) 
         .or_raise(|| AppError::internal("Failed to read the image search response"))?;
 
     match classify_response(status, &body) {
-        SearchOutcome::Found(image_url) => {
-            let embed = RichEmbed::builder()
-                .title(format!("Image search: {query}"))
-                .image(EmbedMediaInput::builder().url(image_url).build())
-                .build();
+        SearchOutcome::Found(results) => {
+            let requester = message.author.load().id;
+            let results = image_results::ImageResults::new(query.to_string(), results, requester);
+            let Some(embed) = image_results::build_embed(&results) else {
+                // `classify_response` never returns an empty result set, so
+                // this is unreachable; bail out without posting anything.
+                return Ok(());
+            };
 
-            crate::error::fluxer(message.reply(fluxer, embed).await)?;
+            let sent = crate::error::fluxer(message.reply(fluxer, embed).await)?;
+
+            // Only a result set with somewhere to flip to gets the arrows.
+            if results.is_browsable() {
+                app.image_results.insert(sent.id, results);
+                image_results::add_control_reaction(
+                    fluxer,
+                    sent.channel_id,
+                    sent.id,
+                    image_results::PREVIOUS_EMOJI,
+                )
+                .await;
+                image_results::add_control_reaction(
+                    fluxer,
+                    sent.channel_id,
+                    sent.id,
+                    image_results::NEXT_EMOJI,
+                )
+                .await;
+            }
         }
         SearchOutcome::NoResults => {
             crate::error::fluxer(
@@ -185,6 +251,8 @@ pub async fn handle(fluxer: &Context, message: &CachedMessage, args: ImageArgs) 
 #[cfg(test)]
 mod tests {
     use reqwest::StatusCode;
+
+    use crate::commands::image_results::ImageResult;
 
     use super::{SearchOutcome, classify_response, search_url};
 
@@ -217,7 +285,32 @@ mod tests {
                 StatusCode::OK,
                 r#"{"items":[{"link":"https://img.example/a.png"}]}"#
             ),
-            SearchOutcome::Found("https://img.example/a.png".to_string())
+            SearchOutcome::Found(vec![ImageResult {
+                image_url: "https://img.example/a.png".to_string(),
+                title: None,
+                context_link: None,
+            }])
+        );
+    }
+
+    #[test]
+    fn keeps_the_whole_page_of_results_in_order() {
+        let body = r#"{"items":[{"link":"https://img.example/a.png","title":"A","image":{"contextLink":"https://page.example/a"}},{"link":"https://img.example/b.png","title":"B","image":{"contextLink":""}}]}"#;
+        assert_eq!(
+            classify_response(StatusCode::OK, body),
+            SearchOutcome::Found(vec![
+                ImageResult {
+                    image_url: "https://img.example/a.png".to_string(),
+                    title: Some("A".to_string()),
+                    context_link: Some("https://page.example/a".to_string()),
+                },
+                ImageResult {
+                    image_url: "https://img.example/b.png".to_string(),
+                    title: Some("B".to_string()),
+                    // An empty context link is dropped, not shown.
+                    context_link: None,
+                },
+            ])
         );
     }
 
@@ -230,7 +323,8 @@ mod tests {
         );
         assert!(url.contains("q=cute%20cat"));
         assert!(url.contains("searchType=image"));
-        assert!(url.contains("num=1"));
+        // A page of results is requested, so the arrows have something to flip.
+        assert!(url.contains("num=10"));
     }
 
     #[test]

@@ -587,6 +587,9 @@ pub const COMMANDS: &[CommandInfo] = &[
         description: "Search for an image.",
         usage: "{prefix}image <query>",
         details: "Searches Google Images for the query and posts the best result.\n\
+                  When more than one image is found, react with ⬅ or ➡ on the \
+                  result to flip to the previous or next image (it wraps around \
+                  at the ends).\n\
                   Example: `{prefix}image cute cat`",
     },
     CommandInfo {

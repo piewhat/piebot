@@ -6,6 +6,7 @@ mod clear;
 mod dm;
 mod help;
 mod image;
+mod image_results;
 mod listing;
 mod parse;
 mod ping;
@@ -27,6 +28,8 @@ use fluxer_neptunium::{
 };
 
 use crate::{context::BotContext, error::Result, starboard};
+
+pub use image_results::ImageResultsState;
 
 /// The event handler: dispatches prefix commands and starboard reactions.
 pub struct Handler {
@@ -150,6 +153,9 @@ impl EventHandler for Handler {
         {
             tracing::warn!(%err, "Starboard message-delete handling failed");
         }
+        // Drop a deleted `!image` post's result list so its arrows cannot flip
+        // a message that no longer exists.
+        self.ctx.image_results.remove(event.id);
         Ok(())
     }
 
@@ -168,6 +174,14 @@ impl EventHandler for Handler {
         // whether this message is its now-playing message.
         if let Err(err) = voice::handle_reaction_add(self.ctx.as_ref(), &ctx, &event).await {
             tracing::warn!(%err, "Voice reaction-add handling failed");
+        }
+        // Image browse arrows: an arrow tap on a tracked `!image` message edits
+        // it to the previous/next result. The handler checks the message is a
+        // tracked image post and the emoji is one of the arrows; anything else
+        // is ignored.
+        if let Err(err) = image_results::handle_reaction_add(self.ctx.as_ref(), &ctx, &event).await
+        {
+            tracing::warn!(%err, "Image reaction-add handling failed");
         }
         Ok(())
     }
@@ -200,7 +214,9 @@ impl Handler {
 
         match command {
             parse::Command::Ping => ping::handle(fluxer, message).await,
-            parse::Command::Image(args) => image::handle(fluxer, message, args).await,
+            parse::Command::Image(args) => {
+                image::handle(self.ctx.as_ref(), fluxer, message, args).await
+            }
             parse::Command::Wisdom(args) => {
                 wisdom::handle(self.ctx.as_ref(), fluxer, message, guild_id, args).await
             }
