@@ -24,7 +24,7 @@ use tracing::{debug, warn};
 
 use crate::voice::{
     lavalink::LavalinkClient,
-    queue::{SpotifyCandidate, is_supported_source},
+    queue::{SpotifyCandidate, UNKNOWN_DURATION_THRESHOLD_MS, is_supported_source},
 };
 
 /// How many YouTube searches run at once while resolving one load result.
@@ -115,6 +115,12 @@ pub fn duration_within_tolerance(expected_ms: u64, actual_ms: u64) -> bool {
 /// track, and a playlist's first track are all accepted; anything else is no
 /// match.
 ///
+/// A hit whose duration is unknown is accepted: a YouTube result may report
+/// `Units.DURATION_MS_UNKNOWN` (`i64::MAX`, which lands here as a length at or
+/// above [`UNKNOWN_DURATION_THRESHOLD_MS`] after saturating conversion) or `0`
+/// for missing metadata, and comparing either against the expected duration
+/// would reject a perfectly good match.
+///
 /// Rejecting a wrong-length hit lets the caller fall through to the next
 /// search query (title + author) instead of queuing an unrelated video, and
 /// means only a validated match is ever memoised.
@@ -129,7 +135,9 @@ pub fn pick_youtube_id(result: &Track, expected_duration_ms: u64) -> Option<Stri
     if !is_supported_source(&track.info.source_name) || track.info.is_stream {
         return None;
     }
-    if !duration_within_tolerance(expected_duration_ms, track.info.length) {
+    let actual_ms = track.info.length;
+    let actual_known = actual_ms != 0 && actual_ms < UNKNOWN_DURATION_THRESHOLD_MS;
+    if actual_known && !duration_within_tolerance(expected_duration_ms, actual_ms) {
         return None;
     }
     if track.info.identifier.is_empty() {
@@ -484,6 +492,54 @@ mod tests {
             "youtube", "vid2", "One", false, 205_000,
         )]));
         assert_eq!(pick_youtube_id(&close, 200_000), Some("vid2".to_string()));
+    }
+
+    #[test]
+    fn pick_accepts_a_search_hit_with_an_unknown_duration() {
+        // YouTube can report the DURATION_MS_UNKNOWN sentinel (i64::MAX) for a
+        // hit; a valid match must not be rejected for it.
+        let sentinel = result(search_result(vec![track_json_with_length(
+            "youtube",
+            "vid1",
+            "One",
+            false,
+            u64::MAX,
+        )]));
+        assert_eq!(
+            pick_youtube_id(&sentinel, 200_000),
+            Some("vid1".to_string())
+        );
+
+        // A length at the sentinel threshold is also treated as unknown.
+        let threshold = result(search_result(vec![track_json_with_length(
+            "youtube",
+            "vid2",
+            "One",
+            false,
+            UNKNOWN_DURATION_THRESHOLD_MS,
+        )]));
+        assert_eq!(
+            pick_youtube_id(&threshold, 200_000),
+            Some("vid2".to_string())
+        );
+
+        // A zero length means missing metadata and is accepted too.
+        let zero = result(search_result(vec![track_json_with_length(
+            "youtube", "vid3", "One", false, 0,
+        )]));
+        assert_eq!(pick_youtube_id(&zero, 200_000), Some("vid3".to_string()));
+
+        // Even so, an unknown expected duration accepts anything (early return).
+        let real = result(search_result(vec![track_json_with_length(
+            "youtube", "vid4", "One", false, 240_000,
+        )]));
+        assert_eq!(pick_youtube_id(&real, 0), Some("vid4".to_string()));
+
+        // A known, non-zero duration that is off is still rejected.
+        let wrong = result(search_result(vec![track_json_with_length(
+            "youtube", "vid5", "One", false, 210_001,
+        )]));
+        assert_eq!(pick_youtube_id(&wrong, 200_000), None);
     }
 
     #[test]
