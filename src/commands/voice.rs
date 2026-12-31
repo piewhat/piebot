@@ -38,9 +38,12 @@
 
 use fluxer_neptunium::{
     cache::CachedMessage,
-    http::endpoints::{channel::GetChannel, guild::ListGuildChannels},
+    http::endpoints::{
+        channel::{CreateMessage, CreateMessageBody, GetChannel},
+        guild::ListGuildChannels,
+    },
     model::{
-        channel::ChannelType,
+        channel::{ChannelType, message::MessageReference},
         id::{
             Id,
             marker::{ChannelMarker, GuildMarker, UserMarker},
@@ -57,7 +60,7 @@ use crate::{
     voice::{
         ReactionOutcome,
         lavalink::is_url,
-        now_playing,
+        now_playing::{self, ControlAction},
         target::{ChannelNameResolution, parse_channel_target, resolve_channel_name},
         voice_states::VoiceLocation,
     },
@@ -385,6 +388,48 @@ pub async fn handle_play(
     Ok(())
 }
 
+/// Sends a playback command's reply, replying **to the now-playing (player)
+/// message** when the guild has one: the message carries a message reference
+/// to the player message and is posted in the player's channel (a reply
+/// reference targets a message in the same channel). That way a user can click
+/// the reply to jump back to the player, which moves further up the screen with
+/// every message.
+///
+/// When there is no player message (nothing playing, not connected, or the
+/// message was deleted) this falls back to the normal reply to the command
+/// message. A referenced send that fails (for example the bot cannot post in
+/// the player's channel any more) also falls back to the command-channel reply,
+/// so a command is never silently answered with nothing.
+async fn send_playback_reply(
+    ctx: &BotContext,
+    fluxer: &Context,
+    message: &CachedMessage,
+    guild_id: Id<GuildMarker>,
+    reply: String,
+) -> Result<()> {
+    if let Some(player) = ctx.services.voice.now_playing_message(guild_id).await {
+        let body = CreateMessageBody::builder()
+            .content(reply.clone())
+            .allowed_mentions(crate::mentions::suppressed())
+            .message_reference(
+                MessageReference::builder()
+                    .channel_id(player.channel_id)
+                    .message_id(player.message_id)
+                    .build(),
+            )
+            .build();
+        let request = CreateMessage::builder()
+            .channel_id(player.channel_id)
+            .message(body)
+            .build();
+        if fluxer.get_http_client().execute(request).await.is_ok() {
+            return Ok(());
+        }
+    }
+    crate::error::fluxer(message.reply(fluxer, reply).await)?;
+    Ok(())
+}
+
 /// Handles `!skip`.
 pub async fn handle_skip(
     ctx: &BotContext,
@@ -396,8 +441,7 @@ pub async fn handle_skip(
         return Ok(());
     }
     let reply = ctx.services.voice.skip(guild_id, &ctx.config.prefix).await;
-    crate::error::fluxer(message.reply(fluxer, reply).await)?;
-    Ok(())
+    send_playback_reply(ctx, fluxer, message, guild_id, reply).await
 }
 
 /// Handles `!stop`.
@@ -411,8 +455,7 @@ pub async fn handle_stop(
         return Ok(());
     }
     let reply = ctx.services.voice.stop(guild_id, &ctx.config.prefix).await;
-    crate::error::fluxer(message.reply(fluxer, reply).await)?;
-    Ok(())
+    send_playback_reply(ctx, fluxer, message, guild_id, reply).await
 }
 
 /// Handles `!queue`.
@@ -426,8 +469,7 @@ pub async fn handle_queue(
         return Ok(());
     }
     let reply = ctx.services.voice.queue(guild_id, &ctx.config.prefix).await;
-    crate::error::fluxer(message.reply(fluxer, reply).await)?;
-    Ok(())
+    send_playback_reply(ctx, fluxer, message, guild_id, reply).await
 }
 
 /// Handles `!pause`.
@@ -441,8 +483,7 @@ pub async fn handle_pause(
         return Ok(());
     }
     let reply = ctx.services.voice.pause(guild_id, &ctx.config.prefix).await;
-    crate::error::fluxer(message.reply(fluxer, reply).await)?;
-    Ok(())
+    send_playback_reply(ctx, fluxer, message, guild_id, reply).await
 }
 
 /// Handles `!resume`.
@@ -460,8 +501,7 @@ pub async fn handle_resume(
         .voice
         .resume(guild_id, &ctx.config.prefix)
         .await;
-    crate::error::fluxer(message.reply(fluxer, reply).await)?;
-    Ok(())
+    send_playback_reply(ctx, fluxer, message, guild_id, reply).await
 }
 
 /// Handles `!restart`.
@@ -479,8 +519,7 @@ pub async fn handle_restart(
         .voice
         .restart(guild_id, &ctx.config.prefix)
         .await;
-    crate::error::fluxer(message.reply(fluxer, reply).await)?;
-    Ok(())
+    send_playback_reply(ctx, fluxer, message, guild_id, reply).await
 }
 
 /// Handles `!prev`.
@@ -494,8 +533,7 @@ pub async fn handle_prev(
         return Ok(());
     }
     let reply = ctx.services.voice.prev(guild_id, &ctx.config.prefix).await;
-    crate::error::fluxer(message.reply(fluxer, reply).await)?;
-    Ok(())
+    send_playback_reply(ctx, fluxer, message, guild_id, reply).await
 }
 
 /// Handles `!volume [0-200]`.
@@ -527,8 +565,7 @@ pub async fn handle_volume(
         Some(msg) => msg,
         None => ctx.services.voice.volume(guild_id, request, prefix).await,
     };
-    crate::error::fluxer(message.reply(fluxer, reply).await)?;
-    Ok(())
+    send_playback_reply(ctx, fluxer, message, guild_id, reply).await
 }
 
 /// Forwards a reaction-add event to the voice reaction-control surface. This
@@ -559,10 +596,11 @@ pub async fn handle_reaction_add(
         return Ok(());
     }
 
-    // Cheap pre-filter: an emoji that is not one of the controls can never be a
-    // control action, so skip the actor round-trip. The actor re-checks the
-    // emoji itself (defence in depth), this just avoids a hop per stray emoji.
-    if now_playing::reaction_control(&event.emoji).is_none() {
+    // Cheap pre-filter: an emoji that is not one of the controls (or a hidden
+    // easter egg like 💥) can never be a control action, so skip the actor
+    // round-trip. The actor re-checks the emoji itself (defence in depth), this
+    // just avoids a hop per stray emoji.
+    if now_playing::reaction_action(&event.emoji).is_none() {
         return Ok(());
     }
 
@@ -580,7 +618,8 @@ pub async fn handle_reaction_add(
         .await;
     if outcome == ReactionOutcome::Handled {
         // Clear the tap so the control is reusable. Best effort: a missing
-        // permission just leaves the reaction in place.
+        // permission just leaves the reaction in place. A `HandledKept`
+        // (the 💥 easter egg) stays on the message on purpose.
         now_playing::clear_user_reaction(
             fluxer,
             event.channel_id,
@@ -591,6 +630,94 @@ pub async fn handle_reaction_add(
         .await;
     }
     Ok(())
+}
+
+/// Handles a reaction being removed: when the removed reaction is the 💥
+/// easter egg and it was on the guild's current now-playing message, the
+/// remaining 💥 reactions are counted from a fresh fetch of the message and the
+/// actor is told; when none are left the burst ends and the volume goes back
+/// to the guild's `!volume` setting. A removal from a user outside the bot's
+/// voice channel is ignored (the same voice-presence rule the add path
+/// applies). Any other emoji or message is ignored without a request.
+pub async fn handle_reaction_remove(
+    app: &BotContext,
+    fluxer: &Context,
+    event: &fluxer_neptunium::cached_payload::CachedMessageReactionRemove,
+) -> Result<()> {
+    let Some(guild_id) = event.guild_id else {
+        return Ok(());
+    };
+    // The bot's own reaction removals (it never adds 💥, but stay symmetric
+    // with the add path) must not trigger anything.
+    if event.user_id == app.config.user_id {
+        return Ok(());
+    }
+    // Only the 💥 easter egg has a removal side effect: the controls are
+    // cleared by the bot after a tap, and the burst is the only reaction whose
+    // presence has to be tracked.
+    if now_playing::easter_egg_control(&event.emoji) != Some(ControlAction::Blast) {
+        return Ok(());
+    }
+    // Only the guild's current now-playing message can carry a burst: ask the
+    // actor before touching the API, so a stray 💥 elsewhere costs one hop and
+    // never a fetch of an unrelated message.
+    let Some(current) = app.services.voice.now_playing_message(guild_id).await else {
+        return Ok(());
+    };
+    if current.message_id != event.message_id || current.channel_id != event.channel_id {
+        return Ok(());
+    }
+    let reactor_channel = caller_channel(app, event.user_id, guild_id);
+    // The voice-presence gate, checked before any HTTP call: a remover outside
+    // the bot's voice channel cannot end a burst (the same rule the add path
+    // applies in the actor).
+    if !crate::voice::same_voice_channel(
+        reactor_channel,
+        app.services.voice.current_channel(guild_id).await,
+    ) {
+        return Ok(());
+    }
+
+    // Count the 💥 reactions still on the message from a fresh fetch: the event
+    // carries no counts.
+    let message = fluxer
+        .get_http_client()
+        .execute(fluxer_neptunium::http::endpoints::channel::FetchMessage {
+            channel_id: event.channel_id,
+            message_id: event.message_id,
+        })
+        .await;
+    let Ok(message) = message else {
+        return Ok(());
+    };
+    let remaining = blast_reactions(message.reactions.as_deref());
+    app.services.voice.blast_removed(
+        guild_id,
+        event.message_id,
+        event.channel_id,
+        event.user_id,
+        reactor_channel,
+        remaining,
+    );
+    Ok(())
+}
+
+/// How many 💥 reactions a message's reaction list still carries, summing every
+/// matching entry's count (unicode emoji may be reported with or without a
+/// variant selector). Custom emoji never match. Pure so the counting rule is
+/// unit-testable.
+fn blast_reactions(
+    reactions: Option<&[fluxer_neptunium::model::channel::message::MessageReaction]>,
+) -> u32 {
+    reactions
+        .unwrap_or_default()
+        .iter()
+        .filter(|reaction| {
+            reaction.emoji.id.is_none()
+                && reaction.emoji.name.trim_end_matches('\u{fe0f}') == now_playing::BLAST_EMOJI
+        })
+        .map(|reaction| reaction.count)
+        .sum()
 }
 
 #[cfg(test)]
@@ -715,5 +842,38 @@ mod tests {
             channel_id: Id::<ChannelMarker>::new(9),
         };
         assert!(play_channel_for(Some(other), guild, "!").is_err());
+    }
+
+    #[test]
+    fn blast_reactions_counts_only_unicode_blast_entries() {
+        use fluxer_neptunium::model::channel::message::{MessageReaction, MessageReactionEmoji};
+
+        let reaction = |name: &str, count: u32| MessageReaction {
+            count,
+            emoji: MessageReactionEmoji {
+                animated: false,
+                id: None,
+                name: name.to_string(),
+            },
+            me: false,
+        };
+        // No reactions at all: nothing remains, so the burst ends.
+        assert_eq!(super::blast_reactions(None), 0);
+        // Only other emojis: nothing remains either.
+        assert_eq!(
+            super::blast_reactions(Some(&[reaction("⏭", 1), reaction("🎉", 3)])),
+            0
+        );
+        // A 💥 entry (with or without a variant selector) is counted.
+        assert_eq!(super::blast_reactions(Some(&[reaction("💥", 1)])), 1);
+        assert_eq!(
+            super::blast_reactions(Some(&[reaction("\u{1f4a5}\u{fe0f}", 2), reaction("⏭", 1)])),
+            2
+        );
+        // Multiple entries for the same emoji are summed.
+        assert_eq!(
+            super::blast_reactions(Some(&[reaction("💥", 1), reaction("💥", 2)])),
+            3
+        );
     }
 }

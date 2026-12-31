@@ -378,7 +378,7 @@ pub const COMMANDS: &[CommandInfo] = &[
                   elsewhere, and plays as-is if it is already there. Additional \
                   `{prefix}play` calls queue behind the current track.\n\
                   A now-playing message is posted in this channel and edited in place; react \
-                  to it with ⏯ pause/resume, ⏮ previous, ⏭ skip, 🔁 restart, 🔀 shuffle, or ⏹ stop \
+                  to it with ⏮ previous, ⏯ pause/resume, ⏭ skip, 🔁 restart, 🔀 shuffle, or ⏹ stop \
                   (you must be in the bot's voice channel for the controls to work).\n\
                   Example: `{prefix}play never gonna give you up`",
     },

@@ -11,17 +11,25 @@
 //!
 //! | reaction | action                    |
 //! |----------|---------------------------|
-//! | ⏯       | pause/resume toggle       |
 //! | ⏮       | previous                  |
+//! | ⏯       | pause/resume toggle       |
 //! | ⏭       | skip                      |
 //! | 🔁       | restart                   |
 //! | 🔀       | shuffle the queue         |
 //! | ⏹       | stop                      |
 //!
-//! A reaction tap is handled by [`reaction_control`], which maps the emoji to a
-//! [`ControlAction`]; the handler in `commands/mod.rs` forwards that to the
-//! guild's actor (a reaction handler runs on its own task and must not touch
-//! guild state directly).
+//! 💥 is a hidden easter egg rather than a control: reacting with it cranks
+//! the guild's volume far past the `!volume` cap so the audio distorts
+//! ([`ControlAction::Blast`]), and removing the last 💥 from the message
+//! restores the pre-burst volume. It is deliberately **not** in
+//! [`CONTROL_EMOJIS`], so the bot never adds it to the message; it is only
+//! recognised when a user adds it themselves.
+//!
+//! A reaction tap is handled by [`reaction_action`] (the canonical controls,
+//! via [`reaction_control`], plus the easter eggs, via
+//! [`easter_egg_control`]), which maps the emoji to a [`ControlAction`]; the
+//! handler in `commands/mod.rs` forwards that to the guild's actor (a reaction
+//! handler runs on its own task and must not touch guild state directly).
 
 use fluxer_neptunium::{
     http::endpoints::channel::{
@@ -52,15 +60,19 @@ pub const RESTART_EMOJI: &str = "🔁";
 pub const SHUFFLE_EMOJI: &str = "🔀";
 /// The reaction for stop.
 pub const STOP_EMOJI: &str = "⏹";
+/// The easter-egg reaction that cranks the volume to the maximum. Deliberately
+/// not in [`CONTROL_EMOJIS`]: the bot never adds it, it only reacts to a user
+/// who adds it.
+pub const BLAST_EMOJI: &str = "💥";
 
 /// The reaction controls in the order they are added to the message.
 ///
-/// Back sits before forward (⏮ ⏭) so the bar reads left to right the way the
-/// glyphs are drawn: pause, previous, skip, restart, shuffle, stop. Stop stays
-/// last as the destructive end of the bar.
+/// Play/pause sits between back and forward so the bar reads left to right the
+/// way the glyphs are drawn: previous, pause/resume, skip, restart, shuffle,
+/// stop. Stop stays last as the destructive end of the bar.
 pub const CONTROL_EMOJIS: [&str; 6] = [
-    PAUSE_EMOJI,
     PREV_EMOJI,
+    PAUSE_EMOJI,
     SKIP_EMOJI,
     RESTART_EMOJI,
     SHUFFLE_EMOJI,
@@ -82,6 +94,9 @@ pub enum ControlAction {
     Shuffle,
     /// Stop playback and clear the queue.
     Stop,
+    /// Easter egg (💥): crank the guild's volume past the `!volume` cap so the
+    /// audio distorts; it is restored when the last 💥 is removed.
+    Blast,
 }
 
 impl ControlAction {
@@ -96,6 +111,7 @@ impl ControlAction {
             Self::Restart => RESTART_EMOJI,
             Self::Shuffle => SHUFFLE_EMOJI,
             Self::Stop => STOP_EMOJI,
+            Self::Blast => BLAST_EMOJI,
         }
     }
 }
@@ -104,6 +120,9 @@ impl ControlAction {
 /// controls. A custom emoji is never a control; only the unicode emoji in
 /// [`CONTROL_EMOJIS`] matches. Variant selectors (U+FE0F) are tolerated so an
 /// emoji keyboard that adds one still matches the plain emoji this module adds.
+///
+/// The easter eggs are not controls: they are mapped by [`easter_egg_control`]
+/// and [`reaction_action`], never by this function.
 #[must_use]
 pub fn reaction_control(emoji: &Emoji) -> Option<ControlAction> {
     let Emoji::Default(name) = emoji else {
@@ -119,6 +138,29 @@ pub fn reaction_control(emoji: &Emoji) -> Option<ControlAction> {
         STOP_EMOJI => Some(ControlAction::Stop),
         _ => None,
     }
+}
+
+/// Maps a hidden easter-egg reaction to its action. These emojis are not in
+/// [`CONTROL_EMOJIS`] (the bot never adds them); they are only recognised when
+/// a user adds them to the now-playing message.
+#[must_use]
+pub fn easter_egg_control(emoji: &Emoji) -> Option<ControlAction> {
+    let Emoji::Default(name) = emoji else {
+        return None;
+    };
+    match name.trim_end_matches('\u{fe0f}') {
+        BLAST_EMOJI => Some(ControlAction::Blast),
+        _ => None,
+    }
+}
+
+/// Maps any reaction emoji the now-playing message reacts to — the canonical
+/// controls and the hidden easter eggs — to its action. This is what the
+/// reaction handler and the actor's message check use; [`reaction_control`]
+/// alone only covers the controls the bot itself adds.
+#[must_use]
+pub fn reaction_action(emoji: &Emoji) -> Option<ControlAction> {
+    reaction_control(emoji).or_else(|| easter_egg_control(emoji))
 }
 
 /// What the now-playing embed should say, assembled from the guild state by
@@ -457,14 +499,14 @@ mod tests {
     #[test]
     fn control_order_is_the_canonical_sequence() {
         // The reactions are added sequentially in this exact order so the
-        // controls always land the same way (pause, prev, skip, restart,
-        // shuffle, stop): previous comes before skip so the bar reads
-        // back-then-forward, and stop stays last.
+        // controls always land the same way (prev, pause/resume, skip,
+        // restart, shuffle, stop): play/pause sits between backwards and
+        // forwards so the bar reads back-then-forward, and stop stays last.
         assert_eq!(
             CONTROL_EMOJIS,
             [
-                PAUSE_EMOJI,
                 PREV_EMOJI,
+                PAUSE_EMOJI,
                 SKIP_EMOJI,
                 RESTART_EMOJI,
                 SHUFFLE_EMOJI,
@@ -481,14 +523,40 @@ mod tests {
         assert_eq!(
             mapped,
             [
-                ControlAction::PauseResume,
                 ControlAction::Prev,
+                ControlAction::PauseResume,
                 ControlAction::Skip,
                 ControlAction::Restart,
                 ControlAction::Shuffle,
                 ControlAction::Stop,
             ]
         );
+    }
+
+    #[test]
+    fn blast_is_an_easter_egg_and_not_a_control_emoji() {
+        let blast = Emoji::Default(BLAST_EMOJI.to_string());
+        // The bot never adds 💥 to the now-playing message: it is not one of
+        // the canonical controls, and the control mapping does not include it.
+        assert!(!CONTROL_EMOJIS.contains(&BLAST_EMOJI));
+        assert_eq!(reaction_control(&blast), None);
+        // But a user who adds it gets the easter-egg action, through the
+        // combined mapping the reaction handler uses.
+        assert_eq!(easter_egg_control(&blast), Some(ControlAction::Blast));
+        assert_eq!(reaction_action(&blast), Some(ControlAction::Blast));
+        assert_eq!(ControlAction::Blast.emoji(), BLAST_EMOJI);
+        // A variant selector on the blast emoji is tolerated too.
+        assert_eq!(
+            reaction_action(&Emoji::Default("\u{1f4a5}\u{fe0f}".to_string())),
+            Some(ControlAction::Blast)
+        );
+        // Every canonical control still maps through the combined helper, and
+        // no easter egg leaks into the canonical control list.
+        for emoji in CONTROL_EMOJIS {
+            let emoji = Emoji::Default(emoji.to_string());
+            assert_eq!(reaction_action(&emoji), reaction_control(&emoji));
+            assert_eq!(easter_egg_control(&emoji), None);
+        }
     }
 
     #[test]

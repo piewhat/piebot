@@ -196,6 +196,13 @@ impl EventHandler for Handler {
         {
             tracing::warn!(%err, "Starboard reaction-remove handling failed");
         }
+        // Voice reaction controls: removing the last 💥 easter-egg reaction from
+        // the now-playing message ends the volume blast and restores the guild's
+        // `!volume` setting. The handler only routes to the guild actor, which
+        // checks the message and the voice-presence rule.
+        if let Err(err) = voice::handle_reaction_remove(self.ctx.as_ref(), &ctx, &event).await {
+            tracing::warn!(%err, "Voice reaction-remove handling failed");
+        }
         Ok(())
     }
 }

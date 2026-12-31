@@ -28,7 +28,7 @@ use std::{
     process::Stdio,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -53,9 +53,16 @@ pub(crate) const FRAME_BYTES: usize = FRAME_SAMPLES * NUM_CHANNELS as usize * 2;
 pub(crate) const FRAME_MS: u64 = 20;
 /// The default per-guild playback volume, in percent.
 pub(crate) const DEFAULT_VOLUME_PERCENT: u8 = 100;
-/// The loudest per-guild playback volume the decoder is allowed to apply. The
-/// gain is applied to already-decoded samples, so higher values would clip.
+/// The loudest per-guild playback volume the `!volume` command is allowed to
+/// set. The gain is applied to already-decoded samples, so higher values would
+/// clip. `GuildVolume` clamps to this; the 💥 easter egg deliberately goes
+/// above it (see [`BLAST_VOLUME_PERCENT`]).
 pub(crate) const MAX_VOLUME_PERCENT: u8 = 200;
+/// The gain applied while a 💥 reaction sits on the now-playing message: 1000%
+/// (+20 dB), far above the `!volume` cap, so the s16 samples saturate and the
+/// audio audibly distorts. The pump clamps its gain to this (not to
+/// [`MAX_VOLUME_PERCENT`]) so the easter egg can reach it.
+pub(crate) const BLAST_VOLUME_PERCENT: u16 = 1_000;
 
 /// Where in a track a decode should start.
 ///
@@ -132,18 +139,21 @@ impl PlaybackProgress {
 pub(crate) struct PlaybackControl {
     progress: PlaybackProgress,
     paused: AtomicBool,
-    volume_percent: AtomicU8,
+    /// The effective gain in percent: the guild's `!volume` setting, or
+    /// [`BLAST_VOLUME_PERCENT`] while a 💥 reaction is active. Wider than the
+    /// command's `u8` percent so the easter egg can exceed [`MAX_VOLUME_PERCENT`].
+    volume_percent: AtomicU16,
 }
 
 impl PlaybackControl {
     /// Controls for a decode starting at `offset_ms` at `volume_percent`.
-    pub(crate) fn new(offset_ms: u64, volume_percent: u8) -> Arc<Self> {
+    pub(crate) fn new(offset_ms: u64, volume_percent: u16) -> Arc<Self> {
         Arc::new(Self {
             progress: PlaybackProgress {
                 position_ms: AtomicU64::new(offset_ms),
             },
             paused: AtomicBool::new(false),
-            volume_percent: AtomicU8::new(volume_percent.min(MAX_VOLUME_PERCENT)),
+            volume_percent: AtomicU16::new(volume_percent.min(BLAST_VOLUME_PERCENT)),
         })
     }
 
@@ -162,14 +172,15 @@ impl PlaybackControl {
         self.paused.load(Ordering::Relaxed)
     }
 
-    /// Sets the playback volume, clamped to the supported range.
-    pub(crate) fn set_volume_percent(&self, percent: u8) {
+    /// Sets the playback volume, clamped to the loudest gain the pump supports
+    /// (the 💥 blast gain, which is above the `!volume` cap).
+    pub(crate) fn set_volume_percent(&self, percent: u16) {
         self.volume_percent
-            .store(percent.min(MAX_VOLUME_PERCENT), Ordering::Relaxed);
+            .store(percent.min(BLAST_VOLUME_PERCENT), Ordering::Relaxed);
     }
 
     /// The current playback volume in percent.
-    pub(crate) fn volume_percent(&self) -> u8 {
+    pub(crate) fn volume_percent(&self) -> u16 {
         self.volume_percent.load(Ordering::Relaxed)
     }
 
@@ -845,9 +856,11 @@ fn spawn_ffmpeg_stream(spec: PlaybackSpec) -> Result<Child, String> {
 }
 
 /// Scales one s16 sample by `volume_percent` (percent), saturating at the i16
-/// range so loud gain cannot wrap around.
-fn scale_sample(sample: i16, volume_percent: u8) -> i16 {
-    if volume_percent == DEFAULT_VOLUME_PERCENT {
+/// range so loud gain cannot wrap around. The percent is a `u16` so the 💥
+/// blast gain ([`BLAST_VOLUME_PERCENT`]) can exceed the `!volume` cap; the
+/// product still fits an i32 for any `u16` percent (`32767 * 65535 < i32::MAX`).
+fn scale_sample(sample: i16, volume_percent: u16) -> i16 {
+    if volume_percent == u16::from(DEFAULT_VOLUME_PERCENT) {
         return sample;
     }
     let scaled = i32::from(sample) * i32::from(volume_percent) / 100;
@@ -856,7 +869,7 @@ fn scale_sample(sample: i16, volume_percent: u8) -> i16 {
 
 /// Applies the current volume to one frame of s16le samples (LE, interleaved),
 /// returning the scaled samples. Unity volume copies the samples unchanged.
-fn scale_samples(frame_bytes: &[u8], volume_percent: u8) -> Vec<i16> {
+fn scale_samples(frame_bytes: &[u8], volume_percent: u16) -> Vec<i16> {
     frame_bytes
         .as_chunks::<2>()
         .0
@@ -923,10 +936,10 @@ async fn publish_pause_frame(source: &NativeAudioSource) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        DEFAULT_VOLUME_PERCENT, FRAME_BYTES, FRAME_MS, FRAME_SAMPLES, MAX_VOLUME_PERCENT,
-        NUM_CHANNELS, PlaybackControl, PlaybackProgress, PlaybackSpec, SAMPLE_RATE,
-        STDERR_TAIL_BYTES, ffmpeg_args, ffmpeg_stream_args, push_tail, scale_sample, scale_samples,
-        with_stderr_tail,
+        BLAST_VOLUME_PERCENT, DEFAULT_VOLUME_PERCENT, FRAME_BYTES, FRAME_MS, FRAME_SAMPLES,
+        MAX_VOLUME_PERCENT, NUM_CHANNELS, PlaybackControl, PlaybackProgress, PlaybackSpec,
+        SAMPLE_RATE, STDERR_TAIL_BYTES, ffmpeg_args, ffmpeg_stream_args, push_tail, scale_sample,
+        scale_samples, with_stderr_tail,
     };
     use std::{collections::VecDeque, path::Path};
 
@@ -977,7 +990,10 @@ mod tests {
 
     #[test]
     fn volume_scales_samples_and_clamps_at_the_i16_range() {
-        assert_eq!(scale_sample(1_000, DEFAULT_VOLUME_PERCENT), 1_000);
+        assert_eq!(
+            scale_sample(1_000, u16::from(DEFAULT_VOLUME_PERCENT)),
+            1_000
+        );
         assert_eq!(scale_sample(1_000, 150), 1_500);
         assert_eq!(scale_sample(1_000, 50), 500);
         assert_eq!(scale_sample(1_000, 0), 0);
@@ -987,6 +1003,27 @@ mod tests {
         assert_eq!(scale_sample(30_000, 200), i16::MAX);
         assert_eq!(scale_sample(-30_000, 200), i16::MIN);
         assert_eq!(scale_sample(i16::MAX, 200), i16::MAX);
+    }
+
+    #[test]
+    fn blast_gain_is_above_the_volume_cap_and_distorts() {
+        // The 💥 blast is louder than the `!volume` command can ever set.
+        assert!(BLAST_VOLUME_PERCENT > u16::from(MAX_VOLUME_PERCENT));
+        // Even a modest sample is driven past the s16 range at the blast gain:
+        // the output clips (distorts) instead of playing cleanly.
+        assert_eq!(scale_sample(1_000, BLAST_VOLUME_PERCENT), 10_000);
+        assert_eq!(scale_sample(5_000, BLAST_VOLUME_PERCENT), i16::MAX);
+        assert_eq!(scale_sample(-5_000, BLAST_VOLUME_PERCENT), i16::MIN);
+        assert_eq!(scale_sample(20_000, BLAST_VOLUME_PERCENT), i16::MAX);
+        // A whole frame saturates too.
+        let mut loud = Vec::new();
+        for sample in [10_000i16, -10_000] {
+            loud.extend_from_slice(&sample.to_le_bytes());
+        }
+        assert_eq!(
+            scale_samples(&loud, BLAST_VOLUME_PERCENT),
+            vec![i16::MAX, i16::MIN]
+        );
     }
 
     #[test]
@@ -1006,10 +1043,10 @@ mod tests {
 
     #[test]
     fn playback_control_tracks_position_under_pause_and_volume() {
-        let control = PlaybackControl::new(0, DEFAULT_VOLUME_PERCENT);
+        let control = PlaybackControl::new(0, u16::from(DEFAULT_VOLUME_PERCENT));
         assert_eq!(control.position_ms(), 0);
         assert!(!control.is_paused());
-        assert_eq!(control.volume_percent(), DEFAULT_VOLUME_PERCENT);
+        assert_eq!(control.volume_percent(), u16::from(DEFAULT_VOLUME_PERCENT));
 
         // Pausing does not move the position: the frame loop simply stops
         // publishing.
@@ -1021,12 +1058,16 @@ mod tests {
         control.set_paused(false);
         assert!(!control.is_paused());
 
-        // Volume is clamped to the supported range and takes effect without
-        // touching the decoder.
+        // Volume takes effect without touching the decoder, up to the blast
+        // gain (above the `!volume` cap); anything above it is clamped.
         control.set_volume_percent(150);
         assert_eq!(control.volume_percent(), 150);
-        control.set_volume_percent(255);
-        assert_eq!(control.volume_percent(), MAX_VOLUME_PERCENT);
+        control.set_volume_percent(u16::from(MAX_VOLUME_PERCENT));
+        assert_eq!(control.volume_percent(), u16::from(MAX_VOLUME_PERCENT));
+        control.set_volume_percent(BLAST_VOLUME_PERCENT);
+        assert_eq!(control.volume_percent(), BLAST_VOLUME_PERCENT);
+        control.set_volume_percent(u16::MAX);
+        assert_eq!(control.volume_percent(), BLAST_VOLUME_PERCENT);
         control.set_volume_percent(0);
         assert_eq!(control.volume_percent(), 0);
 

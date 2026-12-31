@@ -64,8 +64,8 @@ use crate::{
     error::{AppError, Result},
     voice::{
         ffmpeg::{
-            self, DEFAULT_VOLUME_PERCENT, MAX_VOLUME_PERCENT, NUM_CHANNELS, PlaybackControl,
-            PlaybackSpec, PumpOutcome, SAMPLE_RATE,
+            self, BLAST_VOLUME_PERCENT, DEFAULT_VOLUME_PERCENT, MAX_VOLUME_PERCENT, NUM_CHANNELS,
+            PlaybackControl, PlaybackSpec, PumpOutcome, SAMPLE_RATE,
         },
         lavalink::{LavalinkClient, is_url, normalize_identifier, playlist_name},
         livekit_connect::{self, LiveKitConnectConfig},
@@ -312,6 +312,14 @@ enum GuildCommand {
         /// has no live session (never connected, or left).
         reply: oneshot::Sender<Option<Id<ChannelMarker>>>,
     },
+    /// The guild's current now-playing message, if one is posted. Used by the
+    /// playback commands to reply to the player message (a message reference)
+    /// so a user can click through to the player from anywhere in the channel.
+    CurrentNowPlaying {
+        /// Answers with the posted now-playing message, or `None` when there
+        /// is none (never posted, not connected, or deleted).
+        reply: oneshot::Sender<Option<NowPlayingMessage>>,
+    },
     /// `!skip`: finish the current track, advance the queue.
     Skip {
         /// The configured command prefix, interpolated into user-facing hints.
@@ -438,6 +446,23 @@ enum GuildCommand {
         /// why it declined (for the debug log).
         reply: oneshot::Sender<ReactionOutcome>,
     },
+    /// A 💥 easter-egg reaction was **removed** from a message. When it was the
+    /// last 💥 on the current now-playing message, the burst ends and the
+    /// guild's volume goes back to its `!volume` setting. `remaining` is how
+    /// many 💥 reactions are still on the message (counted by the reaction
+    /// handler from a fresh fetch).
+    BlastRemoved {
+        /// The message the reaction was removed from.
+        message_id: Id<MessageMarker>,
+        /// The channel the message is in.
+        channel_id: Id<ChannelMarker>,
+        /// The user who removed the reaction (guaranteed not the bot).
+        user_id: Id<UserMarker>,
+        /// The reactor's current voice channel in this guild, if any.
+        reactor_channel: Option<Id<ChannelMarker>>,
+        /// How many 💥 reactions are still on the message.
+        remaining: u32,
+    },
 }
 
 /// What the actor did with a reaction on a message.
@@ -447,6 +472,11 @@ pub enum ReactionOutcome {
     /// action was performed; the reaction handler should clear the user's
     /// reaction so the control can be tapped again.
     Handled,
+    /// The reaction was on the current now-playing message and an easter-egg
+    /// action was performed whose reaction must stay in place (💥: the burst
+    /// lasts while the reaction is on the message, so the handler must not
+    /// clear it).
+    HandledKept,
     /// The reaction was not a now-playing control (another message, another
     /// emoji, or no now-playing message): leave the reaction alone.
     Ignored,
@@ -679,6 +709,32 @@ impl VoiceSessionManager {
         }
     }
 
+    /// Asks the guild's actor for its current now-playing message, if one is
+    /// posted.
+    ///
+    /// `None` when the guild has no actor, no now-playing message (nothing has
+    /// played, or the session ended and the message was deleted), or the actor
+    /// does not answer in time. The playback commands use this to reply to the
+    /// player message (referencing it) instead of the command message, falling
+    /// back to a normal reply when there is no player message.
+    pub async fn now_playing_message(
+        &self,
+        guild_id: Id<GuildMarker>,
+    ) -> Option<NowPlayingMessage> {
+        let tx = self.existing_sender(guild_id)?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if tx
+            .send(GuildCommand::CurrentNowPlaying { reply: reply_tx })
+            .is_err()
+        {
+            return None;
+        }
+        match tokio::time::timeout(REPLY_TIMEOUT, reply_rx).await {
+            Ok(Ok(message)) => message,
+            _ => None,
+        }
+    }
+
     /// Asks the supervisor to enqueue the tracks of a saved playlist in
     /// `guild_id` and waits for the reply (`!playlist play <name>`).
     ///
@@ -822,6 +878,32 @@ impl VoiceSessionManager {
             reply,
         })
         .await
+    }
+
+    /// Tells the guild's actor that a 💥 reaction was removed from a message,
+    /// with `remaining` how many 💥 reactions are still on it. The actor ends
+    /// the burst (restoring the guild's `!volume` setting) only when the
+    /// message is the current now-playing message, the remover is in the bot's
+    /// voice channel, and none remain. A guild with no voice actor is ignored.
+    pub fn blast_removed(
+        &self,
+        guild_id: Id<GuildMarker>,
+        message_id: Id<MessageMarker>,
+        channel_id: Id<ChannelMarker>,
+        user_id: Id<UserMarker>,
+        reactor_channel: Option<Id<ChannelMarker>>,
+        remaining: u32,
+    ) {
+        let Some(tx) = self.existing_sender(guild_id) else {
+            return;
+        };
+        let _ = tx.send(GuildCommand::BlastRemoved {
+            message_id,
+            channel_id,
+            user_id,
+            reactor_channel,
+            remaining,
+        });
     }
 }
 
@@ -1281,6 +1363,13 @@ struct GuildState {
     history: TrackHistory,
     /// This guild's playback volume.
     volume: GuildVolume,
+    /// Whether the 💥 easter-egg burst is active: the effective gain is
+    /// [`BLAST_VOLUME_PERCENT`] (above the `!volume` cap) instead of `volume`.
+    /// Set by a 💥 reaction on the now-playing message and cleared when the
+    /// last 💥 is removed (or a manual `!volume` overrides it). The `volume`
+    /// setting is never touched by the burst, so ending it restores the
+    /// pre-burst level with no snapshot.
+    blast: bool,
     /// Incremented every time a track start (or prepare) is launched; pump
     /// tasks and prepare results carry their generation so stale notifications
     /// are discarded.
@@ -1670,6 +1759,49 @@ impl GuildState {
             .is_some_and(|session| session.id == session_id)
     }
 
+    /// Applies the effective gain (the `!volume` setting, or the 💥 blast gain
+    /// while a burst is active) to the current track's pump, if one is playing
+    /// or paused. No-op when nothing is playing: the next track reads the
+    /// effective gain when its control is created.
+    fn apply_effective_volume(&mut self) {
+        let percent = self.effective_volume_percent();
+        match &self.playback {
+            Playback::Playing(active) | Playback::Paused(active) => {
+                active.control.set_volume_percent(percent);
+            }
+            Playback::Preparing(_) | Playback::Idle => {}
+        }
+    }
+
+    /// The gain the pump should apply right now: the 💥 blast gain while a
+    /// burst is active, otherwise the guild's `!volume` setting.
+    fn effective_volume_percent(&self) -> u16 {
+        effective_volume_percent(self.volume, self.blast)
+    }
+
+    /// Starts a 💥 burst if none is active. Returns whether it actually
+    /// started: a second 💥 while already blasting changes nothing (the
+    /// pre-burst level is the `!volume` setting, never re-snapshotted).
+    fn start_blast(&mut self) -> bool {
+        if self.blast {
+            return false;
+        }
+        self.blast = true;
+        self.apply_effective_volume();
+        true
+    }
+
+    /// Ends a 💥 burst if one is active, restoring the guild's `!volume`
+    /// setting as the effective gain. Returns whether a burst was ended.
+    fn end_blast(&mut self) -> bool {
+        if !self.blast {
+            return false;
+        }
+        self.blast = false;
+        self.apply_effective_volume();
+        true
+    }
+
     /// The `!leave` transition: drops the pending join and clears the queue,
     /// returning the pending join/play replies so the caller can signal that
     /// the join was cancelled. The live session (if any) is ended by the
@@ -1688,10 +1820,12 @@ impl GuildState {
         // A recovery belongs to the session that is ending.
         self.source_recovery = None;
         // The now-playing message belongs to the session that is ending: the
-        // caller deletes it and these slots start fresh.
+        // caller deletes it and these slots start fresh. Its 💥 reactions go
+        // with it, so any burst ends too (the volume setting itself is kept).
         self.notify_channel = None;
         self.now_playing_message = None;
         self.now_playing_rendered = NowPlayingShown::Nothing;
+        self.blast = false;
         (self.pending_reply.take(), self.pending_play.take())
     }
 
@@ -1783,6 +1917,9 @@ impl GuildActor {
                 GuildCommand::CurrentChannel { reply } => {
                     let _ = reply.send(self.state.session_channel());
                 }
+                GuildCommand::CurrentNowPlaying { reply } => {
+                    let _ = reply.send(self.state.now_playing_message);
+                }
                 GuildCommand::Skip { prefix, reply } => {
                     self.remember_prefix(&prefix);
                     let outcome = self.handle_skip(&prefix);
@@ -1871,6 +2008,22 @@ impl GuildActor {
                     // Answer the reaction handler first so it can clear the
                     // user's tap without waiting on the now-playing edit.
                     let _ = reply.send(outcome);
+                    self.sync_now_playing().await;
+                }
+                GuildCommand::BlastRemoved {
+                    message_id,
+                    channel_id,
+                    user_id,
+                    reactor_channel,
+                    remaining,
+                } => {
+                    self.handle_blast_removed(
+                        message_id,
+                        channel_id,
+                        user_id,
+                        reactor_channel,
+                        remaining,
+                    );
                     self.sync_now_playing().await;
                 }
             }
@@ -2157,11 +2310,12 @@ impl GuildActor {
     }
 
     /// Picks the reaction control action: when the reaction is on the guild's
-    /// current now-playing message, the emoji is a control, and the reactor is
-    /// in the bot's live voice channel ([`same_voice_channel`]), performs the
-    /// same action as the equivalent prefix command (through the same handler
-    /// functions, so `!pause` and ⏯ cannot drift apart) and reports `Handled`
-    /// so the reaction handler clears the user's reaction.
+    /// current now-playing message, the emoji is a control (or a hidden
+    /// easter egg, like 💥), and the reactor is in the bot's live voice channel
+    /// ([`same_voice_channel`]), performs the same action as the equivalent
+    /// prefix command (through the same handler functions, so `!pause` and ⏯
+    /// cannot drift apart) and reports `Handled` so the reaction handler clears
+    /// the user's reaction.
     ///
     /// `user_id` carries the reactor's id (logged only; the presence rule has
     /// no admin or permission bypass). A reactor outside the bot's channel is
@@ -2210,6 +2364,22 @@ impl GuildActor {
             ControlAction::Restart => self.handle_restart(&prefix),
             ControlAction::Shuffle => self.handle_shuffle(&prefix),
             ControlAction::Stop => self.handle_stop(&prefix),
+            // Easter egg (💥): crank the gain to the blast level, far above the
+            // `!volume` cap, so the audio distorts. The guild's `!volume`
+            // setting is untouched, so removing the last 💥 restores it. The
+            // reaction stays in place (`HandledKept`) because the burst lasts
+            // as long as the reaction is on the message.
+            ControlAction::Blast => {
+                let started = self.state.start_blast();
+                debug!(
+                    guild = %self.guild_id,
+                    %user_id,
+                    started,
+                    volume = self.state.effective_volume_percent(),
+                    "💥 Volume blasted to the maximum"
+                );
+                format!("Volume cranked to {BLAST_VOLUME_PERCENT}%")
+            }
         };
         debug!(
             guild = %self.guild_id,
@@ -2218,7 +2388,52 @@ impl GuildActor {
             %reply,
             "Now-playing reaction control acted"
         );
-        ReactionOutcome::Handled
+        if action == ControlAction::Blast {
+            ReactionOutcome::HandledKept
+        } else {
+            ReactionOutcome::Handled
+        }
+    }
+
+    /// Handles a 💥 reaction being removed from a message: when it was on the
+    /// guild's current now-playing message, the remover is in the bot's voice
+    /// channel ([`same_voice_channel`]), and none remain, the burst ends and
+    /// the guild's `!volume` setting is restored. Anything else is ignored.
+    fn handle_blast_removed(
+        &mut self,
+        message_id: Id<MessageMarker>,
+        channel_id: Id<ChannelMarker>,
+        user_id: Id<UserMarker>,
+        reactor_channel: Option<Id<ChannelMarker>>,
+        remaining: u32,
+    ) {
+        let Some(current) = self.state.now_playing_message else {
+            return;
+        };
+        if current.message_id != message_id || current.channel_id != channel_id {
+            return;
+        }
+        if !same_voice_channel(reactor_channel, self.state.session_channel()) {
+            debug!(
+                guild = %self.guild_id,
+                %user_id,
+                ?reactor_channel,
+                bot_channel = ?self.state.session_channel(),
+                "Ignored a 💥 reaction removal from outside the bot's voice channel"
+            );
+            return;
+        }
+        if !blast_ends(remaining) {
+            return;
+        }
+        if self.state.end_blast() {
+            debug!(
+                guild = %self.guild_id,
+                %user_id,
+                volume = self.state.effective_volume_percent(),
+                "The last 💥 was removed; volume restored"
+            );
+        }
     }
 
     /// Adds the control reactions to a freshly posted now-playing message,
@@ -3110,17 +3325,24 @@ impl GuildActor {
             VolumeRequest::Set { percent, clamped } => {
                 let volume = GuildVolume::clamped(percent);
                 let clamped_note = if clamped { " (maximum is 200%)" } else { "" };
+                // A manual `!volume` ends any active 💥 burst: the user's
+                // explicit choice wins, and the burst is cleared so the new
+                // setting is what plays (removing a 💥 later cannot restore
+                // an older level over it).
+                let was_blasting = std::mem::replace(&mut self.state.blast, false);
                 let changed = volume != self.state.volume;
                 self.state.volume = volume;
-                if !changed {
+                if !changed && !was_blasting {
                     return format!(
                         "Volume is already {}%{clamped_note}. Use `{prefix}volume <0-200>` to change it.",
                         volume.percent()
                     );
                 }
+                // Apply the (non-blast) setting to the live pump, including when
+                // the only change was ending a burst.
+                self.state.apply_effective_volume();
                 match &self.state.playback {
-                    Playback::Playing(active) | Playback::Paused(active) => {
-                        active.control.set_volume_percent(volume.percent());
+                    Playback::Playing(_) | Playback::Paused(_) => {
                         if self.state.playback.is_paused() {
                             return format!(
                                 "Volume set to {}%{clamped_note}. It applies when `{prefix}resume` continues playback.",
@@ -3311,7 +3533,8 @@ impl GuildActor {
                 // now carries that video id, so history, `!prev` and the
                 // now-playing view report the track that actually played.
                 track.source = QueuedSource::YouTube { video_id };
-                let control = PlaybackControl::new(spec.offset_ms, self.state.volume.percent());
+                let control =
+                    PlaybackControl::new(spec.offset_ms, self.state.effective_volume_percent());
                 if was_paused {
                     // A track recovered while the user had it paused comes back
                     // paused at the offset: the pump publishes silence until
@@ -3848,6 +4071,26 @@ fn note_channel_for(
     command_channel.or(system_channel)
 }
 
+/// The gain a pump applies right now: the 💥 blast gain while a burst is
+/// active, otherwise the guild's `!volume` setting. Pure so the blast overlay
+/// is unit-testable without an actor.
+#[must_use]
+fn effective_volume_percent(volume: GuildVolume, blast: bool) -> u16 {
+    if blast {
+        BLAST_VOLUME_PERCENT
+    } else {
+        u16::from(volume.percent())
+    }
+}
+
+/// Whether removing a 💥 from the now-playing message ends the burst: only
+/// when none are left on the message. Pure so the restore decision is
+/// unit-testable.
+#[must_use]
+fn blast_ends(remaining: u32) -> bool {
+    remaining == 0
+}
+
 /// Whether a user in `user_channel` may act on the bot's voice session in
 /// `bot_channel`: they must be in the same voice channel as the bot.
 ///
@@ -3869,7 +4112,9 @@ pub fn same_voice_channel(
 
 /// Whether a reaction belongs to this guild's now-playing message and, if so,
 /// which control action it stands for. Pure, so the "is this my message, and
-/// is this a control?" gate is unit-testable without an actor.
+/// is this a control?" gate is unit-testable without an actor. Includes the
+/// hidden easter eggs ([`now_playing::reaction_action`]), so 💥 is recognised
+/// on the player message without being one of the controls the bot adds.
 fn control_action_for(
     current: Option<NowPlayingMessage>,
     message_id: Id<MessageMarker>,
@@ -3880,7 +4125,7 @@ fn control_action_for(
     if current.message_id != message_id || current.channel_id != channel_id {
         return None;
     }
-    now_playing::reaction_control(emoji)
+    now_playing::reaction_action(emoji)
 }
 
 /// Watches a LiveKit room's event stream and tells the guild actor when the
@@ -4612,7 +4857,7 @@ mod tests {
             media: MediaSource::File(MediaFile::for_test(std::path::PathBuf::from(
                 "/nonexistent/media.bin",
             ))),
-            control: PlaybackControl::new(position_ms, state.volume.percent()),
+            control: PlaybackControl::new(position_ms, state.effective_volume_percent()),
             pump: pending_abort_handle(),
             retried: false,
         }
@@ -5655,6 +5900,47 @@ mod tests {
     }
 
     #[test]
+    fn the_blast_overlay_restores_the_volume_setting() {
+        // While blasting, the effective gain is the blast level, which is
+        // above the `!volume` cap; otherwise it is the guild's setting.
+        let volume = GuildVolume::clamped(80);
+        assert_eq!(effective_volume_percent(volume, false), 80);
+        assert_eq!(effective_volume_percent(volume, true), BLAST_VOLUME_PERCENT);
+        assert!(
+            effective_volume_percent(volume, true) > u16::from(MAX_VOLUME_PERCENT),
+            "the blast gain must exceed the !volume cap"
+        );
+        // Ending the burst restores the pre-burst setting (never snapshotted:
+        // the burst only overlays it).
+        assert_eq!(effective_volume_percent(volume, false), 80);
+
+        // The burst ends only when the last 💥 is removed.
+        assert!(blast_ends(0));
+        assert!(!blast_ends(1));
+        assert!(!blast_ends(5));
+
+        // State-level: a first blast flips the overlay on, a second does not
+        // re-snapshot, and ending restores the setting unchanged.
+        let mut state = GuildState {
+            volume: GuildVolume::clamped(80),
+            ..GuildState::default()
+        };
+        assert_eq!(state.effective_volume_percent(), 80);
+        assert!(state.start_blast());
+        assert_eq!(state.effective_volume_percent(), BLAST_VOLUME_PERCENT);
+        assert!(!state.start_blast(), "a second blast must be a no-op");
+        assert_eq!(state.volume.percent(), 80, "the setting is never touched");
+        assert!(state.end_blast());
+        assert_eq!(state.effective_volume_percent(), 80);
+        assert!(!state.end_blast(), "ending twice is a no-op");
+        // A leave drops the message (and its 💥 reactions) and the burst.
+        state.blast = true;
+        state.clear_for_leave();
+        assert!(!state.blast);
+        assert_eq!(state.volume.percent(), 80);
+    }
+
+    #[test]
     fn current_spec_tracks_the_offset() {
         let state = GuildState::default();
         let spec = state.current_spec(83_045);
@@ -5780,7 +6066,7 @@ mod tests {
             media: MediaSource::File(MediaFile::for_test(std::path::PathBuf::from(
                 "/nonexistent/media.bin",
             ))),
-            control: PlaybackControl::new(0, state.volume.percent()),
+            control: PlaybackControl::new(0, state.effective_volume_percent()),
             pump: pending_abort_handle(),
             retried: false,
         });
@@ -5935,6 +6221,18 @@ mod tests {
         // A non-control emoji on our message: not a control.
         assert_eq!(
             control_action_for(current, message, channel, &Emoji::Default("🎉".to_string())),
+            None
+        );
+        // The 💥 easter egg is recognised on our message (it is not one of the
+        // controls the bot adds, but a user adding it still gets the action).
+        let blast = Emoji::Default(now_playing::BLAST_EMOJI.to_string());
+        assert_eq!(
+            control_action_for(current, message, channel, &blast),
+            Some(ControlAction::Blast)
+        );
+        // ... and it still needs the right message: another message is ignored.
+        assert_eq!(
+            control_action_for(current, Id::new(8), channel, &blast),
             None
         );
         // No now-playing message at all: nothing to control.
