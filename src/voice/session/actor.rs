@@ -361,7 +361,7 @@ impl GuildActor {
             && let Err(err) = send_op4(&ctx, self.guild_id, None, connection_id.as_deref()).await
         {
             warn!(
-                %err,
+                ?err,
                 guild = %self.guild_id,
                 "Failed to send the voice-state update when leaving"
             );
@@ -444,7 +444,7 @@ impl GuildActor {
                             // the fresh post below brings the card back.
                             debug!(
                                 guild = %self.guild_id,
-                                %err,
+                                ?err,
                                 "Failed to edit the now-playing message; reposting it"
                             );
                             self.state.now_playing_message = None;
@@ -477,7 +477,7 @@ impl GuildActor {
                             self.add_control_reactions(&ctx, channel_id, message_id);
                         }
                         Ok(Err(err)) => {
-                            debug!(guild = %self.guild_id, %err, "Failed to post the now-playing message");
+                            debug!(guild = %self.guild_id, ?err, "Failed to post the now-playing message");
                             return;
                         }
                         Err(_) => {
@@ -797,7 +797,7 @@ impl GuildActor {
             }
             Err(err) => {
                 warn!(
-                    %err,
+                    ?err,
                     guild = %self.guild_id,
                     "Failed to connect to the voice server"
                 );
@@ -811,11 +811,18 @@ impl GuildActor {
                 // path do the same), instead of leaving it "playing" with
                 // nowhere to go and `!skip`/`!stop` reporting "not connected".
                 self.state.suspend_playback();
+                // Fixed user-facing text: the error's frames name the resolved
+                // LiveKit endpoint, which is an operator detail (logged above)
+                // and not something a guild channel should see.
                 if let Some(reply) = reply {
-                    let _ = reply.send(format!("Failed to connect to the voice server: {err}"));
+                    let _ = reply.send(
+                        "Could not connect to the voice server. Try again in a moment.".to_string(),
+                    );
                 }
                 if let Some(play) = play {
-                    play.send_reply(format!("Failed to connect to the voice server: {err}"));
+                    play.send_reply(
+                        "Could not connect to the voice server. Try again in a moment.".to_string(),
+                    );
                 }
                 if self.state.is_recovering() {
                     self.fail_source_recovery();
@@ -2213,7 +2220,8 @@ impl GuildActor {
             match tokio::time::timeout(NOTE_TIMEOUT, ctx.get_http_client().execute(request)).await {
                 Ok(Ok(_)) => {}
                 Ok(Err(err)) => {
-                    debug!(%err, %channel_id, "Failed to post a voice system note");
+                    let err = crate::error::execute::<()>(Err(err));
+                    debug!(?err, %channel_id, "Failed to post a voice system note");
                 }
                 Err(_) => {
                     debug!(%channel_id, "Timed out posting a voice system note");

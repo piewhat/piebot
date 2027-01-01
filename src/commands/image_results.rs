@@ -36,6 +36,8 @@ use fluxer_neptunium::{
     prelude::*,
 };
 
+use exn::ResultExt;
+
 use crate::{
     context::BotContext,
     error::{AppError, Result},
@@ -283,8 +285,8 @@ pub async fn add_control_reaction(
         .message_id(message_id)
         .reaction(Reaction::Unicode(emoji.to_string()))
         .build();
-    if let Err(err) = fluxer.get_http_client().execute(request).await {
-        tracing::debug!(%err, %message_id, emoji, "Failed to add an image-browse reaction");
+    if let Err(err) = crate::error::execute(fluxer.get_http_client().execute(request).await) {
+        tracing::debug!(?err, %message_id, emoji, "Failed to add an image-browse reaction");
     }
 }
 
@@ -304,11 +306,8 @@ async fn edit_message(
         message_id,
         body,
     };
-    fluxer
-        .get_http_client()
-        .execute(request)
-        .await
-        .map_err(|err| AppError::internal(format!("Failed to edit the image message: {err}")))?;
+    crate::error::execute(fluxer.get_http_client().execute(request).await)
+        .or_raise(|| AppError::internal("Failed to edit the image message"))?;
     Ok(())
 }
 
@@ -328,8 +327,8 @@ async fn clear_user_reaction(
         .reaction(Reaction::from(emoji.clone()))
         .target(user_id)
         .build();
-    if let Err(err) = fluxer.get_http_client().execute(request).await {
-        tracing::debug!(%err, %message_id, "Failed to remove an image-browse reaction");
+    if let Err(err) = crate::error::execute(fluxer.get_http_client().execute(request).await) {
+        tracing::debug!(?err, %message_id, "Failed to remove an image-browse reaction");
     }
 }
 

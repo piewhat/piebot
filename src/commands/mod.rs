@@ -151,7 +151,7 @@ impl EventHandler for Handler {
         if let Err(err) =
             starboard::handle_message_delete(Arc::clone(&self.ctx), &ctx, &event).await
         {
-            tracing::warn!(%err, "Starboard message-delete handling failed");
+            tracing::warn!(?err, "Starboard message-delete handling failed");
         }
         // Drop a deleted `!image` post's result list so its arrows cannot flip
         // a message that no longer exists.
@@ -166,14 +166,14 @@ impl EventHandler for Handler {
     ) -> std::result::Result<(), EventError> {
         if let Err(err) = starboard::handle_reaction_add(Arc::clone(&self.ctx), &ctx, &event).await
         {
-            tracing::warn!(%err, "Starboard reaction-add handling failed");
+            tracing::warn!(?err, "Starboard reaction-add handling failed");
         }
         // Voice reaction controls: the now-playing message's reactions drive
         // pause/skip/prev/restart/stop. The handler only routes the reaction to
         // the guild actor (which owns the voice state); the actor decides
         // whether this message is its now-playing message.
         if let Err(err) = voice::handle_reaction_add(self.ctx.as_ref(), &ctx, &event).await {
-            tracing::warn!(%err, "Voice reaction-add handling failed");
+            tracing::warn!(?err, "Voice reaction-add handling failed");
         }
         // Image browse arrows: an arrow tap on a tracked `!image` message edits
         // it to the previous/next result. The handler checks the message is a
@@ -181,7 +181,7 @@ impl EventHandler for Handler {
         // is ignored.
         if let Err(err) = image_results::handle_reaction_add(self.ctx.as_ref(), &ctx, &event).await
         {
-            tracing::warn!(%err, "Image reaction-add handling failed");
+            tracing::warn!(?err, "Image reaction-add handling failed");
         }
         Ok(())
     }
@@ -194,14 +194,14 @@ impl EventHandler for Handler {
         if let Err(err) =
             starboard::handle_reaction_remove(Arc::clone(&self.ctx), &ctx, &event).await
         {
-            tracing::warn!(%err, "Starboard reaction-remove handling failed");
+            tracing::warn!(?err, "Starboard reaction-remove handling failed");
         }
         // Voice reaction controls: removing the last 💥 easter-egg reaction from
         // the now-playing message ends the volume blast and restores the guild's
         // `!volume` setting. The handler only routes to the guild actor, which
         // checks the message and the voice-presence rule.
         if let Err(err) = voice::handle_reaction_remove(self.ctx.as_ref(), &ctx, &event).await {
-            tracing::warn!(%err, "Voice reaction-remove handling failed");
+            tracing::warn!(?err, "Voice reaction-remove handling failed");
         }
         Ok(())
     }

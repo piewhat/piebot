@@ -68,16 +68,16 @@ async fn get_message(
     channel_id: Id<ChannelMarker>,
     message_id: Id<MessageMarker>,
 ) -> Result<Message> {
-    fluxer
-        .get_http_client()
-        .execute(FetchMessage {
-            channel_id,
-            message_id,
-        })
-        .await
-        .or_raise(|| {
-            crate::error::AppError::internal(format!("Failed to fetch message {message_id}"))
-        })
+    crate::error::execute(
+        fluxer
+            .get_http_client()
+            .execute(FetchMessage {
+                channel_id,
+                message_id,
+            })
+            .await,
+    )
+    .or_raise(|| crate::error::AppError::internal(format!("Failed to fetch message {message_id}")))
 }
 
 /// Finds the ID of the channel named "starboard" in the given guild.
@@ -101,13 +101,15 @@ pub async fn find_starboard_channel(
             .ok_or_else(|| missing_channel_error(guild_id))?);
     }
 
-    let channels = fluxer
-        .get_http_client()
-        .execute(ListGuildChannels { guild_id })
-        .await
-        .or_raise(|| {
-            crate::error::AppError::internal(format!("Failed to list channels of guild {guild_id}"))
-        })?;
+    let channels = crate::error::execute(
+        fluxer
+            .get_http_client()
+            .execute(ListGuildChannels { guild_id })
+            .await,
+    )
+    .or_raise(|| {
+        crate::error::AppError::internal(format!("Failed to list channels of guild {guild_id}"))
+    })?;
 
     let channel = channels.iter().find(|c| {
         c.name.as_deref() == Some(STARBOARD_CHANNEL_NAME)
@@ -203,38 +205,40 @@ async fn upsert_starboard_entry(
     let embed = format_starboard_embed(ctx, message, stars);
 
     if let Some(entry) = lookup_entry(ctx, message.id).await? {
-        fluxer
-            .get_http_client()
-            .execute(EditMessage {
-                channel_id: entry.channel_id,
-                message_id: entry.message_id,
-                body: EditMessageBody::builder()
-                    .content(message.content.clone())
-                    .embeds(vec![embed])
-                    .allowed_mentions(crate::mentions::suppressed())
-                    .build(),
-            })
-            .await
-            .or_raise(|| {
-                crate::error::AppError::internal("Failed to update the starboard message")
-            })?;
+        crate::error::execute(
+            fluxer
+                .get_http_client()
+                .execute(EditMessage {
+                    channel_id: entry.channel_id,
+                    message_id: entry.message_id,
+                    body: EditMessageBody::builder()
+                        .content(message.content.clone())
+                        .embeds(vec![embed])
+                        .allowed_mentions(crate::mentions::suppressed())
+                        .build(),
+                })
+                .await,
+        )
+        .or_raise(|| crate::error::AppError::internal("Failed to update the starboard message"))?;
         return Ok(());
     }
 
     let starboard_channel_id = find_starboard_channel(ctx, fluxer, guild_id).await?;
 
-    let sent = fluxer
-        .get_http_client()
-        .execute(CreateMessage {
-            channel_id: starboard_channel_id,
-            message: CreateMessageBody::builder()
-                .content(message.content.clone())
-                .embeds(vec![embed])
-                .allowed_mentions(crate::mentions::suppressed())
-                .build(),
-        })
-        .await
-        .or_raise(|| crate::error::AppError::internal("Failed to create the starboard message"))?;
+    let sent = crate::error::execute(
+        fluxer
+            .get_http_client()
+            .execute(CreateMessage {
+                channel_id: starboard_channel_id,
+                message: CreateMessageBody::builder()
+                    .content(message.content.clone())
+                    .embeds(vec![embed])
+                    .allowed_mentions(crate::mentions::suppressed())
+                    .build(),
+            })
+            .await,
+    )
+    .or_raise(|| crate::error::AppError::internal("Failed to create the starboard message"))?;
 
     starboard_db::save_starboard_entry(
         &ctx.services.db,
@@ -303,15 +307,19 @@ pub async fn handle_message_delete(
     };
 
     // Best effort: the starboard message may have been deleted by hand.
-    if let Err(err) = fluxer
-        .get_http_client()
-        .execute(DeleteMessage {
-            channel_id: entry.channel_id,
-            message_id: entry.message_id,
-        })
-        .await
-    {
-        tracing::debug!(%err, "Could not delete the starboard message for a deleted original");
+    if let Err(err) = crate::error::execute(
+        fluxer
+            .get_http_client()
+            .execute(DeleteMessage {
+                channel_id: entry.channel_id,
+                message_id: entry.message_id,
+            })
+            .await,
+    ) {
+        tracing::debug!(
+            ?err,
+            "Could not delete the starboard message for a deleted original"
+        );
     }
 
     starboard_db::delete_starboard_entry(&ctx.services.db, DbId::new(event.id).as_i64()).await?;
@@ -343,16 +351,16 @@ pub async fn handle_reaction_remove(
     let stars = star_count(&message);
 
     if stars < STAR_THRESHOLD {
-        fluxer
-            .get_http_client()
-            .execute(DeleteMessage {
-                channel_id: entry.channel_id,
-                message_id: entry.message_id,
-            })
-            .await
-            .or_raise(|| {
-                crate::error::AppError::internal("Failed to delete the starboard message")
-            })?;
+        crate::error::execute(
+            fluxer
+                .get_http_client()
+                .execute(DeleteMessage {
+                    channel_id: entry.channel_id,
+                    message_id: entry.message_id,
+                })
+                .await,
+        )
+        .or_raise(|| crate::error::AppError::internal("Failed to delete the starboard message"))?;
 
         starboard_db::delete_starboard_entry(
             &ctx.services.db,
@@ -362,21 +370,21 @@ pub async fn handle_reaction_remove(
         ctx.starboard.entries.remove(&event.message_id);
     } else {
         let embed = format_starboard_embed(&ctx, &message, stars);
-        fluxer
-            .get_http_client()
-            .execute(EditMessage {
-                channel_id: entry.channel_id,
-                message_id: entry.message_id,
-                body: EditMessageBody::builder()
-                    .content(message.content.clone())
-                    .embeds(vec![embed])
-                    .allowed_mentions(crate::mentions::suppressed())
-                    .build(),
-            })
-            .await
-            .or_raise(|| {
-                crate::error::AppError::internal("Failed to update the starboard message")
-            })?;
+        crate::error::execute(
+            fluxer
+                .get_http_client()
+                .execute(EditMessage {
+                    channel_id: entry.channel_id,
+                    message_id: entry.message_id,
+                    body: EditMessageBody::builder()
+                        .content(message.content.clone())
+                        .embeds(vec![embed])
+                        .allowed_mentions(crate::mentions::suppressed())
+                        .build(),
+                })
+                .await,
+        )
+        .or_raise(|| crate::error::AppError::internal("Failed to update the starboard message"))?;
     }
 
     Ok(())

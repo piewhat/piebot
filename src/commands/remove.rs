@@ -99,8 +99,8 @@ async fn handle_list(
             // contains the caller's own entries, which they may already see
             // via `!wisdom`, so this does not leak anyone else's data.
             for chunk in &messages {
-                if let Err(err) = message.reply(fluxer, chunk.clone()).await {
-                    tracing::warn!(%err, "Failed to send listing chunk in guild");
+                if let Err(err) = crate::error::fluxer(message.reply(fluxer, chunk.clone()).await) {
+                    tracing::warn!(?err, "Failed to send listing chunk in guild");
                     break;
                 }
             }

@@ -45,6 +45,8 @@ use fluxer_neptunium::{
     },
 };
 
+use exn::ResultExt;
+
 use crate::error::Result;
 use crate::voice::queue::{QueuedTrack, display_author, format_duration};
 
@@ -316,15 +318,8 @@ pub async fn post_now_playing(
         .channel_id(channel_id)
         .message(body)
         .build();
-    let sent = fluxer
-        .get_http_client()
-        .execute(request)
-        .await
-        .map_err(|err| {
-            crate::error::AppError::internal(format!(
-                "Failed to post the now-playing message: {err}"
-            ))
-        })?;
+    let sent = crate::error::execute(fluxer.get_http_client().execute(request).await)
+        .or_raise(|| crate::error::AppError::internal("Failed to post the now-playing message"))?;
     Ok(sent.id)
 }
 
@@ -341,8 +336,8 @@ pub async fn add_control_reaction(
         .message_id(message_id)
         .reaction(Reaction::Unicode(emoji.to_string()))
         .build();
-    if let Err(err) = fluxer.get_http_client().execute(request).await {
-        tracing::debug!(%err, %message_id, emoji, "Failed to add a now-playing control reaction");
+    if let Err(err) = crate::error::execute(fluxer.get_http_client().execute(request).await) {
+        tracing::debug!(?err, %message_id, emoji, "Failed to add a now-playing control reaction");
     }
 }
 
@@ -362,15 +357,8 @@ pub async fn edit_now_playing(
         message_id,
         body,
     };
-    fluxer
-        .get_http_client()
-        .execute(request)
-        .await
-        .map_err(|err| {
-            crate::error::AppError::internal(format!(
-                "Failed to edit the now-playing message: {err}"
-            ))
-        })?;
+    crate::error::execute(fluxer.get_http_client().execute(request).await)
+        .or_raise(|| crate::error::AppError::internal("Failed to edit the now-playing message"))?;
     Ok(())
 }
 
@@ -394,8 +382,8 @@ pub async fn clear_user_reaction(
         .reaction(reaction)
         .target(user_id)
         .build();
-    if let Err(err) = fluxer.get_http_client().execute(request).await {
-        tracing::debug!(%err, %message_id, "Failed to remove a now-playing control reaction");
+    if let Err(err) = crate::error::execute(fluxer.get_http_client().execute(request).await) {
+        tracing::debug!(?err, %message_id, "Failed to remove a now-playing control reaction");
     }
 }
 
@@ -424,9 +412,9 @@ pub async fn delete_now_playing(
         channel_id: message.channel_id,
         message_id: message.message_id,
     };
-    if let Err(err) = fluxer.get_http_client().execute(request).await {
+    if let Err(err) = crate::error::execute(fluxer.get_http_client().execute(request).await) {
         tracing::debug!(
-            %err,
+            ?err,
             message_id = %message.message_id,
             "Failed to delete the now-playing message"
         );

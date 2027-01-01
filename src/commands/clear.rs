@@ -24,7 +24,6 @@
 //! The invoking `!clear` message is never deleted: fetching `before` it keeps
 //! it out of the candidate set and leaves it in place for the summary reply.
 
-use exn::Exn;
 use fluxer_neptunium::{
     cache::{CacheValue, CachedMessage},
     client::ClientError,
@@ -91,23 +90,21 @@ pub async fn handle(
         limit: count,
         before: message.id,
     };
-    let raw_messages = match fluxer.get_http_client().execute(endpoint).await {
+    let raw_messages = match crate::error::execute(fluxer.get_http_client().execute(endpoint).await)
+    {
         Ok(messages) => messages,
         Err(err) => {
-            let err = ClientError::from(err);
             // A 403 means the bot itself cannot read the channel; the caller
             // cannot fix that, so say whose permission is missing.
-            if matches!(err, ClientError::HttpForbidden(_)) {
+            if matches!(*err, AppError::Fluxer(ClientError::HttpForbidden(_))) {
                 crate::error::fluxer(message.reply(fluxer, permission_error()).await)?;
                 return Ok(());
             }
             // Keep the `ClientError` in the chain (as an `AppError::Fluxer`
             // frame) instead of flattening the API detail into a string.
-            return Err(
-                Exn::new(AppError::Fluxer(err)).raise(AppError::internal(format!(
-                    "Failed to fetch messages in channel {channel_id}"
-                ))),
-            );
+            return Err(err.raise(AppError::internal(format!(
+                "Failed to fetch messages in channel {channel_id}"
+            ))));
         }
     };
     // Mirror what `ListChannelMessages`' cached execution does: insert every
@@ -211,9 +208,9 @@ async fn delete_messages(
     }
 
     let ids: Vec<Id<MessageMarker>> = messages.iter().map(|msg| msg.id).collect();
-    if let Err(err) = channel_id.bulk_delete_messages(fluxer, ids).await {
+    if let Err(err) = crate::error::fluxer(channel_id.bulk_delete_messages(fluxer, ids).await) {
         tracing::warn!(
-            %err,
+            ?err,
             count = messages.len(),
             "Bulk delete failed; falling back to per-message deletes"
         );
@@ -224,10 +221,10 @@ async fn delete_messages(
     let mut deleted = 0usize;
     let mut failed = 0usize;
     for msg in messages {
-        match msg.delete(fluxer).await {
+        match crate::error::fluxer(msg.delete(fluxer).await) {
             Ok(()) => deleted += 1,
             Err(err) => {
-                tracing::warn!(%err, message_id = %msg.id, "Failed to delete message");
+                tracing::warn!(?err, message_id = %msg.id, "Failed to delete message");
                 failed += 1;
             }
         }

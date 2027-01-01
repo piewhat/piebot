@@ -158,10 +158,14 @@ pub(super) struct LiveRoom {
 /// Connects to the LiveKit endpoint from the grant (or the operator's
 /// `LIVEKIT_URL` override — see [`LiveKitConnectConfig`]) and publishes the
 /// audio track, returning the connected room (the caller spawns the pump).
+///
+/// The failures carry fixed messages: the resolved endpoint and its source
+/// are an operator detail, so they are logged here (see the `warn!` calls) and
+/// never become part of the error text a guild channel can see.
 pub(super) async fn connect_room(
     event: &VoiceServerUpdate,
     config: &LiveKitConnectConfig,
-) -> std::result::Result<LiveRoom, AppError> {
+) -> Result<LiveRoom> {
     let resolved = config.resolve(&event.endpoint, &event.token);
 
     // Token precedence: self-minted (when LIVEKIT_API_KEY/SECRET are set) >
@@ -193,7 +197,13 @@ pub(super) async fn connect_room(
                 "Minting a LiveKit join token from LIVEKIT_API_KEY/SECRET"
             );
             livekit_connect::mint_join_token(creds, &identity, &room).map_err(|err| {
-                AppError::config(format!("Failed to mint a LiveKit join token: {err}"))
+                warn!(
+                    endpoint = resolved.url,
+                    url_source = resolved.source.as_str(),
+                    ?err,
+                    "Failed to mint a LiveKit join token"
+                );
+                exn::Exn::new(err).raise(AppError::config("Failed to mint a LiveKit join token"))
             })?
         }
         None => resolved.token.unwrap_or_default().to_string(),
@@ -218,18 +228,21 @@ pub(super) async fn connect_room(
     )
     .await
     .map_err(|_| {
-        AppError::internal(format!(
-            "LiveKit connect timed out (endpoint: {}, source: {})",
-            resolved.url,
-            resolved.source.as_str()
-        ))
+        warn!(
+            endpoint = resolved.url,
+            url_source = resolved.source.as_str(),
+            "LiveKit connect timed out"
+        );
+        exn::Exn::new(AppError::internal("LiveKit connect timed out"))
     })?;
     let (room, events) = connected.map_err(|err| {
-        AppError::internal(format!(
-            "LiveKit connect failed: {err} (endpoint: {}, source: {})",
-            resolved.url,
-            resolved.source.as_str()
-        ))
+        warn!(
+            endpoint = resolved.url,
+            url_source = resolved.source.as_str(),
+            ?err,
+            "LiveKit connect failed"
+        );
+        exn::Exn::new(err).raise(AppError::internal("LiveKit connect failed"))
     })?;
 
     // Create the audio source and publish it. Every pump (silence or music)
@@ -264,14 +277,25 @@ pub(super) async fn connect_room(
     match tokio::time::timeout(NETWORK_TIMEOUT, publish).await {
         Ok(Ok(_)) => {}
         Ok(Err(err)) => {
-            return Err(AppError::internal(format!(
-                "Failed to publish the audio track: {err}"
-            )));
+            warn!(
+                endpoint = resolved.url,
+                url_source = resolved.source.as_str(),
+                ?err,
+                "Failed to publish the audio track"
+            );
+            return Err(
+                exn::Exn::new(err).raise(AppError::internal("Failed to publish the audio track"))
+            );
         }
         Err(_) => {
-            return Err(AppError::internal(
-                "Publishing the audio track timed out.".to_string(),
-            ));
+            warn!(
+                endpoint = resolved.url,
+                url_source = resolved.source.as_str(),
+                "Publishing the audio track timed out"
+            );
+            return Err(exn::Exn::new(AppError::internal(
+                "Publishing the audio track timed out",
+            )));
         }
     }
 
