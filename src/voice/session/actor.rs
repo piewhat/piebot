@@ -40,7 +40,7 @@ use super::reply::{
 };
 use super::state::{
     ActiveTrack, BotVoiceState, GuildState, GuildVolume, Lookup, LookupTracks,
-    MAX_CONSECUTIVE_START_FAILURES, NowPlayingShown, Playback, PlaybackChange, Preparing,
+    MAX_CONSECUTIVE_START_FAILURES, NowPlayingShown, Playback, PlaybackChange, Prefetch, Preparing,
     PumpReport, SourceClosedAction, SourceRecovery, blast_ends, bot_voice_state_action,
     control_action_for, note_channel_for, same_voice_channel, source_closed_action,
     unprompted_move_target,
@@ -183,6 +183,10 @@ impl GuildActor {
                     self.handle_prepared(generation, outcome);
                     self.sync_now_playing().await;
                 }
+                GuildCommand::Prefetched {
+                    track_identity,
+                    outcome,
+                } => self.handle_prefetched(track_identity, outcome),
                 GuildCommand::LookupDone { generation, result } => {
                     self.handle_lookup_done(generation, result);
                     self.sync_now_playing().await;
@@ -1188,6 +1192,12 @@ impl GuildActor {
         self.state.queue.push(held);
         if !started {
             let _ = self.kick_start();
+        } else {
+            // The held tracks went back in front of the queue: keep only a
+            // prefetch that is still for the front, and start one if there is
+            // none (the queue was empty before).
+            self.state.retain_prefetch_for_front();
+            self.launch_prefetch();
         }
     }
 
@@ -1273,6 +1283,9 @@ impl GuildActor {
             let first = tracks[0].clone();
             let extra = tracks.len() - 1;
             let outcome = self.state.queue.push(tracks);
+            // A track just became the queued next one: if nothing is
+            // prefetched yet (the queue was empty), start fetching it now.
+            self.launch_prefetch();
             if outcome.accepted == 0 {
                 format!(
                     "The queue is full ({} tracks); nothing was added.",
@@ -1579,6 +1592,9 @@ impl GuildActor {
             return "Not connected to voice in this server.".to_string();
         }
         let shuffled = self.state.queue.shuffle();
+        // The front of the queue may have changed: a prefetch for what used to
+        // be next is dropped instead of downloading a track that moved back.
+        self.state.retain_prefetch_for_front();
         if shuffled == 0 {
             return if self.state.queue.is_empty() {
                 format!(
@@ -1611,7 +1627,9 @@ impl GuildActor {
             Playback::Preparing(preparing) => {
                 // No media yet: cancel the fetch and start the same track over
                 // from the beginning.
-                preparing.abort.abort();
+                if let Some(abort) = preparing.abort {
+                    abort.abort();
+                }
                 self.state.next_generation();
                 let track = preparing.track;
                 self.launch_prepare(
@@ -1833,9 +1851,49 @@ impl GuildActor {
         // start begins at 0:00.
         let resume = self.state.take_recovery_resume_for(&track.identity());
         let spec = self.state.current_spec(resume.offset_ms);
-        self.launch_prepare(track.clone(), spec, PlaybackChange::Play);
-        self.state.mark_preparing_paused(resume.paused);
+        // A prefetch made for exactly this track (the front of the queue while
+        // the previous track played) has its media in hand, so the handover
+        // goes straight to the decoder. Anything else (no prefetch, one for a
+        // different track, one still downloading, or a file that is gone)
+        // takes the ordinary prepare path.
+        match self.state.take_prefetch_for(&track.identity()) {
+            Some(outcome) => {
+                self.start_prefetched(track.clone(), spec, resume.paused, outcome);
+            }
+            None => {
+                self.launch_prepare(track.clone(), spec, PlaybackChange::Play);
+                self.state.mark_preparing_paused(resume.paused);
+            }
+        }
         Some(track)
+    }
+
+    /// Starts `track` from a prefetched outcome: the same settlement the
+    /// prepare path reaches when the media arrives, entered directly because
+    /// the media is already in hand. The generation, the prepare's slot and
+    /// the failure handling are the ordinary ones: the silence covers the
+    /// handover, the outcome goes through [`Self::handle_prepared`] (so a
+    /// prefetched failure counts as a start failure exactly like a live one),
+    /// and the decoder starts from `spec`.
+    fn start_prefetched(
+        &mut self,
+        track: QueuedTrack,
+        spec: PlaybackSpec,
+        paused: bool,
+        outcome: PreparedOutcome,
+    ) {
+        if let Some(session) = self.state.session.as_mut() {
+            session.pump.abort();
+            session.source.clear_buffer();
+            // No gap to cover with a silence task: `handle_prepared` starts
+            // the music pump on the next line, so nothing else publishes.
+        }
+        let generation = self.state.next_generation();
+        self.state.set_playback(
+            Playback::Preparing(Preparing::ready(generation, track, spec, paused)),
+            PlaybackChange::Play,
+        );
+        self.handle_prepared(generation, outcome);
     }
 
     /// Spawns the prepare task for `track`: it matches the track to a YouTube
@@ -1898,6 +1956,10 @@ impl GuildActor {
                 outcome,
             });
         });
+        // The launched track is no longer the queued next track (it was taken
+        // off the front, or is a replay of the current one), so a prefetch for
+        // something that is no longer next is dropped and its task aborted.
+        self.state.retain_prefetch_for_front();
         self.state.set_playback(
             Playback::Preparing(Preparing {
                 generation,
@@ -1905,10 +1967,72 @@ impl GuildActor {
                 spec,
                 retried,
                 paused: false,
-                abort: handle.abort_handle(),
+                abort: Some(handle.abort_handle()),
             }),
             reason,
         );
+    }
+
+    /// Starts prefetching the front of the pending queue: the same
+    /// match-and-download the start path runs, done while the current track
+    /// plays so the next one has its media in hand when this one ends (the
+    /// gap between tracks drops to the handover). Nothing is removed from the
+    /// queue: the track keeps its place and an ordinary start still runs if
+    /// the prefetch is gone by then.
+    ///
+    /// Only a live session with a track actually playing prefetches, and only
+    /// when nothing is prefetched already; the outcome arrives as
+    /// [`GuildCommand::Prefetched`].
+    fn launch_prefetch(&mut self) {
+        if !self.state.is_live() {
+            return;
+        }
+        // Only a track that has actually started is touched: prefetching while
+        // a prepare is still in flight would run two downloads at once for the
+        // one gap that prefetching cannot shorten anyway.
+        if self.state.playback.started_track().is_none() {
+            return;
+        }
+        if self.state.prefetch.is_some() {
+            return;
+        }
+        let Some(next) = self.state.queue.pending().first() else {
+            return;
+        };
+        let identity = next.identity();
+        let track = next.clone();
+        let ytdlp = self.ytdlp.clone();
+        let tx = self.tx.clone();
+        let catalog = self.catalog.clone();
+        let cache = self.resolve_cache.clone();
+        let reported = identity.clone();
+        let handle = tokio::spawn(async move {
+            let outcome = prepare_track(&track, catalog.as_ref(), &cache, &ytdlp).await;
+            let _ = tx.send(GuildCommand::Prefetched {
+                track_identity: reported,
+                outcome,
+            });
+        });
+        debug!(
+            guild = %self.guild_id,
+            track = %identity,
+            "Prefetching the next queued track while the current one plays"
+        );
+        self.state.prefetch = Some(Prefetch::in_flight(identity, handle.abort_handle()));
+    }
+
+    /// Handles the result of a prefetch task: the prepared media (or failure)
+    /// of the queued next track, kept until that track starts. A result for a
+    /// prefetch that was discarded or replaced (a skip, a shuffle, a new front)
+    /// is dropped.
+    fn handle_prefetched(&mut self, track_identity: String, outcome: PreparedOutcome) {
+        if !self.state.complete_prefetch(&track_identity, outcome) {
+            debug!(
+                guild = %self.guild_id,
+                track = %track_identity,
+                "Discarding a prefetch result that is no longer wanted"
+            );
+        }
     }
 
     /// Handles the result of a prepare task. A result whose generation is stale
@@ -2035,6 +2159,9 @@ impl GuildActor {
                 self.state
                     .set_playback_from("Preparing", started, PlaybackChange::Prepared);
                 self.state.reset_start_failures();
+                // The track is playing: start fetching the queued next one now
+                // so the handover when this one ends has its media in hand.
+                self.launch_prefetch();
                 info!(
                     guild = %self.guild_id,
                     title = %track.title,
@@ -2499,6 +2626,9 @@ impl GuildActor {
     /// Keeps the published microphone track alive with silence while the bot is
     /// connected but has no active music. No audible tone is generated.
     fn play_idle_silence(&mut self) {
+        // Nothing is playing any more: a prefetch of what used to be next has
+        // nothing to hand over to (its task is aborted too).
+        self.state.discard_prefetch();
         if let Some(active) = self.state.session.as_mut() {
             active.pump.abort();
             active.source.clear_buffer();

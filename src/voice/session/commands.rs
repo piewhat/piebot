@@ -310,6 +310,16 @@ pub(super) enum GuildCommand {
         /// What the prepare produced.
         outcome: PreparedOutcome,
     },
+    /// A prefetch task finished matching and opening the queued next track's
+    /// media while the current one played. `track_identity` says which queued
+    /// track it was for: a result for a track that is no longer next (a skip,
+    /// a shuffle, a new front) is discarded.
+    Prefetched {
+        /// The identity of the queued track the prefetch was started for.
+        track_identity: String,
+        /// What the prefetch produced.
+        outcome: PreparedOutcome,
+    },
     /// A lookup task finished resolving a `!play` query through the catalog.
     /// `generation` discards a result whose lookup was cancelled (`!skip`,
     /// `!stop`, `!leave`) or superseded by a newer `!play` before it arrived.

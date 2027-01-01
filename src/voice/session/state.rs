@@ -24,6 +24,7 @@ use tracing::{debug, info};
 
 use super::commands::PendingPlay;
 use super::connection::{ActiveSession, PendingJoin};
+use super::queries::PreparedOutcome;
 use crate::voice::{
     ffmpeg::{
         BLAST_VOLUME_PERCENT, DEFAULT_VOLUME_PERCENT, MAX_VOLUME_PERCENT, PlaybackControl,
@@ -58,8 +59,75 @@ pub(super) struct Preparing {
     /// Whether the started track should come up paused (a `SourceClosed`
     /// recovery of a track the user had paused).
     pub(super) paused: bool,
-    /// Aborted by `!skip`, `!stop`, `!leave`, or a newer start.
-    pub(super) abort: AbortHandle,
+    /// Aborted by `!skip`, `!stop`, `!leave`, or a newer start. `None` when
+    /// the media is already in hand (the outcome of a consumed prefetch), so
+    /// there is no task left to cancel: it is settled immediately.
+    pub(super) abort: Option<AbortHandle>,
+}
+
+impl Preparing {
+    /// A prepare whose media is already in hand: the next track was
+    /// prefetched while the current one played, so there is nothing to wait
+    /// for and no task to abort. Settled by the actor at once, exactly as if
+    /// its prepare had just reported.
+    pub(super) fn ready(
+        generation: u64,
+        track: QueuedTrack,
+        spec: PlaybackSpec,
+        paused: bool,
+    ) -> Self {
+        Self {
+            generation,
+            track,
+            spec,
+            retried: false,
+            paused,
+            abort: None,
+        }
+    }
+}
+
+/// The prefetch of the queued track behind the one playing: the same
+/// match-and-download the start path runs, done early so the next track has
+/// its media in hand when the current one ends (the gap between tracks drops
+/// to the handover).
+///
+/// At most one prefetch exists at a time, and only for the front of the
+/// pending queue: a skip, `!stop`, `!prev`, a shuffle or a new front track
+/// drops it (and aborts the task while it is still downloading). A prefetched
+/// outcome is only ever used for the track it was made for; anything else is
+/// discarded and the normal start path runs.
+pub(super) struct Prefetch {
+    /// The identity of the queued track this prefetch was started for.
+    pub(super) identity: String,
+    /// The download task while it is still running; `None` once the outcome
+    /// arrived.
+    pub(super) abort: Option<AbortHandle>,
+    /// The prepared media (or the failure) once the task finished.
+    pub(super) outcome: Option<PreparedOutcome>,
+}
+
+impl Prefetch {
+    /// A prefetch whose task has just been spawned for `identity`.
+    pub(super) fn in_flight(identity: String, abort: AbortHandle) -> Self {
+        Self {
+            identity,
+            abort: Some(abort),
+            outcome: None,
+        }
+    }
+
+    /// The identity of the track this prefetch is for.
+    pub(super) fn identity(&self) -> &str {
+        &self.identity
+    }
+
+    /// Cancels the download task, if it is still running.
+    pub(super) fn abort_task(&self) {
+        if let Some(abort) = &self.abort {
+            abort.abort();
+        }
+    }
 }
 
 /// What a finished `!play` lookup resolved to: the tracks to queue plus the
@@ -579,6 +647,10 @@ pub(super) struct GuildState {
     /// [`SourceRecovery`]). `None` until a source closes, and dropped once a
     /// different track starts or the track finishes normally.
     pub(super) source_recovery: Option<SourceRecovery>,
+    /// The prefetch of the queued track behind the one playing, if any (see
+    /// [`Prefetch`]). Dropped when that track is no longer next or nothing is
+    /// playing any more.
+    pub(super) prefetch: Option<Prefetch>,
 }
 
 /// What a guild's now-playing message currently shows.
@@ -851,7 +923,11 @@ impl GuildState {
         let from = self.playback.state_name();
         match std::mem::replace(&mut self.playback, Playback::Idle) {
             Playback::Idle => {}
-            Playback::Preparing(preparing) => preparing.abort.abort(),
+            Playback::Preparing(preparing) => {
+                if let Some(abort) = preparing.abort {
+                    abort.abort();
+                }
+            }
             Playback::Playing(active) | Playback::Paused(active) => active.pump.abort(),
         }
         log_playback_transition(self.guild, track.as_ref(), from, "Idle", reason);
@@ -889,6 +965,80 @@ impl GuildState {
             .is_some_and(|cached| cached == path)
     }
 
+    /// Drops the prefetch of the next track, aborting its download task if it
+    /// is still running. A no-op when there is no prefetch.
+    pub(super) fn discard_prefetch(&mut self) {
+        if let Some(prefetch) = self.prefetch.take() {
+            prefetch.abort_task();
+        }
+    }
+
+    /// Drops the prefetch unless it is still for the current front of the
+    /// pending queue, so a reordered or emptied queue never keeps a prefetch
+    /// for a track that is no longer next.
+    pub(super) fn retain_prefetch_for_front(&mut self) {
+        let front = self.queue.pending().first().map(QueuedTrack::identity);
+        if self
+            .prefetch
+            .as_ref()
+            .is_some_and(|prefetch| front.as_deref() != Some(prefetch.identity()))
+        {
+            self.discard_prefetch();
+        }
+    }
+
+    /// Takes the prefetch for `track_identity`: the prepared outcome when the
+    /// prefetch was made for exactly this track, its media is ready and the
+    /// file is still on disk; `None` otherwise. Any other prefetch (a
+    /// different track, one still downloading, or one whose file has been
+    /// swept) is discarded and its task aborted.
+    pub(super) fn take_prefetch_for(&mut self, track_identity: &str) -> Option<PreparedOutcome> {
+        let prefetch = self.prefetch.take()?;
+        prefetch.abort_task();
+        if prefetch.identity != track_identity {
+            debug!(
+                prefetched = %prefetch.identity,
+                track = %track_identity,
+                "Discarding a prefetch for a track that is no longer next"
+            );
+            return None;
+        }
+        let outcome = prefetch.outcome?;
+        // The prepared media may have been swept off disk while the previous
+        // track played: a decode of a missing file would fail, so fall back to
+        // the ordinary prepare (which fetches it again).
+        if let PreparedOutcome::Ready { media, .. } = &outcome
+            && !media.path().exists()
+        {
+            debug!(
+                track = %track_identity,
+                path = %media.path().display(),
+                "Discarding a prefetch whose media file is gone"
+            );
+            return None;
+        }
+        Some(outcome)
+    }
+
+    /// Records the outcome of the prefetch task for `track_identity`, if that
+    /// prefetch is still the one in flight. Returns whether it was kept: a
+    /// result for a discarded or replaced prefetch is dropped.
+    pub(super) fn complete_prefetch(
+        &mut self,
+        track_identity: &str,
+        outcome: PreparedOutcome,
+    ) -> bool {
+        let Some(prefetch) = self.prefetch.as_mut() else {
+            return false;
+        };
+        if prefetch.identity != track_identity || prefetch.outcome.is_some() {
+            return false;
+        }
+        prefetch.abort = None;
+        prefetch.outcome = Some(outcome);
+        true
+    }
+
     /// Unpins the media file pinned for the current track, if any.
     pub(super) fn unpin_media(&mut self) {
         if let Some(path) = self.pinned_media.take() {
@@ -908,7 +1058,12 @@ impl GuildState {
     /// Puts the current track back at the front of the queue and returns to
     /// idle, dropping the temp file. Returns whether anything was put back.
     /// This is the shared core of `!prev` and of a room-side disconnect/move.
+    ///
+    /// The prefetched next track is dropped with it: the interrupted track is
+    /// the queue front again, so the prefetch is for a track that is no longer
+    /// next.
     pub(super) fn displace_playback(&mut self, reason: PlaybackChange) -> bool {
+        self.discard_prefetch();
         match self.clear_playback(reason) {
             Some(track) => {
                 self.queue.requeue_front(track);
@@ -1046,6 +1201,8 @@ impl GuildState {
         // `TrackFinished` already queued behind this `!leave` is discarded
         // rather than advancing a session that no longer exists.
         self.clear_playback(PlaybackChange::Leave);
+        // The prefetched next track belongs to the session that is ending.
+        self.discard_prefetch();
         // A lookup in flight belongs to the session that is ending: cancel it
         // (its held tracks die with the queue below).
         let _ = self.cancel_lookup(|_| "Join cancelled: left the voice channel.".to_string());
@@ -1233,8 +1390,38 @@ mod tests {
             spec: PlaybackSpec::default(),
             retried: false,
             paused: false,
-            abort: pending_abort_handle(),
+            abort: Some(pending_abort_handle()),
         })
+    }
+
+    /// A `Prefetch` whose outcome is already in hand for `identity`, holding a
+    /// ready media file at `path`.
+    fn prefetched(identity: &str, path: std::path::PathBuf) -> Prefetch {
+        Prefetch {
+            identity: identity.to_string(),
+            abort: None,
+            outcome: Some(PreparedOutcome::Ready {
+                video_id: "video".to_string(),
+                media: MediaSource::File(MediaFile::for_test(path)),
+            }),
+        }
+    }
+
+    /// A temp file that exists, so a prefetched media file passes the
+    /// still-on-disk check.
+    fn temp_media_file(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "piebot-prefetch-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join(name);
+        std::fs::write(&path, b"not real audio").expect("temp file");
+        path
     }
 
     /// An `ActiveTrack` for `track` with a temp file that does not exist (the
@@ -1953,7 +2140,7 @@ mod tests {
             spec: PlaybackSpec::default(),
             retried: false,
             paused: false,
-            abort,
+            abort: Some(abort),
         });
         let cancelled = state
             .clear_playback(PlaybackChange::Stop)
@@ -2512,5 +2699,195 @@ mod tests {
         };
         assert!(state.begin_player_repost(Id::new(77)).is_none());
         assert_eq!(state.notify_channel, Some(Id::new(42)));
+    }
+    #[test]
+    fn a_prefetch_is_used_only_for_the_track_it_was_made_for() {
+        // The prefetch's outcome is handed to the track it was prefetched for
+        // (the queue front that just started) and to nothing else: a start of
+        // a different track discards it instead.
+        let mut state = GuildState::default();
+        state.queue.push([track("next"), track("later")]);
+        let path = temp_media_file("used.bin");
+        state.prefetch = Some(prefetched("youtube:next", path.clone()));
+        assert_eq!(
+            state.queue.pending().first().map(QueuedTrack::identity),
+            Some("youtube:next".to_string()),
+            "the prefetch is for the front of the pending queue"
+        );
+
+        let outcome = state
+            .take_prefetch_for("youtube:next")
+            .expect("the prefetched outcome for the front track");
+        assert!(matches!(outcome, PreparedOutcome::Ready { .. }));
+        assert!(state.prefetch.is_none());
+        assert!(path.exists(), "the media file is handed on, not deleted");
+
+        // A prefetch for a track that is no longer the one starting is dropped.
+        let mut state = GuildState::default();
+        let path = temp_media_file("discarded.bin");
+        state.prefetch = Some(prefetched("youtube:next", path.clone()));
+        assert!(state.take_prefetch_for("youtube:other").is_none());
+        assert!(state.prefetch.is_none());
+        drop(path);
+    }
+
+    #[test]
+    fn a_prefetch_whose_media_file_is_gone_is_discarded() {
+        // A file swept off disk while the previous track played must not be
+        // handed to the decoder: the start falls back to a fresh prepare.
+        let mut state = GuildState::default();
+        let path = temp_media_file("swept.bin");
+        std::fs::remove_file(&path).expect("remove the temp file");
+        state.prefetch = Some(prefetched("youtube:next", path));
+        assert!(state.take_prefetch_for("youtube:next").is_none());
+        assert!(state.prefetch.is_none());
+    }
+
+    #[test]
+    fn a_prefetch_still_downloading_is_not_used() {
+        // The task is still running (no outcome yet): the start takes the
+        // ordinary prepare path, and the prefetch is dropped.
+        let mut state = GuildState {
+            prefetch: Some(Prefetch::in_flight(
+                "youtube:next".to_string(),
+                pending_abort_handle(),
+            )),
+            ..GuildState::default()
+        };
+        assert!(state.take_prefetch_for("youtube:next").is_none());
+        assert!(state.prefetch.is_none());
+    }
+
+    #[test]
+    fn a_prefetch_result_arrives_only_for_the_prefetch_in_flight() {
+        // A prefetch result fills the slot for the identity it was spawned
+        // for; a result for a discarded or replaced prefetch is dropped, and a
+        // second result for the same prefetch is never applied over the first.
+        let mut state = GuildState::default();
+        assert!(
+            !state.complete_prefetch(
+                "youtube:next",
+                PreparedOutcome::Failed(StartFailure::NoMatch,)
+            ),
+            "no prefetch in flight: the result is dropped"
+        );
+
+        state.prefetch = Some(Prefetch::in_flight(
+            "youtube:next".to_string(),
+            pending_abort_handle(),
+        ));
+        assert!(!state.complete_prefetch(
+            "youtube:other",
+            PreparedOutcome::Failed(StartFailure::NoMatch),
+        ));
+        assert!(
+            state
+                .prefetch
+                .as_ref()
+                .expect("still in flight")
+                .outcome
+                .is_none(),
+            "a result for another track must not fill this prefetch"
+        );
+        assert!(state.complete_prefetch(
+            "youtube:next",
+            PreparedOutcome::Failed(StartFailure::NoMatch),
+        ));
+        let ready = PreparedOutcome::Ready {
+            video_id: "v".to_string(),
+            media: MediaSource::File(MediaFile::for_test(temp_media_file("second.bin"))),
+        };
+        assert!(!state.complete_prefetch("youtube:next", ready));
+    }
+
+    #[test]
+    fn a_prefetched_failure_is_handed_over_like_a_ready_outcome() {
+        // A failed prefetch is kept and consumed as a failure, so it counts as
+        // a start failure exactly as a live prepare would.
+        let mut state = GuildState {
+            prefetch: Some(Prefetch {
+                identity: "spotify:sp1".to_string(),
+                abort: None,
+                outcome: Some(PreparedOutcome::Failed(StartFailure::NoMatch)),
+            }),
+            ..GuildState::default()
+        };
+        let outcome = state
+            .take_prefetch_for("spotify:sp1")
+            .expect("the prefetched failure");
+        assert!(matches!(
+            outcome,
+            PreparedOutcome::Failed(StartFailure::NoMatch)
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_discarded_prefetch_aborts_its_download_task() {
+        // A skip/stop/leave discards the prefetch and cancels the download
+        // task, so a track that is no longer next stops being fetched.
+        let task = tokio::spawn(std::future::pending::<()>());
+        let mut state = GuildState {
+            prefetch: Some(Prefetch::in_flight(
+                "youtube:next".to_string(),
+                task.abort_handle(),
+            )),
+            ..GuildState::default()
+        };
+        state.discard_prefetch();
+        assert!(state.prefetch.is_none());
+        let joined = task.await;
+        assert!(
+            joined
+                .expect_err("the prefetch task must be cancelled")
+                .is_cancelled(),
+            "the in-flight download must be aborted"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_prefetch_for_a_replaced_queue_front_is_dropped() {
+        // A shuffle or a new track in front: the prefetch is kept only while
+        // it is still for the front of the pending queue.
+        let task = tokio::spawn(std::future::pending::<()>());
+        let mut state = GuildState::default();
+        state.queue.push([track("front"), track("back")]);
+        state.prefetch = Some(Prefetch::in_flight(
+            "youtube:front".to_string(),
+            task.abort_handle(),
+        ));
+        state.retain_prefetch_for_front();
+        assert!(
+            state.prefetch.is_some(),
+            "the front is still the prefetched track"
+        );
+
+        // A new track is pushed to the front (a requeue after an interruption).
+        state.queue.requeue_front(track("interrupted"));
+        state.retain_prefetch_for_front();
+        assert!(state.prefetch.is_none());
+        assert!(
+            task.await
+                .expect_err("the stale prefetch must be cancelled")
+                .is_cancelled()
+        );
+    }
+
+    #[test]
+    fn leaving_and_displacing_drop_the_prefetch() {
+        // `!leave` and `!prev`/a suspended track both drop the prefetch: the
+        // session ended, or the interrupted track is the queue front again.
+        let mut state = GuildState {
+            prefetch: Some(prefetched("youtube:next", temp_media_file("leave.bin"))),
+            ..GuildState::default()
+        };
+        let _ = state.clear_for_leave();
+        assert!(state.prefetch.is_none());
+
+        let mut state = GuildState::default();
+        state.playback = playing(&mut state, "playing", 0);
+        state.queue.push([track("next")]);
+        state.prefetch = Some(prefetched("youtube:next", temp_media_file("prev.bin")));
+        assert!(state.displace_playback(PlaybackChange::Prev));
+        assert!(state.prefetch.is_none());
     }
 }
