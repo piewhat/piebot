@@ -17,7 +17,7 @@ use crate::{
 fn quote_usage(prefix: &str) -> String {
     format!(
         "Usage: add a sound attachment (or reply to a message that has one) and run \
-         `{prefix}add quote <name>` — the name must not contain spaces."
+         `{prefix}add quote <name>`."
     )
 }
 

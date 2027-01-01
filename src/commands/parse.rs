@@ -81,13 +81,15 @@ pub struct WisdomArgs {
 pub enum AddArgs {
     /// `!add wisdom <phrase>`
     Wisdom { phrase: String },
-    /// `!add quote <name>` — a trailing URL token is still parsed into `url`
-    /// for compatibility but is never fetched: the clip always comes from an
-    /// attachment on this message or its reply target.
+    /// `!add quote <name> <url>` — a trailing URL token is still parsed into
+    /// `url` for compatibility but is never fetched: the clip always comes
+    /// from an attachment on this message or its reply target. The name is
+    /// the trimmed remainder, so it may contain spaces.
     Quote { name: String, url: reqwest::Url },
     /// `!add quote <name>` with no URL argument — the clip comes from an
     /// attachment on this message or its reply target, which the handler
-    /// resolves before deciding the command is incomplete.
+    /// resolves before deciding the command is incomplete. The name is the
+    /// trimmed remainder, so it may contain spaces.
     QuoteNeedsUrl { name: String },
     /// The `wisdom` or `quote` subcommand was given but required arguments are
     /// missing (e.g. `!add wisdom` with no phrase).
@@ -618,7 +620,7 @@ pub const COMMANDS: &[CommandInfo] = &[
                   of playing it (no playback, no voice channel needed).\n\
                   Playing a quote requires you to be in a voice channel, the same as \
                   `{prefix}play`: the bot joins your channel if it is not connected. Quote \
-                  names are matched exactly (case-sensitively).\n\
+                  names are matched exactly (case-sensitively) and may contain spaces.\n\
                   Example: `{prefix}quote pie`",
     },
     CommandInfo {
@@ -733,22 +735,36 @@ fn parse_add_args(mut args: Args<'_>) -> AddArgs {
             }
         }
         "quote" => {
-            let Some(name) = args.next() else {
+            // The name is the trimmed remainder, so a quote may be called
+            // `my sound`. The clip always comes from an attachment (on this
+            // message or the one it replies to), which the handler resolves
+            // before deciding the command is incomplete.
+            let rest = args.rest().to_string();
+            if rest.is_empty() {
                 return AddArgs::Incomplete { kind: Kind::Quote };
-            };
-            // The URL is optional at parse time: an attachment (on this
-            // message or the one it replies to) may supply it. Anything that
-            // is not a valid URL stays a token so the handler can tell
-            // "missing URL" apart from "malformed URL".
-            match args.next_url() {
-                Some(url) => AddArgs::Quote {
-                    name: name.to_string(),
-                    url,
-                },
-                None => AddArgs::QuoteNeedsUrl {
-                    name: name.to_string(),
-                },
             }
+            // A trailing `http(s)` URL token is still split off into `url`
+            // for compatibility (it is never fetched). A URL-looking token
+            // that is not a usable URL (e.g. one carrying credentials) is
+            // dropped with the rest of the trailing token rather than kept
+            // as part of the name, so a secret never becomes a quote name.
+            if let Some((head, tail)) = rest.rsplit_once(char::is_whitespace) {
+                let head = head.trim();
+                if !head.is_empty() {
+                    if let Some(url) = Args::new(tail).next_url() {
+                        return AddArgs::Quote {
+                            name: head.to_string(),
+                            url,
+                        };
+                    }
+                    if tail.contains("://") {
+                        return AddArgs::QuoteNeedsUrl {
+                            name: head.to_string(),
+                        };
+                    }
+                }
+            }
+            AddArgs::QuoteNeedsUrl { name: rest }
         }
         _ => AddArgs::Unknown { kind },
     }
@@ -775,15 +791,17 @@ fn parse_remove_args(mut args: Args<'_>) -> RemoveArgs {
             }
         }
         "quote" => {
-            let Some(name) = args.next() else {
-                return RemoveArgs::List { kind: Kind::Quote };
-            };
-            if let Some(number) = parse_number(name) {
+            // The name is the trimmed remainder, so a quote may be called
+            // `my sound`. The numbered-remove rule applies only when the
+            // WHOLE remainder is a number: `!remove quote 3` is an index,
+            // `my sound 3` is a name.
+            let name = args.rest().to_string();
+            if name.is_empty() {
+                RemoveArgs::List { kind: Kind::Quote }
+            } else if let Some(number) = parse_number(&name) {
                 RemoveArgs::QuoteByNumber { number }
             } else {
-                RemoveArgs::Quote {
-                    name: name.to_string(),
-                }
+                RemoveArgs::Quote { name }
             }
         }
         _ => RemoveArgs::Unknown { kind },
@@ -855,22 +873,29 @@ fn parse_page_args(mut args: Args<'_>) -> PageArgs {
     }
 }
 
+/// Parses the optional `<name>` argument of `!quote` / `!quote get`.
+///
+/// The name is the trimmed remainder of the input, so a quote may be called
+/// `pie face`. `get` is a subcommand only when a non-empty remainder follows
+/// it: a quote literally named `get` is still playable as `!quote get`.
 fn parse_quote_args(mut args: Args<'_>) -> QuoteArgs {
-    let Some(first) = args.next() else {
+    // The whole argument is trimmed; the first token is split off without
+    // re-joining, so the name keeps the input's internal spacing verbatim.
+    let rest = args.rest();
+    if rest.is_empty() {
         // `!quote` with no argument: a random clip.
         return QuoteArgs::Random;
-    };
-    // `get` is a subcommand only when a second token follows it: a quote
-    // literally named `get` is still playable as `!quote get`.
-    if first.eq_ignore_ascii_case("get")
-        && let Some(name) = args.next()
-    {
+    }
+    let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+    let first = &rest[..end];
+    let tail = rest[end..].trim();
+    if !tail.is_empty() && first.eq_ignore_ascii_case("get") {
         return QuoteArgs::Get {
-            name: name.to_string(),
+            name: tail.to_string(),
         };
     }
     QuoteArgs::Play {
-        name: first.to_string(),
+        name: rest.to_string(),
     }
 }
 
@@ -1003,10 +1028,36 @@ mod tests {
         );
         // A non-URL token after the name is also "needs URL" — the handler
         // distinguishes attachment-availability from the final usage error.
+        // It stays part of the name: the name is the whole remainder.
         assert_eq!(
             parse("add quote pie not-a-url"),
             Command::Add(AddArgs::QuoteNeedsUrl {
-                name: "pie".to_string()
+                name: "pie not-a-url".to_string()
+            })
+        );
+        // A quote name may contain spaces.
+        assert_eq!(
+            parse("add quote my sound"),
+            Command::Add(AddArgs::QuoteNeedsUrl {
+                name: "my sound".to_string()
+            })
+        );
+        // No name at all: incomplete, so the handler answers with the usage.
+        assert_eq!(
+            parse("add quote"),
+            Command::Add(AddArgs::Incomplete { kind: Kind::Quote })
+        );
+    }
+
+    #[test]
+    fn add_quote_splits_a_trailing_url_off_a_name_with_spaces() {
+        // A trailing URL token is still split off the remainder for
+        // compatibility (and is never fetched); the name keeps its spaces.
+        assert_eq!(
+            parse("add quote my sound https://example.com/pie.mp3"),
+            Command::Add(AddArgs::Quote {
+                name: "my sound".to_string(),
+                url: reqwest::Url::parse("https://example.com/pie.mp3").unwrap(),
             })
         );
     }
@@ -1102,6 +1153,26 @@ mod tests {
             parse("remove quote #4"),
             Command::Remove(RemoveArgs::Quote {
                 name: "#4".to_string()
+            })
+        );
+        // A quote name may contain spaces: the name is the whole remainder.
+        assert_eq!(
+            parse("remove quote my sound"),
+            Command::Remove(RemoveArgs::Quote {
+                name: "my sound".to_string()
+            })
+        );
+        // The numeric rule needs the WHOLE remainder to be a number.
+        assert_eq!(
+            parse("remove quote my sound 3"),
+            Command::Remove(RemoveArgs::Quote {
+                name: "my sound 3".to_string()
+            })
+        );
+        assert_eq!(
+            parse("remove quote 3 4"),
+            Command::Remove(RemoveArgs::Quote {
+                name: "3 4".to_string()
             })
         );
     }
@@ -1601,6 +1672,26 @@ mod tests {
             parse("quote GET pie"),
             Command::Quote(QuoteArgs::Get {
                 name: "pie".to_string()
+            })
+        );
+        // A quote name may contain spaces: the name is the whole remainder.
+        assert_eq!(
+            parse("quote pie face"),
+            Command::Quote(QuoteArgs::Play {
+                name: "pie face".to_string()
+            })
+        );
+        assert_eq!(
+            parse("quote get pie face"),
+            Command::Quote(QuoteArgs::Get {
+                name: "pie face".to_string()
+            })
+        );
+        // Trailing and internal whitespace is trimmed/preserved verbatim.
+        assert_eq!(
+            parse("quote   pie   face  "),
+            Command::Quote(QuoteArgs::Play {
+                name: "pie   face".to_string()
             })
         );
     }
