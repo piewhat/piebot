@@ -51,7 +51,10 @@ use fluxer_neptunium::{
         guild::ListGuildChannels,
     },
     model::{
-        channel::{ChannelType, message::MessageReference},
+        channel::{
+            ChannelType,
+            message::{Message, MessageReference},
+        },
         id::{
             Id,
             marker::{ChannelMarker, GuildMarker, UserMarker},
@@ -67,7 +70,7 @@ use crate::{
     error::{AppError, Result},
     voice::{
         ReactionOutcome,
-        now_playing::{self, ControlAction},
+        now_playing::{self, ControlAction, NowPlayingMessage},
         target::{ChannelNameResolution, parse_channel_target, resolve_channel_name},
         voice_states::VoiceLocation,
         youtube::is_url,
@@ -81,7 +84,7 @@ const CHANNEL_HINT_LIMIT: usize = 5;
 /// playlist, which can take a while. The
 /// message is edited in place with the final answer (the queued count, or the
 /// failure) once the lookup finishes.
-const LOADING_PLAYLIST: &str = "Loading playlist…";
+pub(crate) const LOADING_PLAYLIST: &str = "Loading playlist…";
 
 /// Renders a list of channel names as comma-separated backticked names.
 fn format_channel_names(names: &[String]) -> String {
@@ -573,34 +576,94 @@ fn pick_random<T>(choices: &[T]) -> Option<&T> {
 /// message. A referenced send that fails (for example the bot cannot post in
 /// the player's channel any more) also falls back to the command-channel reply,
 /// so a command is never silently answered with nothing.
-async fn send_playback_reply(
+pub(crate) async fn send_playback_reply(
     ctx: &BotContext,
     fluxer: &Context,
     message: &CachedMessage,
     guild_id: Id<GuildMarker>,
     reply: String,
 ) -> Result<()> {
-    if let Some(player) = ctx.services.voice.now_playing_message(guild_id).await {
-        let body = CreateMessageBody::builder()
-            .content(reply.clone())
-            .allowed_mentions(crate::mentions::suppressed())
-            .message_reference(
-                MessageReference::builder()
-                    .channel_id(player.channel_id)
-                    .message_id(player.message_id)
-                    .build(),
-            )
-            .build();
-        let request = CreateMessage::builder()
+    send_playback_reply_message(ctx, fluxer, message, guild_id, reply).await?;
+    Ok(())
+}
+
+/// The message a playback reply was posted as, kept so a caller can edit it in
+/// place afterwards (the "Loading playlist…" placeholder). It is either the
+/// message threaded onto the player (controls) card or the plain reply to the
+/// command message when there was no card to reference.
+pub(crate) enum PlaybackReplyMessage {
+    /// Posted as a reference to the player message, in the player's channel.
+    Threaded(Box<Message>),
+    /// Posted as a plain reply to the command message.
+    Plain(Cached<CachedMessage>),
+}
+
+impl PlaybackReplyMessage {
+    /// Replaces this reply's content with `reply` (the in-place edit of the
+    /// "Loading playlist…" placeholder).
+    pub(crate) async fn edit(self, fluxer: &Context, reply: String) -> Result<()> {
+        match self {
+            Self::Threaded(message) => {
+                crate::error::fluxer((*message).edit(fluxer, reply).await)?;
+            }
+            Self::Plain(message) => {
+                crate::error::fluxer(message.edit(fluxer, reply).await)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Builds the request that posts `reply` as a reference to `player` (the
+/// now-playing/controls message): it goes in the player's channel — a reply
+/// reference targets a message in the same channel — with mentions suppressed.
+///
+/// `None` (no player message: nothing playing, not connected, or the message
+/// was deleted) means the reply must instead go through the plain
+/// `message.reply(..)` path, so the routing decision lives here and is
+/// testable without an HTTP client.
+#[must_use]
+pub(crate) fn playback_reply_request(
+    player: Option<&NowPlayingMessage>,
+    reply: &str,
+) -> Option<CreateMessage> {
+    let player = player?;
+    let body = CreateMessageBody::builder()
+        .content(reply.to_string())
+        .allowed_mentions(crate::mentions::suppressed())
+        .message_reference(
+            MessageReference::builder()
+                .channel_id(player.channel_id)
+                .message_id(player.message_id)
+                .build(),
+        )
+        .build();
+    Some(
+        CreateMessage::builder()
             .channel_id(player.channel_id)
             .message(body)
-            .build();
-        if fluxer.get_http_client().execute(request).await.is_ok() {
-            return Ok(());
-        }
+            .build(),
+    )
+}
+
+/// Like [`send_playback_reply`], but returns the message it posted so a caller
+/// that needs to edit the answer afterwards (the "Loading playlist…"
+/// placeholder) can still thread it onto the player card.
+pub(crate) async fn send_playback_reply_message(
+    ctx: &BotContext,
+    fluxer: &Context,
+    message: &CachedMessage,
+    guild_id: Id<GuildMarker>,
+    reply: String,
+) -> Result<PlaybackReplyMessage> {
+    let player = ctx.services.voice.now_playing_message(guild_id).await;
+    if let Some(request) = playback_reply_request(player.as_ref(), &reply)
+        && let Ok(sent) = fluxer.get_http_client().execute(request).await
+    {
+        return Ok(PlaybackReplyMessage::Threaded(Box::new(sent)));
     }
-    crate::error::fluxer(message.reply(fluxer, reply).await)?;
-    Ok(())
+    let sent = crate::error::fluxer(message.reply(fluxer, reply).await)?;
+    Ok(PlaybackReplyMessage::Plain(sent))
 }
 
 /// Handles `!skip`.
@@ -933,17 +996,52 @@ fn blast_reactions(
 mod tests {
     use super::{
         control_gate, format_channel_names, join_target_gate, pick_random, play_channel_for,
-        player_reply_to_post,
+        playback_reply_request, player_reply_to_post,
     };
+    use crate::voice::now_playing::NowPlayingMessage;
     use crate::voice::same_voice_channel;
     use crate::voice::voice_states::VoiceLocation;
     use fluxer_neptunium::model::id::{
         Id,
-        marker::{ChannelMarker, GuildMarker},
+        marker::{ChannelMarker, GuildMarker, MessageMarker},
     };
 
     fn channel(id: u64) -> Id<ChannelMarker> {
         Id::<ChannelMarker>::new(id)
+    }
+
+    #[test]
+    fn playback_reply_threads_onto_the_player_message() {
+        // With a now-playing card the reply is a reference to it and is posted
+        // in the card's channel (a reply reference needs the same channel).
+        let player = NowPlayingMessage {
+            channel_id: channel(7),
+            message_id: Id::<MessageMarker>::new(42),
+        };
+        let request = playback_reply_request(Some(&player), "Saved playlist `mix`.")
+            .expect("a player message must produce a referenced send");
+        assert_eq!(request.channel_id, channel(7));
+        assert_eq!(
+            request.message.content.as_deref(),
+            Some("Saved playlist `mix`.")
+        );
+        let reference = request
+            .message
+            .message_reference
+            .expect("the reply must carry a message reference");
+        assert_eq!(reference.channel_id, Some(channel(7)));
+        assert_eq!(reference.message_id, Some(Id::<MessageMarker>::new(42)));
+        assert_eq!(
+            request.message.allowed_mentions,
+            Some(crate::mentions::suppressed())
+        );
+    }
+
+    #[test]
+    fn playback_reply_falls_back_to_a_plain_reply_without_a_player_message() {
+        // No card (nothing playing / not connected / deleted): the caller must
+        // use `message.reply(..)` instead of a referenced send.
+        assert!(playback_reply_request(None, "Saved playlist `mix`.").is_none());
     }
 
     #[test]

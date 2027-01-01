@@ -42,6 +42,7 @@ use crate::{
     commands::{
         listing::{MESSAGE_CHAR_LIMIT, truncate_chars},
         parse::{MAX_PLAYLIST_NAME_CHARS, PlaylistArgs, playlist_usage},
+        voice::{LOADING_PLAYLIST, send_playback_reply, send_playback_reply_message},
     },
     context::{BotContext, display_name},
     db::playlist as playlist_db,
@@ -183,7 +184,7 @@ pub async fn handle(
     match args {
         PlaylistArgs::Save { url, name } => {
             let reply = handle_save(ctx, message, guild_id, &url, &name).await?;
-            crate::error::fluxer(message.reply(fluxer, reply).await)?;
+            send_playback_reply(ctx, fluxer, message, guild_id, reply).await?;
         }
         PlaylistArgs::InvalidSave { args } => {
             let prefix = &ctx.config.prefix;
@@ -199,18 +200,18 @@ pub async fn handle(
                     playlist_usage(prefix)
                 )
             };
-            crate::error::fluxer(message.reply(fluxer, reply).await)?;
+            send_playback_reply(ctx, fluxer, message, guild_id, reply).await?;
         }
         PlaylistArgs::Play { name } => {
             return handle_play(ctx, fluxer, message, guild_id, &name).await;
         }
         PlaylistArgs::Delete { name } => {
             let reply = handle_delete(ctx, message, guild_id, &name).await?;
-            crate::error::fluxer(message.reply(fluxer, reply).await)?;
+            send_playback_reply(ctx, fluxer, message, guild_id, reply).await?;
         }
         PlaylistArgs::List => {
             let reply = handle_list(ctx, message, guild_id).await?;
-            crate::error::fluxer(message.reply(fluxer, reply).await)?;
+            send_playback_reply(ctx, fluxer, message, guild_id, reply).await?;
         }
         PlaylistArgs::Unknown { subcommand } => {
             let prefix = &ctx.config.prefix;
@@ -222,7 +223,7 @@ pub async fn handle(
                     playlist_usage(prefix)
                 )
             };
-            crate::error::fluxer(message.reply(fluxer, reply).await)?;
+            send_playback_reply(ctx, fluxer, message, guild_id, reply).await?;
         }
     }
     Ok(())
@@ -310,7 +311,7 @@ async fn handle_play(
 ) -> Result<()> {
     let prefix = &ctx.config.prefix;
     if let Some(usage) = require_lookup_name(prefix, "play", raw_name) {
-        crate::error::fluxer(message.reply(fluxer, usage).await)?;
+        send_playback_reply(ctx, fluxer, message, guild_id, usage).await?;
         return Ok(());
     }
     let name = lookup_name(raw_name);
@@ -320,7 +321,7 @@ async fn handle_play(
     let Some(header) = playlist_db::get_playlist(&ctx.services.db, guild, owner, name).await?
     else {
         let reply = format!("You have no playlist called `{name}`. See `{prefix}playlist list`.");
-        crate::error::fluxer(message.reply(fluxer, reply).await)?;
+        send_playback_reply(ctx, fluxer, message, guild_id, reply).await?;
         return Ok(());
     };
 
@@ -336,7 +337,7 @@ async fn handle_play(
     let tracks = playlist_db::list_tracks(&ctx.services.db, guild, owner, name).await?;
     if tracks.is_empty() {
         let reply = format!("The playlist `{name}` is empty.");
-        crate::error::fluxer(message.reply(fluxer, reply).await)?;
+        send_playback_reply(ctx, fluxer, message, guild_id, reply).await?;
         return Ok(());
     }
 
@@ -348,7 +349,7 @@ async fn handle_play(
             "I do not see you in a voice channel here. Join one, then run \
              `{prefix}playlist play {name}` — I will join (or move to) your channel and play there."
         );
-        crate::error::fluxer(message.reply(fluxer, reply).await)?;
+        send_playback_reply(ctx, fluxer, message, guild_id, reply).await?;
         return Ok(());
     };
 
@@ -368,7 +369,7 @@ async fn handle_play(
             prefix,
         )
         .await;
-    crate::error::fluxer(message.reply(fluxer, reply).await)?;
+    send_playback_reply(ctx, fluxer, message, guild_id, reply).await?;
     Ok(())
 }
 
@@ -445,14 +446,18 @@ async fn play_linked(
             "I do not see you in a voice channel here. Join one, then run \
              `{prefix}playlist play <name>` — I will join (or move to) your channel and play there."
         );
-        crate::error::fluxer(message.reply(fluxer, reply).await)?;
+        send_playback_reply(ctx, fluxer, message, guild_id, reply).await?;
         return Ok(());
     };
 
     // The URL may be a playlist, which
     // can take a while: post the loading placeholder up front (same as
-    // `!play <url>`) and edit it with the final answer.
-    let placeholder = crate::error::fluxer(message.reply(fluxer, "Loading playlist…").await)?;
+    // `!play <url>`) and edit it with the final answer. Posting it as a
+    // playback reply threads it onto the player card; the final text is still
+    // edited into that same message.
+    let placeholder =
+        send_playback_reply_message(ctx, fluxer, message, guild_id, LOADING_PLAYLIST.to_string())
+            .await?;
     let reply = ctx
         .services
         .voice
@@ -465,7 +470,7 @@ async fn play_linked(
             prefix,
         )
         .await;
-    crate::error::fluxer(placeholder.edit(fluxer, reply).await)?;
+    placeholder.edit(fluxer, reply).await?;
     Ok(())
 }
 
