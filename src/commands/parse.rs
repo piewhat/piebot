@@ -48,7 +48,7 @@ pub enum Command {
     Restart,
     /// `!prev`
     Prev,
-    /// `!player` (aliases `!controls`, `!card`): (re)post the player controls
+    /// `!player` (aliases `!controls`, `!c`): (re)post the player controls
     /// message in this channel.
     Player,
     /// `!volume [0-200]`
@@ -458,7 +458,7 @@ pub const COMMANDS: &[CommandInfo] = &[
     },
     CommandInfo {
         name: "player",
-        aliases: &["controls", "card"],
+        aliases: &["controls", "c"],
         category: Category::Music,
         description: "Post a fresh player controls message.",
         usage: "{prefix}player",
@@ -601,7 +601,7 @@ pub const COMMANDS: &[CommandInfo] = &[
     },
     CommandInfo {
         name: "clear",
-        aliases: &["c"],
+        aliases: &[],
         category: Category::Moderation,
         description: "Delete the last few messages in this channel.",
         usage: "{prefix}clear [n|all]",
@@ -1359,7 +1359,12 @@ mod tests {
                 query: "cute cat".to_string()
             })
         );
-        assert_eq!(parse("c 5"), Command::Clear(ClearArgs::Count { count: 5 }));
+        // `c` is `!player`'s alias now: `!clear` takes its canonical name only.
+        assert_eq!(parse("c"), Command::Player);
+        assert_eq!(
+            parse("clear 5"),
+            Command::Clear(ClearArgs::Count { count: 5 })
+        );
         // Aliases take arguments exactly like their canonical command.
         assert_eq!(
             parse("j <#123456789012345678>"),
@@ -1384,7 +1389,9 @@ mod tests {
         assert_eq!(parse("previous"), Command::Prev);
         assert_eq!(parse("back"), Command::Prev);
         assert_eq!(parse("controls"), Command::Player);
-        assert_eq!(parse("card"), Command::Player);
+        assert_eq!(parse("c"), Command::Player);
+        // `card` is gone from `!player`: it is no longer a command.
+        assert_eq!(parse("card"), Command::Unknown("card".to_string()));
         // `img` is an alias for `image`, alongside `i`.
         assert_eq!(
             parse("img cute cat"),
@@ -1587,14 +1594,13 @@ mod tests {
             "h",
             "w",
             "i",
-            "c",
+            "img",
             "vol",
             "replay",
             "previous",
             "back",
             "controls",
-            "card",
-            "img",
+            "c",
             "pl",
         ];
         for alias in aliases {
