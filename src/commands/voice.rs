@@ -448,15 +448,12 @@ pub async fn handle_quote(
     };
 
     // Pick the quote: the named one, or a random name from the guild listing.
-    let name = match name {
-        Some(name) if !name.trim().is_empty() => name.trim().to_string(),
-        Some(_) => {
-            // `!quote` with only whitespace behaves as `!quote`.
-            return quote_random(ctx, fluxer, message, guild_id, guild_i64, channel_id).await;
-        }
-        None => {
-            return quote_random(ctx, fluxer, message, guild_id, guild_i64, channel_id).await;
-        }
+    // A name of only whitespace behaves like no name at all.
+    let Some(name) = name
+        .map(|name| name.trim().to_string())
+        .filter(|n| !n.is_empty())
+    else {
+        return quote_random(ctx, fluxer, message, guild_id, guild_i64, channel_id).await;
     };
     quote_play(ctx, fluxer, message, guild_id, guild_i64, channel_id, &name).await
 }

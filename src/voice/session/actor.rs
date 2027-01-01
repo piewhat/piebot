@@ -2658,20 +2658,77 @@ impl GuildActor {
             }
             QuoteReport::SourceClosed => {
                 // The source is unusable: the session cannot publish another
-                // frame. Restore the stashed track first (so the recovery has
-                // a current track to resume), then run the same bounded
-                // rejoin-and-resume the music path uses.
+                // frame, so starting the stashed track on it would only fail.
+                // Put the stashed track back at the front of the queue at the
+                // position it stopped at and run the same bounded
+                // rejoin-and-resume the music path uses; with nothing stashed
+                // there is nothing to resume, so the guild just goes quiet.
                 warn!(
                     guild = %self.guild_id,
                     quote = %name,
                     "The audio source closed during a quote clip"
                 );
-                self.resume_stashed();
-                self.handle_source_closed().await;
+                self.source_closed_during_quote().await;
                 return;
             }
         }
         self.resume_stashed();
+    }
+
+    /// Handles the LiveKit audio source closing while a quote clip plays: the
+    /// session cannot publish another frame, so the stashed track is put back
+    /// at the front of the queue at its stashed offset and the same bounded
+    /// rejoin-and-resume `SourceClosed` recovery runs. With nothing stashed
+    /// (the clip played into an idle guild) there is nothing to resume: the
+    /// guild goes quiet and the next command starts a fresh session.
+    async fn source_closed_during_quote(&mut self) {
+        let Playback::Stashed(stash) = std::mem::replace(&mut self.state.playback, Playback::Idle)
+        else {
+            self.state
+                .set_playback_from("Stashed", Playback::Idle, PlaybackChange::SourceClosed);
+            self.play_idle_silence();
+            return;
+        };
+        let offset_ms = stash.offset_ms;
+        let was_paused = stash.was_paused;
+        let track = stash.track;
+        let identifier = track.identity();
+        let channel_id = self.recovery_channel();
+        let action =
+            source_closed_action(self.state.source_recovery.as_ref(), &identifier, channel_id);
+        // The track goes back to the front of the queue (its temp file is
+        // dropped with the stash): the new session's start re-prepares it.
+        self.state.queue.requeue_front(track);
+        self.state
+            .set_playback_from("Stashed", Playback::Idle, PlaybackChange::SourceClosed);
+        match action {
+            SourceClosedAction::Recover(channel_id) => {
+                warn!(
+                    guild = %self.guild_id,
+                    track = %identifier,
+                    offset_ms,
+                    was_paused,
+                    channel_id = ?channel_id,
+                    "The LiveKit audio source closed during a quote clip; rejoining to resume the track"
+                );
+                self.state.source_recovery = Some(SourceRecovery {
+                    identifier,
+                    offset_ms,
+                    was_paused,
+                    pending: true,
+                });
+                self.start_source_recovery(channel_id).await;
+            }
+            SourceClosedAction::GiveUp => {
+                warn!(
+                    guild = %self.guild_id,
+                    track = %identifier,
+                    offset_ms,
+                    "The LiveKit audio source closed again; stopping playback"
+                );
+                self.fail_source_recovery();
+            }
+        }
     }
 
     /// Restores the track a quote clip set aside: re-decodes the kept file from
