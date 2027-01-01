@@ -8,6 +8,7 @@ mod help;
 mod image;
 mod image_results;
 mod listing;
+pub(crate) mod paging;
 mod parse;
 mod ping;
 mod playlist;
@@ -29,6 +30,7 @@ use fluxer_neptunium::{
 
 use crate::{context::BotContext, error::Result, starboard};
 
+pub use browse::PagedListingState;
 pub use image_results::ImageResultsState;
 
 /// The event handler: dispatches prefix commands and starboard reactions.
@@ -177,6 +179,8 @@ impl EventHandler for Handler {
         // Drop a deleted `!image` post's result list so its arrows cannot flip
         // a message that no longer exists.
         self.ctx.image_results.remove(event.id);
+        // Same for a deleted `!quotes` / `!wisdoms` listing message.
+        self.ctx.paged_listings.remove(event.id);
         Ok(())
     }
 
@@ -203,6 +207,11 @@ impl EventHandler for Handler {
         if let Err(err) = image_results::handle_reaction_add(self.ctx.as_ref(), &ctx, &event).await
         {
             tracing::warn!(?err, "Image reaction-add handling failed");
+        }
+        // Listing arrows: an arrow tap on a tracked `!quotes` / `!wisdoms`
+        // message edits it to the previous/next page of the same snapshot.
+        if let Err(err) = browse::handle_reaction_add(self.ctx.as_ref(), &ctx, &event).await {
+            tracing::warn!(?err, "Listing reaction-add handling failed");
         }
         Ok(())
     }

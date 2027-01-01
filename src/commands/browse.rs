@@ -18,11 +18,17 @@
 //! with offline cache entries in `.sqlx/`, `(guild_id, phrase)` /
 //! `(guild_id, name)` keys, and [`crate::db::database_error`] for failures.
 
+use std::sync::Arc;
+
 use fluxer_neptunium::{
     cache::CachedMessage,
+    cached_payload::CachedMessageReactionAdd,
     events::context::FileUploadParams,
-    http::endpoints::channel::CreateMessageBody,
-    model::id::{Id, marker::GuildMarker},
+    http::endpoints::channel::{CreateMessageBody, EditMessageBody},
+    model::id::{
+        Id,
+        marker::{GuildMarker, MessageMarker, UserMarker},
+    },
     prelude::*,
 };
 use sqlx::PgPool;
@@ -30,6 +36,7 @@ use sqlx::PgPool;
 use crate::{
     commands::{
         listing::{MESSAGE_CHAR_LIMIT, truncate_chars},
+        paging::{self, MessageStore, NEXT_EMOJI, PREVIOUS_EMOJI},
         parse::PageArgs,
     },
     context::BotContext,
@@ -51,8 +58,10 @@ pub async fn handle_wisdoms(
 ) -> Result<()> {
     let entries = list_guild_wisdom(&ctx.services.db, DbId::new(guild_id).as_i64()).await?;
     reply_page(
+        ctx,
         fluxer,
         message,
+        guild_id,
         &ctx.config.prefix,
         "wisdoms",
         "wisdom",
@@ -72,8 +81,10 @@ pub async fn handle_quotes(
 ) -> Result<()> {
     let entries = list_guild_quotes(&ctx.services.db, DbId::new(guild_id).as_i64()).await?;
     reply_page(
+        ctx,
         fluxer,
         message,
+        guild_id,
         &ctx.config.prefix,
         "quotes",
         "quote",
@@ -83,22 +94,252 @@ pub async fn handle_quotes(
     .await
 }
 
+/// Replies with the requested page of a guild listing, and arms the message
+/// with `⬅` / `➡` reaction arrows when the listing spans more than one page.
+///
+/// The entries fetched for this reply are kept as a snapshot keyed by the sent
+/// message id, so flipping an arrow re-renders another page of the same
+/// listing. `!quotes <page>` / `!wisdoms <page>` keeps working: the reaction
+/// path renders with the same renderer.
+#[allow(clippy::too_many_arguments)]
 async fn reply_page(
+    ctx: &BotContext,
     fluxer: &Context,
     message: &CachedMessage,
+    guild_id: Id<GuildMarker>,
     prefix: &str,
     command: &str,
     kind: &str,
     entries: &[String],
     args: PageArgs,
 ) -> Result<()> {
+    // Only a listing shown at a real page of a multi-page listing gets the
+    // arrows: an out-of-range page (or a bad token) renders an error message,
+    // which has no page to flip away from.
+    let armed = armed_page(&args, entries.len());
     let text = match args {
         PageArgs::Page { page } => render_page(command, kind, entries, page, prefix),
         PageArgs::Invalid { token } => {
             format!("`{token}` is not a valid page number. Usage: `{prefix}{command} [page]`.")
         }
     };
-    crate::error::fluxer(message.reply(fluxer, text).await)?;
+    let sent = crate::error::fluxer(message.reply(fluxer, text).await)?;
+
+    let Some(page) = armed else {
+        return Ok(());
+    };
+    ctx.paged_listings.insert(
+        sent.id,
+        Arc::new(PagedListingEntry {
+            state: tokio::sync::Mutex::new(PagedListing {
+                guild_id,
+                command: command.to_string(),
+                kind: kind.to_string(),
+                prefix: prefix.to_string(),
+                entries: entries.to_vec(),
+                page,
+                invoker: message.author.load().id,
+            }),
+        }),
+    );
+    paging::add_control_reaction(fluxer, sent.channel_id, sent.id, PREVIOUS_EMOJI).await;
+    paging::add_control_reaction(fluxer, sent.channel_id, sent.id, NEXT_EMOJI).await;
+    Ok(())
+}
+
+/// The page a listing reply was actually rendered at, if that reply should
+/// carry the arrow controls: a parsed page within range of a listing that
+/// spans more than one page. `None` for an invalid/out-of-range page request
+/// and for a single-page listing.
+#[must_use]
+pub fn armed_page(args: &PageArgs, len: usize) -> Option<u32> {
+    let PageArgs::Page { page } = args else {
+        return None;
+    };
+    let total_pages = page_count(len);
+    if total_pages <= 1 || *page == 0 || usize::try_from(*page).ok()? > total_pages {
+        return None;
+    }
+    Some(*page)
+}
+
+/// One tracked guild listing behind a per-message lock.
+#[derive(Debug)]
+pub struct PagedListingEntry {
+    state: tokio::sync::Mutex<PagedListing>,
+}
+
+impl PagedListingEntry {
+    /// Locks the entry so flips of the same message are applied in order.
+    pub async fn lock(&self) -> tokio::sync::MutexGuard<'_, PagedListing> {
+        self.state.lock().await
+    }
+}
+
+/// What a listing message needs to re-render a page: the guild's entries as
+/// they were when the command ran, plus which listing command and page the
+/// message currently shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PagedListing {
+    /// The guild the entries belong to.
+    pub guild_id: Id<GuildMarker>,
+    /// The listing command's name (`quotes` / `wisdoms`), for the header.
+    pub command: String,
+    /// The singular noun (`quote` / `wisdom`), for the empty-list message.
+    pub kind: String,
+    /// The bot's command prefix, for the footer hint.
+    pub prefix: String,
+    /// The guild's entries, oldest first (the snapshot the command fetched).
+    pub entries: Vec<String>,
+    /// The 1-based page the message currently shows.
+    pub page: u32,
+    /// Who ran the command (logged only; anyone may flip the arrows).
+    pub invoker: Id<UserMarker>,
+}
+
+impl PagedListing {
+    /// What a tap in `direction` should do: render the neighbouring page, or
+    /// nothing when the listing has no entries left to show.
+    #[must_use]
+    pub fn tap(&self, direction: paging::Direction) -> TapOutcome {
+        tap_outcome(self.page, self.entries.len(), direction)
+    }
+}
+
+/// The 1-based page a tap moves to from `page` across `total_pages`, wrapping
+/// at both ends: previous on page 1 shows the last page and vice versa (the
+/// same wrap semantics as the `!image` arrows). A degenerate range stays on
+/// page 1 instead of dividing by zero.
+#[must_use]
+pub fn target_page(page: u32, total_pages: usize, direction: paging::Direction) -> u32 {
+    if total_pages <= 1 {
+        return 1;
+    }
+    let index = usize::try_from(page.saturating_sub(1)).unwrap_or(0) % total_pages;
+    let target = paging::adjacent_index(index, total_pages, direction);
+    u32::try_from(target + 1).unwrap_or(1)
+}
+
+/// The in-memory map of arrow-paged `!quotes` / `!wisdoms` messages, bounded
+/// to [`paging::MAX_TRACKED_MESSAGES`] entries (oldest evicted first).
+#[derive(Debug, Default)]
+pub struct PagedListingState {
+    store: MessageStore<PagedListingEntry>,
+}
+
+impl PagedListingState {
+    /// Tracks `entry` under the bot message `message_id`, evicting the oldest
+    /// entry when the bound would be exceeded.
+    pub fn insert(&self, message_id: Id<MessageMarker>, entry: Arc<PagedListingEntry>) {
+        self.store.insert(message_id, entry);
+    }
+
+    /// The tracked entry for `message_id`, if the listing is still remembered.
+    #[must_use]
+    pub fn get(&self, message_id: Id<MessageMarker>) -> Option<Arc<PagedListingEntry>> {
+        self.store.get(message_id)
+    }
+
+    /// Stops tracking `message_id` (the message was deleted).
+    pub fn remove(&self, message_id: Id<MessageMarker>) {
+        self.store.remove(message_id);
+    }
+}
+
+/// The decision a `⬅` / `➡` tap makes on a listing message: which page to
+/// render next, or why nothing should change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TapOutcome {
+    /// Re-render this 1-based page.
+    Render(u32),
+    /// Nothing to do (a single page or an empty listing with no arrows left).
+    Ignore,
+}
+
+/// Decides what an arrow tap does given the current page, the entry count and
+/// the direction. A listing that shrank to a single page (or emptied) is
+/// re-rendered as page 1 rather than panicking; an empty listing has nothing
+/// to re-render, so the tap is ignored.
+#[must_use]
+pub fn tap_outcome(page: u32, len: usize, direction: paging::Direction) -> TapOutcome {
+    if len == 0 {
+        return TapOutcome::Ignore;
+    }
+    let total_pages = page_count(len);
+    if total_pages <= 1 {
+        // Single page: the arrows should not exist, but re-render page 1
+        // rather than leaving a stale page on screen.
+        return TapOutcome::Render(1);
+    }
+    TapOutcome::Render(target_page(page, total_pages, direction))
+}
+
+/// Handles a reaction on a tracked `!quotes` / `!wisdoms` listing message: an
+/// arrow tap re-renders the neighbouring page in place and clears the tap.
+///
+/// Anything else (another emoji, an untracked message, the bot's own control
+/// reactions) is ignored. Anyone may flip the arrows.
+pub async fn handle_reaction_add(
+    app: &BotContext,
+    fluxer: &Context,
+    event: &CachedMessageReactionAdd,
+) -> Result<()> {
+    // Ignore the bot's own reactions: the control arrows are added by the bot,
+    // and their reaction-add events must not trigger a flip.
+    if event.user_id == app.config.user_id {
+        return Ok(());
+    }
+
+    let Some(direction) = paging::reaction_direction(&event.emoji) else {
+        return Ok(());
+    };
+    let Some(entry) = app.paged_listings.get(event.message_id) else {
+        return Ok(());
+    };
+
+    // The per-message lock is held across the edit so two quick taps are
+    // applied (and rendered) in order instead of racing.
+    let mut listing = entry.lock().await;
+    let TapOutcome::Render(target) = listing.tap(direction) else {
+        return Ok(());
+    };
+
+    let text = render_page(
+        &listing.command,
+        &listing.kind,
+        &listing.entries,
+        target,
+        &listing.prefix,
+    );
+    tracing::debug!(
+        message_id = %event.message_id,
+        guild = %listing.guild_id,
+        invoker = %listing.invoker,
+        command = %listing.command,
+        ?direction,
+        page = target,
+        "Flipping a listing page"
+    );
+
+    // The new page is only committed after the edit succeeds, so a failed edit
+    // (for example a deleted message) leaves the stored page where the message
+    // still shows it.
+    let body = EditMessageBody::builder()
+        .content(text)
+        .allowed_mentions(crate::mentions::suppressed())
+        .build();
+    paging::edit_message(fluxer, event.channel_id, event.message_id, body).await?;
+    listing.page = target;
+    drop(listing);
+
+    paging::clear_user_reaction(
+        fluxer,
+        event.channel_id,
+        event.message_id,
+        &event.emoji,
+        event.user_id,
+    )
+    .await;
     Ok(())
 }
 
@@ -404,7 +645,10 @@ fn fit_entries(entries: &[String], start: usize, budget: usize) -> Vec<String> {
 }
 
 /// The footer hint linking the adjacent pages, or `None` when there is only
-/// one page.
+/// one page. Both the command form and the reaction arrows are offered: the
+/// commands always work, the arrows when the message was armed with them (the
+/// length of this hint is part of the budget `render_page` reserves, so a
+/// longer hint never pushes the message past the limit).
 fn page_hint(command: &str, prefix: &str, page: usize, total_pages: usize) -> Option<String> {
     if total_pages <= 1 {
         return None;
@@ -416,7 +660,14 @@ fn page_hint(command: &str, prefix: &str, page: usize, total_pages: usize) -> Op
     if page > 1 {
         hints.push(format!("Previous: `{prefix}{command} {}`", page - 1));
     }
-    (!hints.is_empty()).then(|| format!("\n{}", hints.join(" · ")))
+    (!hints.is_empty()).then(|| {
+        format!(
+            "\n{} · react {} / {}",
+            hints.join(" · "),
+            PREVIOUS_EMOJI,
+            NEXT_EMOJI
+        )
+    })
 }
 
 #[cfg(test)]
@@ -575,5 +826,136 @@ mod tests {
         for file_name in ["pie", "pie.txt"] {
             assert_eq!(clip_content_type(file_name), "application/octet-stream");
         }
+    }
+
+    #[test]
+    fn arrow_taps_wrap_between_the_first_and_last_page() {
+        // Three pages: next from 1 is 2, previous from 1 wraps to 3, and next
+        // from the last page wraps back to 1.
+        assert_eq!(target_page(1, 3, paging::Direction::Next), 2);
+        assert_eq!(target_page(1, 3, paging::Direction::Previous), 3);
+        assert_eq!(target_page(3, 3, paging::Direction::Next), 1);
+        assert_eq!(target_page(2, 3, paging::Direction::Previous), 1);
+        // A single page (or none) stays on page 1.
+        assert_eq!(target_page(1, 1, paging::Direction::Next), 1);
+        assert_eq!(target_page(1, 0, paging::Direction::Previous), 1);
+    }
+
+    #[test]
+    fn tap_outcome_renders_the_neighbouring_page() {
+        let len = PAGE_SIZE * 3;
+        assert_eq!(
+            tap_outcome(1, len, paging::Direction::Next),
+            TapOutcome::Render(2)
+        );
+        assert_eq!(
+            tap_outcome(1, len, paging::Direction::Previous),
+            TapOutcome::Render(3)
+        );
+        // A listing that shrank to one page re-renders page 1, and an empty
+        // one has nothing to render.
+        assert_eq!(
+            tap_outcome(2, 1, paging::Direction::Next),
+            TapOutcome::Render(1)
+        );
+        assert_eq!(
+            tap_outcome(1, 0, paging::Direction::Next),
+            TapOutcome::Ignore
+        );
+    }
+
+    #[test]
+    fn arrows_are_armed_only_for_a_real_page_of_a_multi_page_listing() {
+        let multi = PAGE_SIZE * 2;
+        assert_eq!(armed_page(&PageArgs::Page { page: 1 }, multi), Some(1));
+        assert_eq!(armed_page(&PageArgs::Page { page: 2 }, multi), Some(2));
+        // Out of range, zero, an invalid token, or a single page: no arrows.
+        assert_eq!(armed_page(&PageArgs::Page { page: 3 }, multi), None);
+        assert_eq!(armed_page(&PageArgs::Page { page: 0 }, multi), None);
+        assert_eq!(
+            armed_page(
+                &PageArgs::Invalid {
+                    token: "abc".to_string()
+                },
+                multi
+            ),
+            None
+        );
+        assert_eq!(armed_page(&PageArgs::Page { page: 1 }, PAGE_SIZE), None);
+    }
+
+    #[test]
+    fn footer_hint_keeps_the_command_form_and_mentions_the_arrows() {
+        let list = entries(PAGE_SIZE * 2 + 1);
+        let text = render_page("quotes", "quote", &list, 2, "!");
+        // The command form still works and is still advertised.
+        assert!(text.contains("Next: `!quotes 3`"));
+        assert!(text.contains("Previous: `!quotes 1`"));
+        // Both arrows are named, and the message still fits the budget.
+        assert!(text.contains(PREVIOUS_EMOJI));
+        assert!(text.contains(NEXT_EMOJI));
+        assert!(text.chars().count() <= MESSAGE_CHAR_LIMIT);
+    }
+
+    #[test]
+    fn a_single_page_listing_carries_no_hint_at_all() {
+        let text = render_page("quotes", "quote", &entries(PAGE_SIZE), 1, "!");
+        assert!(!text.contains("Next:"));
+        assert!(!text.contains(PREVIOUS_EMOJI));
+    }
+
+    fn listing(n: usize) -> Arc<PagedListingEntry> {
+        Arc::new(PagedListingEntry {
+            state: tokio::sync::Mutex::new(PagedListing {
+                guild_id: Id::new(9),
+                command: "quotes".to_string(),
+                kind: "quote".to_string(),
+                prefix: "!".to_string(),
+                entries: entries(n),
+                page: 1,
+                invoker: Id::new(7),
+            }),
+        })
+    }
+
+    #[test]
+    fn listing_state_tracks_bound_and_removes_entries() {
+        let state = PagedListingState::default();
+        state.insert(Id::new(1), listing(PAGE_SIZE * 2));
+        state.insert(Id::new(2), listing(PAGE_SIZE * 2));
+        assert!(state.get(Id::new(1)).is_some());
+
+        state.remove(Id::new(1));
+        assert!(state.get(Id::new(1)).is_none());
+        assert!(state.get(Id::new(2)).is_some());
+
+        // Beyond the bound the oldest listing is evicted.
+        let last = 10 + paging::MAX_TRACKED_MESSAGES as u64;
+        for id in 10..=last {
+            state.insert(Id::new(id), listing(PAGE_SIZE * 2));
+        }
+        assert!(state.get(Id::new(2)).is_none());
+        // The newest listing is still tracked.
+        assert!(state.get(Id::new(last)).is_some());
+    }
+
+    #[tokio::test]
+    async fn a_tracked_listing_renders_the_neighbouring_page() {
+        let state = PagedListingState::default();
+        state.insert(Id::new(1), listing(PAGE_SIZE * 2));
+        let entry = state.get(Id::new(1)).expect("tracked");
+        let listing = entry.lock().await;
+        let TapOutcome::Render(target) = listing.tap(paging::Direction::Next) else {
+            panic!("expected a page to render");
+        };
+        let text = render_page(
+            &listing.command,
+            &listing.kind,
+            &listing.entries,
+            target,
+            &listing.prefix,
+        );
+        assert!(text.contains("(page 2/2)"));
+        assert!(text.contains(&format!("{}. entry number {PAGE_SIZE}", PAGE_SIZE + 1)));
     }
 }

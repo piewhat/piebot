@@ -32,9 +32,7 @@
 //! handler runs on its own task and must not touch guild state directly).
 
 use fluxer_neptunium::{
-    http::endpoints::channel::{
-        AddReaction, CreateMessage, CreateMessageBody, EditMessage, EditMessageBody, Reaction,
-    },
+    http::endpoints::channel::{CreateMessage, CreateMessageBody, EditMessage, EditMessageBody},
     model::{
         channel::message::embed::{EmbedAuthorInput, EmbedFieldInput, RichEmbed},
         guild::Emoji,
@@ -331,14 +329,8 @@ pub async fn add_control_reaction(
     message_id: Id<MessageMarker>,
     emoji: &str,
 ) {
-    let request = AddReaction::builder()
-        .channel_id(channel_id)
-        .message_id(message_id)
-        .reaction(Reaction::Unicode(emoji.to_string()))
-        .build();
-    if let Err(err) = crate::error::execute(fluxer.get_http_client().execute(request).await) {
-        tracing::debug!(?err, %message_id, emoji, "Failed to add a now-playing control reaction");
-    }
+    // The endpoint call is shared with the arrow-paged messages.
+    crate::commands::paging::add_control_reaction(fluxer, channel_id, message_id, emoji).await;
 }
 
 /// Edits the now-playing message in place with a fresh embed.
@@ -373,18 +365,9 @@ pub async fn clear_user_reaction(
     emoji: &Emoji,
     user_id: fluxer_neptunium::model::id::Id<fluxer_neptunium::model::id::marker::UserMarker>,
 ) {
-    // The gateway gives us the emoji as `Emoji`; `Reaction::from(Emoji)` carries
-    // it back into the endpoint shape.
-    let reaction = Reaction::from(emoji.clone());
-    let request = fluxer_neptunium::http::endpoints::channel::DeleteReaction::builder()
-        .channel_id(channel_id)
-        .message_id(message_id)
-        .reaction(reaction)
-        .target(user_id)
-        .build();
-    if let Err(err) = crate::error::execute(fluxer.get_http_client().execute(request).await) {
-        tracing::debug!(?err, %message_id, "Failed to remove a now-playing control reaction");
-    }
+    // Shared with the arrow-paged messages (`!image`, `!quotes`, `!wisdoms`).
+    crate::commands::paging::clear_user_reaction(fluxer, channel_id, message_id, emoji, user_id)
+        .await;
 }
 
 /// Builds the embed shown while the bot is connected but nothing is playing

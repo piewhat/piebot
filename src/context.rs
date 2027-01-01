@@ -251,6 +251,9 @@ pub struct BotContext {
     pub starboard: StarboardState,
     /// Browsable `!image` result lists, keyed by the bot's reply message.
     pub image_results: crate::commands::ImageResultsState,
+    /// Arrow-paged `!quotes` / `!wisdoms` listing messages, keyed by the bot's
+    /// reply message.
+    pub paged_listings: crate::commands::PagedListingState,
     /// Which guild each user's most recent `!remove` listing DM came from,
     /// so `!remove` works in that DM.
     pub remove_contexts: RemoveDmContexts,
@@ -265,6 +268,7 @@ impl BotContext {
             services,
             starboard: StarboardState::default(),
             image_results: crate::commands::ImageResultsState::default(),
+            paged_listings: crate::commands::PagedListingState::default(),
             remove_contexts: RemoveDmContexts::default(),
         }
     }
