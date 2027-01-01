@@ -814,9 +814,11 @@ impl GuildState {
 
     /// Whether a fresh grant should resume the queue: nothing is playing or
     /// being prepared, but tracks are waiting (the queue kept across a
-    /// room-side disconnect, or a track suspended by a channel move).
+    /// room-side disconnect, or a track suspended by a channel move). A quote
+    /// clip playing over nothing is playback too: a grant does not cut it
+    /// short (the clip's own report/go idle path resumes the queue).
     pub(super) fn can_resume_queue(&self) -> bool {
-        self.playback.is_idle() && !self.queue.pending().is_empty()
+        !self.has_playback() && !self.queue.pending().is_empty()
     }
 
     /// The track-finish transition: records the finished (current) track in
@@ -973,6 +975,13 @@ impl GuildState {
     /// Whether a quote clip is playing right now.
     pub(super) fn is_quote_playing(&self) -> bool {
         self.quote.is_some()
+    }
+
+    /// Whether anything is playing at all: the current track (idle means not)
+    /// or a quote clip over it. Used wherever "is there something to start
+    /// behind?" is asked, so a clip is not mistaken for an idle guild.
+    pub(super) fn has_playback(&self) -> bool {
+        !self.playback.is_idle() || self.is_quote_playing()
     }
 
     /// Whether `generation` is the current track generation (a notification
@@ -3235,6 +3244,23 @@ mod tests {
             tokio::task::yield_now().await;
         });
         assert!(task.is_finished(), "the clip pump must be aborted");
+    }
+
+    #[test]
+    fn a_playing_clip_counts_as_playback_for_a_grant_or_a_held_queue() {
+        // A clip is not a queued track, but it is playback: a fresh grant must
+        // not resume the queue over it (and a held queue must not start a
+        // track under it).
+        let mut state = GuildState::default();
+        state.queue.push([track("kept")]);
+        assert!(state.can_resume_queue());
+        state.quote = Some(quote(&mut state, "pie"));
+        assert!(state.has_playback());
+        assert!(!state.can_resume_queue());
+        // Dropping the clip returns the guild to "nothing playing".
+        state.abort_quote();
+        assert!(!state.has_playback());
+        assert!(state.can_resume_queue());
     }
 
     #[test]

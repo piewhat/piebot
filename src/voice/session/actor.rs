@@ -948,8 +948,11 @@ impl GuildActor {
                             lookup.held = held;
                         } else {
                             // If the requested play produced nothing (a failed
-                            // lookup), the held queue must not sit idle: start it.
-                            let started = !self.state.playback.is_idle();
+                            // lookup, or a quote clip that took over), the held
+                            // queue must not sit idle: start it. A playing clip
+                            // counts as playback here, so `kick_start` does not
+                            // cut a clip short.
+                            let started = self.state.has_playback();
                             self.state.queue.push(held);
                             if !started {
                                 let _ = self.kick_start();
@@ -1353,7 +1356,8 @@ impl GuildActor {
         if held.is_empty() {
             return;
         }
-        let started = !self.state.playback.is_idle();
+        // A quote clip counts as playback: a held queue does not cut it short.
+        let started = self.state.has_playback();
         self.state.queue.push(held);
         if !started {
             let _ = self.kick_start();
