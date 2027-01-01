@@ -2,9 +2,11 @@ FROM rust:latest AS builder
 WORKDIR /usr/src/piebot
 
 # Build toolchain dependencies:
-#  - libssl-dev + pkg-config: `openssl-sys` (the graph-wide TLS backend for
-#    reqwest 0.12/0.13 and livekit's `native-tls`) builds OpenSSL from source
-#    and needs headers + pkg-config. Only sqlx uses rustls (ring provider).
+#  - libssl-dev + pkg-config: `openssl-sys` (native-tls, the runtime TLS for
+#    livekit-net and reqwest 0.13) links the system OpenSSL, so its build
+#    script needs the libssl headers and pkg-config. rustls (ring provider)
+#    covers the rest: sqlx at runtime, and webrtc-sys-build's reqwest 0.12
+#    (rustls-tls-native-roots) in the build graph. No aws-lc-rs anywhere.
 #  - curl/xz-utils: fetch and unpack the pinned LLVM toolchain below.
 #  - unzip: unpack the pinned deno release below.
 RUN apt-get update \
@@ -14,9 +16,9 @@ RUN apt-get update \
 
 # webrtc-sys (LiveKit) requires a modern clang: its build.rs compiles the C++
 # shims against WebRTC's hermetic libc++, and the crate explicitly requires
-# clang rather than gcc (see webrtc-sys-build CHANGELOG). The clang shipped
-# with the base image is too old, so install the official prebuilt LLVM
-# tarball, pinned for determinism. LLVM >= 22 no longer publishes the classic
+# clang rather than gcc. The clang shipped with the base image is too old, so
+# install the official prebuilt LLVM tarball, pinned for determinism. LLVM >= 22
+# no longer publishes the classic
 # `clang+llvm-<ver>-x86_64-linux-gnu-ubuntu-*` release; the generic
 # `LLVM-<ver>-Linux-X64.tar.xz` CMake-install tarball is the supported form.
 # The extracted clang binaries are statically linked apart from their private
@@ -24,7 +26,7 @@ RUN apt-get update \
 # directory is ALSO required for compilation, not just runtime: clang locates
 # its resource headers (stddef.h etc.) under lib/clang/<ver>/include, and a
 # bin+libexec-only extraction makes every C/C++ build script fail with
-# "fatal error: 'stddef.h' file not found" (that was the aws-lc-sys failure).
+# "fatal error: 'stddef.h' file not found".
 ARG LLVM_VERSION=22.1.0
 RUN curl -fsSL -o /tmp/llvm.tar.xz \
         "https://github.com/llvm/llvm-project/releases/download/llvmorg-${LLVM_VERSION}/LLVM-${LLVM_VERSION}-Linux-X64.tar.xz" \
