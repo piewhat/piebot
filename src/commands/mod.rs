@@ -76,6 +76,25 @@ impl EventHandler for Handler {
         // Track who is in which voice channel, so `!join` with no target can
         // resolve the caller's current channel without a REST round-trip.
         self.ctx.services.voice_states.voice_state_update(&event);
+        // The bot's own voice state: a moderator can move it between channels
+        // (or remove it from voice) without any command, so the guild actor
+        // follows the move instead of staying bound to the room it was moved
+        // out of.
+        if event.user_id == self.ctx.config.user_id {
+            tracing::debug!(
+                user_id = %event.user_id,
+                channel_id = ?event.channel_id,
+                connection_id = %event.connection_id,
+                guild_id = ?event.guild_id,
+                "Bot voice-state update"
+            );
+            if let Some(guild_id) = event.guild_id {
+                self.ctx
+                    .services
+                    .voice
+                    .bot_voice_state(guild_id, event.channel_id);
+            }
+        }
         Ok(())
     }
 

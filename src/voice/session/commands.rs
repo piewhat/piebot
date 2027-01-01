@@ -197,6 +197,14 @@ pub(super) enum GuildCommand {
     Leave(LeaveRequest),
     /// A `VOICE_SERVER_UPDATE` grant arrived for this guild.
     VoiceServerUpdate(Arc<VoiceServerUpdate>),
+    /// The bot's own voice state changed (a moderator moved it between
+    /// channels, or removed it from voice) with no command involved. The
+    /// manager forwards this only for guilds that have a voice actor.
+    BotVoiceState {
+        /// The channel the gateway says the bot is in now; `None` when it was
+        /// removed from voice.
+        channel_id: Option<Id<ChannelMarker>>,
+    },
     /// `!play <query>`: resolve and queue, start if idle.
     Play(MusicRequest),
     /// `!playlist play <name>`: queue the saved tracks, start if idle.

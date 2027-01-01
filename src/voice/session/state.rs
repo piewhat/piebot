@@ -281,6 +281,90 @@ pub(super) fn source_closed_action(
     }
 }
 
+/// What the bot's own `VOICE_STATE_UPDATE` means for this guild's session,
+/// decided from the guild state and the channel the gateway reports.
+///
+/// A moderator can move the bot between voice channels (or remove it from
+/// voice) with no command involved, so no [`PendingJoin`] exists for the
+/// move. The gateway tells us afterwards; this classifies the update.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BotVoiceState {
+    /// Nothing to do: a mute/deafen update, a repeat of the channel the
+    /// session is already in, a join or move already in flight, or no live
+    /// session at all.
+    Ignore,
+    /// The bot was removed from voice by someone else (the update carries no
+    /// channel): tear the session down, keep the queue, note it.
+    Removed,
+    /// The bot was moved to this channel by someone else: the connection has
+    /// already moved server-side, so the grant is on its way — record the
+    /// move and let the grant's success arm rebuild the session there.
+    Moved(Id<ChannelMarker>),
+}
+
+/// Decides what a bot `VOICE_STATE_UPDATE` should do to the guild's session.
+///
+/// Pure so the decision is unit-testable without a live session: a join or
+/// move already in flight owns the session until its grant arrives, a
+/// non-live session has nothing to follow, and a repeat of the session's own
+/// channel is a mute/deafen update (not a move).
+#[must_use]
+pub(super) fn bot_voice_state_action(
+    live: bool,
+    joining: bool,
+    session_channel: Option<Id<ChannelMarker>>,
+    channel_id: Option<Id<ChannelMarker>>,
+) -> BotVoiceState {
+    // A join/move is already in flight: its grant will replace the session.
+    if joining {
+        return BotVoiceState::Ignore;
+    }
+    // No live session: nothing to move or tear down.
+    if !live {
+        return BotVoiceState::Ignore;
+    }
+    match channel_id {
+        // Removed from voice by someone else.
+        None => BotVoiceState::Removed,
+        // A mute/deafen update: the bot did not change channel.
+        Some(target) if session_channel == Some(target) => BotVoiceState::Ignore,
+        Some(target) => BotVoiceState::Moved(target),
+    }
+}
+
+/// Decides whether a `VOICE_SERVER_UPDATE` that arrived with **no** pending
+/// join should still be followed: a move nobody told us about (a moderator's
+/// "Move Members", when the voice-state update did not reach us) mints a new
+/// connection id and names the channel it moved to.
+///
+/// Returns the channel to follow, or `None` when the grant must be ignored:
+/// no live session, a duplicate grant for the connection the session already
+/// has, a grant that names no channel (a session whose channel is unknown
+/// would break the presence gate), or the channel the session is already in.
+/// Pure so the decision is unit-testable without a live room.
+#[must_use]
+pub(super) fn unprompted_move_target(
+    live: bool,
+    session_connection_id: Option<&str>,
+    session_channel: Option<Id<ChannelMarker>>,
+    grant_connection_id: &str,
+    grant_channel: Option<Id<ChannelMarker>>,
+) -> Option<Id<ChannelMarker>> {
+    if !live {
+        return None;
+    }
+    // The same connection the session already has: a duplicate grant.
+    if session_connection_id == Some(grant_connection_id) {
+        return None;
+    }
+    let channel = grant_channel?;
+    // Already in that channel: nothing to move to.
+    if session_channel == Some(channel) {
+        return None;
+    }
+    Some(channel)
+}
+
 /// One guild's session state, owned by that guild's actor task (so no lock
 /// is ever held across an `.await`).
 #[derive(Default)]
@@ -1209,6 +1293,73 @@ mod tests {
         assert_eq!(
             source_closed_action(None, "track-a", None),
             SourceClosedAction::GiveUp
+        );
+    }
+
+    #[test]
+    fn a_bot_voice_state_is_classified_from_the_guild_state() {
+        // A moderator moved the bot to another channel: follow it.
+        assert_eq!(
+            bot_voice_state_action(true, false, Some(Id::new(10)), Some(Id::new(11))),
+            BotVoiceState::Moved(Id::new(11))
+        );
+        // Same channel: a mute/deafen update, not a move.
+        assert_eq!(
+            bot_voice_state_action(true, false, Some(Id::new(10)), Some(Id::new(10))),
+            BotVoiceState::Ignore
+        );
+        // No channel: the bot was removed from voice by someone else.
+        assert_eq!(
+            bot_voice_state_action(true, false, Some(Id::new(10)), None),
+            BotVoiceState::Removed
+        );
+        // A join or move is already in flight: its grant owns the session.
+        assert_eq!(
+            bot_voice_state_action(true, true, Some(Id::new(10)), Some(Id::new(11))),
+            BotVoiceState::Ignore
+        );
+        assert_eq!(
+            bot_voice_state_action(true, true, Some(Id::new(10)), None),
+            BotVoiceState::Ignore
+        );
+        // No live session: nothing to follow.
+        assert_eq!(
+            bot_voice_state_action(false, false, None, Some(Id::new(11))),
+            BotVoiceState::Ignore
+        );
+        assert_eq!(
+            bot_voice_state_action(false, false, None, None),
+            BotVoiceState::Ignore
+        );
+    }
+
+    #[test]
+    fn a_grant_with_no_pending_join_is_followed_only_for_a_real_move() {
+        let c10 = Some(Id::new(10));
+        // A move nobody told us about: a new connection id and a new channel.
+        assert_eq!(
+            unprompted_move_target(true, Some("conn-a"), c10, "conn-b", Some(Id::new(11))),
+            Some(Id::new(11))
+        );
+        // The connection the session already has: a duplicate grant.
+        assert_eq!(
+            unprompted_move_target(true, Some("conn-a"), c10, "conn-a", Some(Id::new(11))),
+            None
+        );
+        // No channel on the grant: never follow (the presence gate needs one).
+        assert_eq!(
+            unprompted_move_target(true, Some("conn-a"), c10, "conn-b", None),
+            None
+        );
+        // The channel the session is already in: nothing to move to.
+        assert_eq!(
+            unprompted_move_target(true, Some("conn-a"), c10, "conn-b", c10),
+            None
+        );
+        // No live session: nothing to follow.
+        assert_eq!(
+            unprompted_move_target(false, None, None, "conn-b", Some(Id::new(11))),
+            None
         );
     }
 

@@ -201,6 +201,32 @@ impl VoiceSessionManager {
         }
     }
 
+    /// Forwards the bot's own voice-state change (channel `channel_id`, or
+    /// `None` when it was removed from voice) to the actor of the guild it
+    /// happened in. Guilds with no voice actor are ignored: they have no
+    /// session to follow.
+    ///
+    /// This is how a moderator's "Move Members" move is noticed: the gateway
+    /// reports the bot's new channel, and the actor follows it with the same
+    /// plumbing a `!join` move uses.
+    pub fn bot_voice_state(
+        &self,
+        guild_id: Id<GuildMarker>,
+        channel_id: Option<Id<ChannelMarker>>,
+    ) {
+        let Some(tx) = self.existing_sender(guild_id) else {
+            debug!(
+                guild = %guild_id,
+                channel_id = ?channel_id,
+                "Bot voice-state update for guild with no voice session; ignoring."
+            );
+            return;
+        };
+        if tx.send(GuildCommand::BotVoiceState { channel_id }).is_err() {
+            warn!("Voice supervisor is gone; dropping a bot voice-state update.");
+        }
+    }
+
     /// Asks the supervisor to play `query` (a search query or media URL)
     /// in `guild_id`, and waits for the reply.
     ///

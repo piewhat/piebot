@@ -39,9 +39,10 @@ use super::reply::{
     track_byline, truncate_queue_lines,
 };
 use super::state::{
-    ActiveTrack, GuildState, GuildVolume, Lookup, LookupTracks, MAX_CONSECUTIVE_START_FAILURES,
-    NowPlayingShown, Playback, Preparing, PumpReport, SourceClosedAction, SourceRecovery,
-    blast_ends, control_action_for, note_channel_for, same_voice_channel, source_closed_action,
+    ActiveTrack, BotVoiceState, GuildState, GuildVolume, Lookup, LookupTracks,
+    MAX_CONSECUTIVE_START_FAILURES, NowPlayingShown, Playback, Preparing, PumpReport,
+    SourceClosedAction, SourceRecovery, blast_ends, bot_voice_state_action, control_action_for,
+    note_channel_for, same_voice_channel, source_closed_action, unprompted_move_target,
 };
 use crate::voice::{
     ffmpeg::{BLAST_VOLUME_PERCENT, PlaybackControl, PlaybackSpec},
@@ -90,6 +91,10 @@ impl GuildActor {
                 GuildCommand::Leave(req) => self.handle_leave(req).await,
                 GuildCommand::VoiceServerUpdate(event) => {
                     self.handle_voice_server_update(&event).await;
+                    self.sync_now_playing().await;
+                }
+                GuildCommand::BotVoiceState { channel_id } => {
+                    self.handle_bot_voice_state(channel_id);
                     self.sync_now_playing().await;
                 }
                 GuildCommand::Play(req) => {
@@ -674,6 +679,67 @@ impl GuildActor {
             .await;
     }
 
+    /// Handles the bot's own voice-state change, which arrives with no
+    /// command behind it: a moderator moved the bot to another channel, or
+    /// removed it from voice. Both leave the session pointing at a room the
+    /// bot is no longer in, so it is followed (a move) or torn down (a
+    /// removal) here instead of silently playing to nobody.
+    fn handle_bot_voice_state(&mut self, channel_id: Option<Id<ChannelMarker>>) {
+        let action = bot_voice_state_action(
+            self.state.is_live(),
+            self.state.is_joining(),
+            self.state.session_channel(),
+            channel_id,
+        );
+        match action {
+            BotVoiceState::Ignore => {}
+            BotVoiceState::Removed => {
+                warn!(
+                    guild = %self.guild_id,
+                    channel = ?self.state.session_channel(),
+                    "The bot was removed from voice by someone else; ending the session"
+                );
+                if let Some(channel_id) = self.forget_lost_session() {
+                    self.post_system_note(&format!(
+                        "I was disconnected from <#{channel_id}>; the queue is kept, run a \
+                         command to reconnect."
+                    ));
+                }
+            }
+            BotVoiceState::Moved(target) => {
+                // The connection has already moved server-side, so no op 4 is
+                // sent: the grant for the new connection is on its way and
+                // the success arm below rebuilds the session in `target`.
+                debug!(
+                    guild = %self.guild_id,
+                    from = ?self.state.session_channel(),
+                    to = %target,
+                    "Following a voice channel move made by someone else"
+                );
+                self.begin_follow_move(target);
+            }
+        }
+    }
+
+    /// Records a channel move the bot did not command (a moderator moved it):
+    /// the connection has already moved server-side, so no op 4 is sent and
+    /// the wait is only for the grant that rebuilds the session in `target`.
+    /// Recorded as a pending join so `JOIN_TIMEOUT` expires a lost grant
+    /// instead of wedging the guild, and so the grant's success arm treats it
+    /// like any other move (replacing the old room, resuming the track there).
+    fn begin_follow_move(&mut self, channel_id: Id<ChannelMarker>) {
+        let prefix = self.state.prefix.clone();
+        let id = self.state.next_join_id();
+        self.state.pending = Some(PendingJoin {
+            id,
+            channel_id,
+            prefix,
+            connecting: false,
+            moving: true,
+        });
+        self.arm_join_timeout(id);
+    }
+
     /// Handles a `VOICE_SERVER_UPDATE` for this guild: if a join is pending,
     /// connects to LiveKit, starts the silence, and replies to the join.
     async fn handle_voice_server_update(&mut self, event: &VoiceServerUpdate) {
@@ -686,11 +752,47 @@ impl GuildActor {
             );
             return;
         }
-        let Some(pending) = self.state.pending.as_ref() else {
-            debug!(
-                guild = %self.guild_id,
-                "VOICE_SERVER_UPDATE with no pending join; ignoring."
+        // A grant with no pending join is either a duplicate for the session we
+        // already have, or a move nobody told us about (the bot's voice-state
+        // update did not reach us, e.g. a moderator's "Move Members"). A move
+        // mints a new connection id and names the channel it moved to, so that
+        // is what we follow: record the move and let the success arm rebuild
+        // the session there. A grant that names no channel is not followed — a
+        // session whose channel is unknown would break the presence gate.
+        if self.state.pending.is_none() {
+            let target = unprompted_move_target(
+                self.state.is_live(),
+                self.state
+                    .session
+                    .as_ref()
+                    .map(|s| s.connection_id.as_str()),
+                self.state.session_channel(),
+                &event.connection_id,
+                event.channel_id,
             );
+            match target {
+                Some(target) => {
+                    debug!(
+                        guild = %self.guild_id,
+                        channel_id = ?event.channel_id,
+                        connection_id = %event.connection_id,
+                        "VOICE_SERVER_UPDATE with no pending join for a new connection; \
+                         following the move"
+                    );
+                    self.begin_follow_move(target);
+                }
+                None => {
+                    debug!(
+                        guild = %self.guild_id,
+                        channel_id = ?event.channel_id,
+                        connection_id = %event.connection_id,
+                        "VOICE_SERVER_UPDATE with no pending join; ignoring."
+                    );
+                    return;
+                }
+            }
+        }
+        let Some(pending) = self.state.pending.as_ref() else {
             return;
         };
         if pending.connecting {
@@ -733,6 +835,27 @@ impl GuildActor {
                 // room instead of being silently lost.
                 let mut previous = self.state.session.take();
                 end_session(&mut previous);
+                // A move with no `!play` behind it interrupted the current
+                // track (its decoder belonged to the old room): record where it
+                // stopped so the restart below resumes there, and stays paused
+                // if it was paused. A `!play`-initiated move keeps today's
+                // behaviour: the requested track starts from the top and the
+                // interrupted one goes back to the front of the queue.
+                let mut move_resume = false;
+                if moving
+                    && play.is_none()
+                    && let Some(identifier) = self.state.playback.track().map(|t| t.identity())
+                {
+                    let offset_ms = self.state.live_position_ms();
+                    let was_paused = self.state.playback.is_paused();
+                    self.state.source_recovery = Some(SourceRecovery {
+                        identifier,
+                        offset_ms,
+                        was_paused,
+                        pending: true,
+                    });
+                    move_resume = true;
+                }
                 let suspended = self.state.suspend_playback();
 
                 // The session is live but nothing is queued: publish silence
@@ -752,6 +875,10 @@ impl GuildActor {
                 // guild thinking it is still live.
                 tokio::spawn(watch_room(session_id, live.events, self.tx.clone()));
 
+                // Only a move nobody commanded (no join reply, no `!play`
+                // behind it) gets a note: a `!play`-initiated move already
+                // answers the command and reposts the now-playing card.
+                let uncommanded_move = moving && reply.is_none() && play.is_none();
                 if let Some(reply) = reply {
                     let _ = reply.send(match (channel_id, moving) {
                         (Some(id), true) => format!("Moved to <#{id}>."),
@@ -764,6 +891,12 @@ impl GuildActor {
                             )
                         }
                     });
+                }
+                // A move nobody commanded (a moderator's "Move Members") has
+                // no command reply to read: note where the bot went, or the
+                // guild would only see the bot go quiet and restart elsewhere.
+                if let (Some(id), true) = (channel_id, uncommanded_move) {
+                    self.post_system_note(&format!("Moved to <#{id}>."));
                 }
                 // A `!play` that triggered the auto-join runs now; its reply is
                 // the one the user is waiting for. Otherwise, resume any track
@@ -797,6 +930,12 @@ impl GuildActor {
                     // should continue. `kick_start` is a no-op with an empty
                     // queue, so this only ever restarts pending work.
                     let _ = self.kick_start();
+                    // The restart above spent the resume offset. The record was
+                    // a channel move's, not a closed source's, so drop it: the
+                    // track keeps its own `SourceClosed` recovery bound.
+                    if move_resume {
+                        self.state.clear_source_recovery();
+                    }
                 }
             }
             Err(err) => {
@@ -2172,6 +2311,21 @@ impl GuildActor {
             reason = %reason,
             "The LiveKit room disconnected unexpectedly; tearing the session down"
         );
+        if let Some(channel_id) = self.forget_lost_session() {
+            self.post_system_note(&format!(
+                "The voice connection to <#{channel_id}> was lost ({reason}); the queue is kept, \
+                 run a command to reconnect."
+            ));
+        }
+    }
+
+    /// Forgets a session the bot no longer has: closes the room, cancels a
+    /// lookup started for it, puts the interrupted track back at the front of
+    /// the queue, and drops a `SourceClosed` recovery bound to it. Returns the
+    /// channel the dead session was in (if known) so the caller can post its
+    /// own note. The shared core of a room-side disconnect and of being removed
+    /// from voice by someone else.
+    fn forget_lost_session(&mut self) -> Option<Id<ChannelMarker>> {
         let channel_id = self
             .state
             .session
@@ -2187,14 +2341,9 @@ impl GuildActor {
         // put it back at the front of the queue so the next start retries it.
         self.state.suspend_playback();
         // A `SourceClosed` recovery bound belongs to the session that died
-        // with the room; the note below is this path's own report.
+        // with the room; the caller's note is this path's own report.
         self.state.reset_source_recovery();
-        if let Some(channel_id) = channel_id {
-            self.post_system_note(&format!(
-                "The voice connection to <#{channel_id}> was lost ({reason}); the queue is kept, \
-                 run a command to reconnect."
-            ));
-        }
+        channel_id
     }
 
     /// Posts a short note where the guild can see it: the channel the last
