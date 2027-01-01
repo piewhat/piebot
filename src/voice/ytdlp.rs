@@ -258,14 +258,32 @@ const STREAM_HOST_SUFFIX: &str = ".googlevideo.com";
 const STDERR_TAIL_CHARS: usize = 400;
 /// How much of a non-success response body to include in a diagnostic log line.
 const BODY_TAIL_CHARS: usize = 240;
-/// Total GET attempts for the resolved media URL. A freshly minted `n=`-signed
-/// googlevideo URL is rejected by the edge with an empty `403` for a few
-/// seconds; the same URL succeeds once it settles.
-const STREAM_ATTEMPTS: u32 = 4;
-/// Backoff before the first 403 retry; doubles per attempt (1.5s, 3s, 6s), so
-/// the retry sleeps total 10.5s and stay inside the session layer's 20s
-/// network timeout.
-const STREAM_RETRY_BASE: Duration = Duration::from_millis(1500);
+/// Delays before the successive `403` retries of the resolved media URL. A
+/// freshly minted `n=`-signed googlevideo URL can be rejected by the edge with
+/// an empty `403` for a few seconds before it settles. The schedule is dense
+/// early — attempts at 0, 1, 2, 3, 5 and 8 s — so a URL that becomes usable at
+/// ~5 s is fetched then instead of at 10.5 s as a doubling backoff would. The
+/// sleeps total 8 s, which leaves room for [`RESOLVE_TIMEOUT`], the
+/// [`AVAILABLE_AT_MAX_WAIT`] wait and the GETs inside the session layer's
+/// 120 s media-open budget (`MEDIA_OPEN_TIMEOUT`).
+const STREAM_RETRY_DELAYS: [Duration; 5] = [
+    Duration::from_secs(1),
+    Duration::from_secs(1),
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(3),
+];
+/// Total GET attempts for the resolved media URL: the first request plus one
+/// per entry of [`STREAM_RETRY_DELAYS`].
+const STREAM_ATTEMPTS: u32 = STREAM_RETRY_DELAYS.len() as u32 + 1;
+/// Longest `available_at` wait honoured before the first stream GET. A format
+/// yt-dlp says becomes available further out than this is treated as unknown
+/// (the fetch goes ahead and relies on the `403` retry schedule) rather than
+/// stalling a prepare.
+const AVAILABLE_AT_MAX_WAIT: Duration = Duration::from_secs(60);
+/// Margin added to an `available_at` wait so the first GET lands strictly
+/// after the advertised second.
+const AVAILABLE_AT_MARGIN: Duration = Duration::from_millis(250);
 /// Dedicated directory under [`std::env::temp_dir`] for downloaded media, so
 /// a startup sweep can tell stray media files apart from everything else.
 const MEDIA_DIR_NAME: &str = "piebot-media";
@@ -288,11 +306,20 @@ const MEDIA_MAX_DOWNLOAD_BYTES_ENV: &str = "MEDIA_MAX_DOWNLOAD_BYTES";
 /// pathological response can never fill the disk.
 const DEFAULT_MEDIA_MAX_DOWNLOAD_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
+/// yt-dlp `--print` template for one resolve: the selected format's id, its
+/// `available_at` (unix seconds, or `NA`), and its stream URL, on one line.
+/// `available_at` has to be printed per format: the top-level (merged) format
+/// reports `NA`, while the selected audio format carries the real timestamp.
+/// The URL is printed last so a `|` in its query could not shift fields.
+const YTDLP_PRINT_TEMPLATE: &str = "%(format_id)s|%(available_at)s|%(url)s";
+
 /// Literal yt-dlp arguments used for every resolution. `--ignore-config`
 /// stops a user/global yt-dlp config from changing behaviour; `--js-runtimes
 /// deno` names the JS runtime yt-dlp needs to solve YouTube's player
 /// challenges (deno is the default-enabled runtime, but naming it keeps the
-/// requirement explicit). The watch URL is appended as the final argument.
+/// requirement explicit); `--print` replaces `-g` so the format's
+/// `available_at` comes back alongside the URL (see [`YTDLP_PRINT_TEMPLATE`]).
+/// The watch URL is appended as the final argument.
 const YTDLP_BASE_ARGS: [&str; 9] = [
     "--ignore-config",
     "-q",
@@ -302,7 +329,7 @@ const YTDLP_BASE_ARGS: [&str; 9] = [
     "deno",
     "-f",
     "bestaudio[ext=m4a]/bestaudio",
-    "-g",
+    "--print",
 ];
 
 /// Arguments for a self-update run: `--ignore-config` for the same reason as
@@ -395,8 +422,14 @@ impl YtdlpResolver {
 
     /// Resolves the direct audio-only stream URL for a YouTube video id.
     pub async fn resolve_audio_url(&self, video_id: &str) -> Result<Url> {
+        Ok(self.resolve_stream(video_id).await?.url)
+    }
+
+    /// Resolves the stream URL together with the selected format's
+    /// `available_at` (when yt-dlp reported one).
+    async fn resolve_stream(&self, video_id: &str) -> Result<ResolvedStream> {
         let stdout = self.run(video_id).await?;
-        parse_stream_url(&stdout)
+        parse_stream(&stdout)
             .map_err(|err| exn::Exn::new(AppError::Media(MediaError::ResolveFailed(err))))
     }
 
@@ -441,12 +474,28 @@ impl YtdlpResolver {
             );
             return Ok(MediaSource::File(media));
         }
-        let url = self.resolve_audio_url(video_id).await?;
+        let resolved = self.resolve_stream(video_id).await?;
+        let url = resolved.url;
         info!(
             video_id = %video_id,
             host = url.host_str().unwrap_or("<missing>"),
+            available_at = ?resolved.available_at,
             "Resolved the media stream URL with yt-dlp"
         );
+        // yt-dlp's `available_at` says when the selected format's URL starts
+        // working, so wait for it here instead of discovering the `403` and
+        // backing off blindly. An `available_at` in the past (the common case)
+        // means no wait; one further out than `AVAILABLE_AT_MAX_WAIT` is
+        // treated as unknown and the `403` retry schedule below handles it.
+        if let Some(wait) = available_at_wait(resolved.available_at, unix_now()) {
+            info!(
+                video_id = %video_id,
+                available_at = ?resolved.available_at,
+                wait_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
+                "Waiting for the format's available_at before fetching the stream"
+            );
+            tokio::time::sleep(wait).await;
+        }
         let response = self
             .send_range_request(&url, video_id, &chunk_range_header(0, None))
             .await?;
@@ -582,8 +631,10 @@ impl YtdlpResolver {
     }
 
     /// Sends the media GET for `url` with `range`, retrying a `403` (a freshly
-    /// minted `n=`-signed URL is rejected by the edge for a few seconds) with
-    /// the shared backoff.
+    /// minted `n=`-signed URL is rejected by the edge for a few seconds) on the
+    /// dense [`STREAM_RETRY_DELAYS`] schedule. Callers first honour
+    /// `available_at` when yt-dlp reported one, so this only handles a URL that
+    /// is rejected even though its `available_at` has passed (or was unknown).
     async fn send_range_request(
         &self,
         url: &Url,
@@ -1964,10 +2015,22 @@ fn describe_error(err: &dyn std::error::Error) -> String {
     described
 }
 
-/// Backoff before retry number `attempt` (1-based): `STREAM_RETRY_BASE`
-/// doubled `attempt - 1` times.
+/// Delay before retry number `attempt` (1-based), from [`STREAM_RETRY_DELAYS`];
+/// attempts past the table repeat its last entry.
 fn retry_delay(attempt: u32) -> Duration {
-    STREAM_RETRY_BASE.saturating_mul(1u32 << attempt.saturating_sub(1).min(16))
+    let index = usize::try_from(attempt.saturating_sub(1)).unwrap_or(usize::MAX);
+    STREAM_RETRY_DELAYS
+        .get(index)
+        .or_else(|| STREAM_RETRY_DELAYS.last())
+        .copied()
+        .unwrap_or_default()
+}
+
+/// Seconds since the unix epoch, or `0` when the system clock is before it.
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
 }
 
 /// Whether the stream URL carries an `n=` signature parameter (diagnostic).
@@ -1999,26 +2062,115 @@ pub(crate) fn is_valid_video_id(video_id: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
 }
 
-/// The full yt-dlp argument list for one video.
+/// The full yt-dlp argument list for one video: the base args, the `--print`
+/// template (the value of the trailing `--print`), then the watch URL.
 fn resolve_args(video_id: &str) -> Vec<String> {
     let mut args: Vec<String> = YTDLP_BASE_ARGS
         .iter()
         .map(|arg| (*arg).to_string())
         .collect();
+    args.push(YTDLP_PRINT_TEMPLATE.to_string());
     args.push(format!("https://www.youtube.com/watch?v={video_id}"));
     args
 }
 
-/// Extracts and validates the stream URL from yt-dlp's `-g` stdout. The
-/// first non-empty line is used; some yt-dlp versions print more than one
-/// URL when the selected format is split, and the audio URL comes first.
-fn parse_stream_url(stdout: &str) -> std::result::Result<Url, ResolveFailure> {
+/// What one resolve returned: the validated stream URL plus the format's
+/// `available_at`, when yt-dlp reported one.
+#[derive(Debug, Clone)]
+struct ResolvedStream {
+    /// The validated `googlevideo.com` URL to fetch.
+    url: Url,
+    /// When the format becomes available, as unix seconds, if yt-dlp printed a
+    /// real timestamp (`NA`, empty, or an unparseable value yields `None`).
+    available_at: Option<u64>,
+}
+
+/// Splits one printed line into its `format_id`, `available_at`, and URL
+/// fields. The template is `format_id|available_at|url` and the URL comes
+/// last, so a `|` inside the URL's query stays part of the URL field (the
+/// split is bounded to the first two separators). `None` when the line does
+/// not have all three fields, which lets the caller fall back to treating it
+/// as a bare URL.
+fn split_print_line(line: &str) -> Option<(&str, &str, &str)> {
+    let mut parts = line.splitn(3, '|');
+    let format_id = parts.next()?;
+    let available_at = parts.next()?;
+    let url = parts.next()?;
+    if format_id.is_empty() || url.is_empty() {
+        return None;
+    }
+    Some((format_id, available_at, url))
+}
+
+/// Parses yt-dlp's `--print` output into the stream URL and its
+/// `available_at`.
+///
+/// The first non-empty line is used. It is expected to be
+/// `format_id|available_at|url` (see [`YTDLP_PRINT_TEMPLATE`]); a bare URL
+/// with no separators is accepted too (as a plain `-g` would print) with no
+/// `available_at`. `available_at` that is not a unix timestamp (`NA`, empty,
+/// negative, or non-numeric) becomes `None`.
+fn parse_stream(stdout: &str) -> std::result::Result<ResolvedStream, ResolveFailure> {
     let line = stdout
         .lines()
         .map(str::trim)
         .find(|line| !line.is_empty())
         .ok_or(ResolveFailure::Empty)?;
-    validate_stream_url(line)
+    let (raw_url, raw_available_at) = match split_print_line(line) {
+        Some((_, available_at, url)) => (url, Some(available_at)),
+        None => (line, None),
+    };
+    let url = validate_stream_url(raw_url)?;
+    Ok(ResolvedStream {
+        url,
+        available_at: raw_available_at.and_then(parse_available_at),
+    })
+}
+
+/// Parses an `available_at` field: unix seconds as an unsigned integer, or
+/// `None` for `NA`, an empty field, a non-numeric value, or a negative one.
+/// A float (yt-dlp prints an integer for `available_at`, but be tolerant) is
+/// truncated to whole seconds.
+fn parse_available_at(raw: &str) -> Option<u64> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.eq_ignore_ascii_case("NA") {
+        return None;
+    }
+    if let Ok(seconds) = raw.parse::<u64>() {
+        return Some(seconds);
+    }
+    // Tolerate a float timestamp such as `1798772470.5`, but reject exponents
+    // or NaN/infinity shapes that `parse::<f64>` would accept.
+    if raw
+        .bytes()
+        .all(|byte| byte.is_ascii_digit() || byte == b'.')
+        && let Ok(seconds) = raw.parse::<f64>()
+        && seconds.is_finite()
+        && seconds >= 0.0
+    {
+        return Some(seconds as u64);
+    }
+    None
+}
+
+/// How long to wait before the first stream GET for an `available_at` of
+/// `available_at` unix seconds, given `now` in unix seconds.
+///
+/// `None` (no wait) when the timestamp is already in the past, when it is so
+/// far in the future that the link is not "settling" (`> AVAILABLE_AT_MAX_WAIT`),
+/// or when it is zero/absurd. Otherwise the remaining seconds plus
+/// [`AVAILABLE_AT_MARGIN`].
+fn available_at_wait(available_at: Option<u64>, now: u64) -> Option<Duration> {
+    let available_at = available_at?;
+    let remaining = available_at.checked_sub(now)?;
+    if remaining == 0 {
+        return None;
+    }
+    let wait = Duration::from_secs(remaining);
+    if wait > AVAILABLE_AT_MAX_WAIT {
+        return None;
+    }
+    Some(wait + AVAILABLE_AT_MARGIN)
 }
 
 /// Why `url` is not an acceptable media stream URL, if it is not one: it must
@@ -2096,15 +2248,16 @@ fn tail(text: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        FailureKind, MEDIA_FILE_PREFIX, MEDIA_FILE_SUFFIX, MediaError, MediaFile, MediaSource,
-        RedirectDecision, STREAM_ATTEMPTS, STREAM_CHUNK_BYTES, STREAM_RETRY_BASE,
-        STREAM_THRESHOLD_BYTES, YTDLP_BASE_ARGS, YTDLP_UPDATE_ARGS, chunk_len, chunk_range_header,
+        AVAILABLE_AT_MAX_WAIT, FailureKind, MEDIA_FILE_PREFIX, MEDIA_FILE_SUFFIX, MediaError,
+        MediaFile, MediaSource, RedirectDecision, STREAM_ATTEMPTS, STREAM_CHUNK_BYTES,
+        STREAM_RETRY_DELAYS, STREAM_THRESHOLD_BYTES, YTDLP_BASE_ARGS, YTDLP_PRINT_TEMPLATE,
+        YTDLP_UPDATE_ARGS, available_at_wait, chunk_len, chunk_range_header,
         classify_update_output, content_range_total, describe_error, exceeds_download_limit,
         exit_code_label, extractor_failure, has_n_param, is_expired_url_status,
         is_retryable_status, is_success_status, is_truncated_download, is_valid_video_id,
-        known_length, limit_mib, parse_stream_url, redirect_decision, resolve_args, response_total,
-        retry_delay, should_stream, sweep_stale_media_files_in, tail, unique_media_path,
-        validate_stream_url,
+        known_length, limit_mib, parse_available_at, parse_stream, redirect_decision, resolve_args,
+        response_total, retry_delay, should_stream, sweep_stale_media_files_in, tail,
+        unique_media_path, validate_stream_url,
     };
     use reqwest::{StatusCode, Url, header::HeaderMap, header::HeaderValue};
 
@@ -2124,16 +2277,29 @@ mod tests {
                 "deno",
                 "-f",
                 "bestaudio[ext=m4a]/bestaudio",
-                "-g",
+                "--print",
             ]
+        );
+        assert_eq!(
+            YTDLP_PRINT_TEMPLATE,
+            "%(format_id)s|%(available_at)s|%(url)s"
         );
         let args = resolve_args("dQw4w9WgXcQ");
         assert_eq!(
             args.last().map(String::as_str),
             Some("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
         );
-        assert_eq!(args.len(), YTDLP_BASE_ARGS.len() + 1);
+        assert_eq!(
+            *args.last().unwrap(),
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+        );
+        assert_eq!(args[args.len() - 2], YTDLP_PRINT_TEMPLATE);
+        assert_eq!(args.len(), YTDLP_BASE_ARGS.len() + 2);
         assert_eq!(&args[..YTDLP_BASE_ARGS.len()], YTDLP_BASE_ARGS);
+        // `--print` takes the template as its value, so base args must end in
+        // `--print` and `resolve_args` must place the template right after it.
+        assert_eq!(YTDLP_BASE_ARGS.last(), Some(&"--print"));
+        assert_eq!(args[YTDLP_BASE_ARGS.len()], YTDLP_PRINT_TEMPLATE);
     }
 
     #[test]
@@ -2217,24 +2383,99 @@ mod tests {
 
     #[test]
     fn the_first_non_empty_line_is_used() {
-        let stdout = format!("\n  {SAMPLE_URL}  \nhttps://second.example/x\n");
-        let url = parse_stream_url(&stdout).expect("first line should be used");
-        assert_eq!(url.as_str(), SAMPLE_URL);
+        let stdout = format!("\n  140|1798772470|{SAMPLE_URL}  \n141|1|https://second.example/x\n");
+        let resolved = parse_stream(&stdout).expect("first line should be used");
+        assert_eq!(resolved.url.as_str(), SAMPLE_URL);
+        assert_eq!(resolved.available_at, Some(1_798_772_470));
+    }
+
+    #[test]
+    fn a_bare_url_without_separators_is_still_accepted() {
+        // A `-g`-style line has no fields; the URL is used with no
+        // available_at (so no wait is scheduled).
+        let resolved = parse_stream(SAMPLE_URL).expect("bare url should be used");
+        assert_eq!(resolved.url.as_str(), SAMPLE_URL);
+        assert_eq!(resolved.available_at, None);
+    }
+
+    #[test]
+    fn the_url_field_may_contain_separators() {
+        let url = "https://rr3---sn-gjo-2iaz.googlevideo.com/videoplayback?itag=140&x=a|b";
+        let resolved = parse_stream(&format!("140|1798772470|{url}")).expect("parse");
+        assert_eq!(resolved.url.as_str(), url);
+        assert_eq!(resolved.available_at, Some(1_798_772_470));
+    }
+
+    #[test]
+    fn an_na_available_at_yields_none() {
+        let resolved = parse_stream(&format!("140|NA|{SAMPLE_URL}")).expect("parse");
+        assert_eq!(resolved.url.as_str(), SAMPLE_URL);
+        assert_eq!(resolved.available_at, None);
     }
 
     #[test]
     fn empty_output_and_bad_first_line_fail_clearly() {
+        assert_eq!(parse_stream("").unwrap_err(), super::ResolveFailure::Empty);
         assert_eq!(
-            parse_stream_url("").unwrap_err(),
+            parse_stream("   \n\n").unwrap_err(),
             super::ResolveFailure::Empty
         );
         assert_eq!(
-            parse_stream_url("   \n\n").unwrap_err(),
-            super::ResolveFailure::Empty
-        );
-        assert_eq!(
-            parse_stream_url("https://example.com/x").unwrap_err(),
+            parse_stream("https://example.com/x").unwrap_err(),
             super::ResolveFailure::Rejected
+        );
+        assert_eq!(
+            parse_stream("140|1798772470|https://example.com/x").unwrap_err(),
+            super::ResolveFailure::Rejected
+        );
+        // A line with separators but no usable URL field is not a URL.
+        assert_eq!(
+            parse_stream("140|1798772470|").unwrap_err(),
+            super::ResolveFailure::Unparseable
+        );
+    }
+
+    #[test]
+    fn available_at_parses_integers_and_rejects_sentinels() {
+        assert_eq!(parse_available_at("1798772470"), Some(1_798_772_470));
+        assert_eq!(parse_available_at(" 1798772470 "), Some(1_798_772_470));
+        // A float is truncated to whole seconds.
+        assert_eq!(parse_available_at("1798772470.9"), Some(1_798_772_470));
+        assert_eq!(parse_available_at("NA"), None);
+        assert_eq!(parse_available_at("na"), None);
+        assert_eq!(parse_available_at(""), None);
+        assert_eq!(parse_available_at("none"), None);
+        assert_eq!(parse_available_at("-1"), None);
+        assert_eq!(parse_available_at("1e9"), None);
+        assert_eq!(parse_available_at("inf"), None);
+        assert_eq!(parse_available_at("NaN"), None);
+    }
+
+    #[test]
+    fn the_available_at_wait_skips_past_and_capped_values() {
+        let now = 1_798_772_470;
+        // Known and a few seconds out: wait the remaining seconds plus the
+        // margin.
+        assert_eq!(
+            available_at_wait(Some(now + 5), now),
+            Some(std::time::Duration::from_millis(5250))
+        );
+        // In the past or exactly now: no wait.
+        assert_eq!(available_at_wait(Some(now - 10), now), None);
+        assert_eq!(available_at_wait(Some(now), now), None);
+        // Unknown: no wait.
+        assert_eq!(available_at_wait(None, now), None);
+        // Huge (a live premiere months out): treated as unknown, no wait.
+        assert_eq!(available_at_wait(Some(now + 1_000_000), now), None);
+        assert_eq!(available_at_wait(Some(u64::MAX), now), None);
+        // The cap itself is inclusive; one second past it is not.
+        assert_eq!(
+            available_at_wait(Some(now + AVAILABLE_AT_MAX_WAIT.as_secs()), now),
+            Some(AVAILABLE_AT_MAX_WAIT + std::time::Duration::from_millis(250))
+        );
+        assert_eq!(
+            available_at_wait(Some(now + AVAILABLE_AT_MAX_WAIT.as_secs() + 1), now),
+            None
         );
     }
 
@@ -2248,14 +2489,32 @@ mod tests {
     }
 
     #[test]
-    fn retry_delays_double_and_fit_the_network_timeout() {
-        assert_eq!(retry_delay(1), STREAM_RETRY_BASE);
-        assert_eq!(retry_delay(2), STREAM_RETRY_BASE * 2);
-        assert_eq!(retry_delay(3), STREAM_RETRY_BASE * 4);
+    fn retry_delays_are_dense_early_and_fit_the_media_open_budget() {
+        // Attempts land at 0, 1, 2, 3, 5 and 8 s after the first 403.
+        assert_eq!(retry_delay(1), std::time::Duration::from_secs(1));
+        assert_eq!(retry_delay(2), std::time::Duration::from_secs(1));
+        assert_eq!(retry_delay(3), std::time::Duration::from_secs(1));
+        assert_eq!(retry_delay(4), std::time::Duration::from_secs(2));
+        assert_eq!(retry_delay(5), std::time::Duration::from_secs(3));
+        assert_eq!(STREAM_ATTEMPTS, 6);
+        let mut elapsed = std::time::Duration::ZERO;
+        for attempt in 1..STREAM_ATTEMPTS {
+            elapsed += retry_delay(attempt);
+            assert_eq!(
+                elapsed,
+                std::time::Duration::from_secs([1, 2, 3, 5, 8][(attempt - 1) as usize])
+            );
+        }
         let total: std::time::Duration = (1..STREAM_ATTEMPTS).map(retry_delay).sum();
-        assert_eq!(total, std::time::Duration::from_millis(10_500));
-        // The session layer bounds the whole call with a 20s network timeout.
-        assert!(total < std::time::Duration::from_secs(20));
+        assert_eq!(total, std::time::Duration::from_secs(8));
+        assert_eq!(STREAM_RETRY_DELAYS.len() + 1, STREAM_ATTEMPTS as usize);
+        // A link usable at ~5 s is fetched at 5 s, not 10.5 s.
+        assert!(total < std::time::Duration::from_secs(10_500 / 1000));
+        // The session layer bounds the whole open with MEDIA_OPEN_TIMEOUT (120s):
+        // resolve + available_at wait + these retries must fit comfortably.
+        let budget = std::time::Duration::from_secs(120);
+        let worst = super::RESOLVE_TIMEOUT + AVAILABLE_AT_MAX_WAIT + total;
+        assert!(worst < budget, "worst case {worst:?} exceeds {budget:?}");
     }
 
     #[test]
