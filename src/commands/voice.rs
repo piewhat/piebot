@@ -323,10 +323,21 @@ fn play_channel_for(
     guild_id: Id<GuildMarker>,
     prefix: &str,
 ) -> std::result::Result<Id<ChannelMarker>, String> {
+    play_channel_for_command(location, guild_id, &format!("{prefix}play <query>"))
+}
+
+/// [`play_channel_for`] for a command that names itself in the refusal: a
+/// `!quote` caller is told to run `!quote`, not `!play`. `command` is the
+/// fully-prefixed invocation shown in the message.
+fn play_channel_for_command(
+    location: Option<VoiceLocation>,
+    guild_id: Id<GuildMarker>,
+    command: &str,
+) -> std::result::Result<Id<ChannelMarker>, String> {
     match location.filter(|location| location.guild_id == guild_id) {
         Some(location) => Ok(location.channel_id),
         None => Err(format!(
-            "I do not see you in a voice channel here. Join one, then run `{prefix}play <query>` — I will join (or move to) your channel and play there."
+            "I do not see you in a voice channel here. Join one, then run `{command}` — I will join (or move to) your channel and play there."
         )),
     }
 }
@@ -428,7 +439,7 @@ pub async fn handle_quote(
     // channel in this guild. The bot joins that channel, moves to it when
     // connected elsewhere, or stays put and plays when already there.
     let location = ctx.services.voice_states.channel_of(user_id);
-    let channel_id = match play_channel_for(location, guild_id, prefix) {
+    let channel_id = match play_channel_for_command(location, guild_id, &format!("{prefix}quote")) {
         Ok(channel_id) => channel_id,
         Err(msg) => {
             crate::error::fluxer(message.reply(fluxer, msg).await)?;
@@ -1063,6 +1074,11 @@ mod tests {
             denied.contains("`!play"),
             "error should be prefix-aware: {denied}"
         );
+        // A `!quote` refusal names `!quote`, not `!play`.
+        let denied =
+            super::play_channel_for_command(None, guild, "?quote").expect_err("must refuse");
+        assert!(denied.contains("`?quote`"), "{denied}");
+        assert!(!denied.contains("play <query>"), "{denied}");
     }
 
     #[test]
