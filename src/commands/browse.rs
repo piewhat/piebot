@@ -1,5 +1,5 @@
 //! Read-only browse commands: `!wisdoms [page]`, `!quotes [page]` and the
-//! `!quote get <name>` link reply.
+//! `!quote get <name>` clip upload reply.
 //!
 //! These fill the read-only gap in the saved-content commands: quotes were
 //! write-only and a wisdom could only be listed (numbered, for the caller's own
@@ -9,7 +9,8 @@
 //! phrase/name), so a page stays stable as new entries are appended.
 //!
 //! `!quote <name>` plays the quote's clip (see [`crate::commands::voice`]);
-//! only `!quote get <name>` replies with a link, which is what lives here.
+//! only `!quote get <name>` uploads the clip file as an attachment, which is
+//! what lives here.
 //!
 //! SQL note: the three read-only queries live in this module rather than in
 //! `src/db/*` to keep the browse feature self-contained. They follow the same
@@ -19,6 +20,8 @@
 
 use fluxer_neptunium::{
     cache::CachedMessage,
+    events::context::FileUploadParams,
+    http::endpoints::channel::CreateMessageBody,
     model::id::{Id, marker::GuildMarker},
     prelude::*,
 };
@@ -99,9 +102,9 @@ async fn reply_page(
     Ok(())
 }
 
-/// Handles `!quote get <name>`: replies with a markdown hyperlink to the
-/// quote's clip, and nothing else. No playback and no voice-presence gate: it
-/// is a plain text reply, so it works from anywhere.
+/// Handles `!quote get <name>`: uploads the quote's clip file and replies with
+/// the message carrying it as an attachment. No playback and no voice-presence
+/// gate: it is a plain text reply with a file, so it works from anywhere.
 pub async fn handle_quote_get(
     ctx: &BotContext,
     fluxer: &Context,
@@ -126,44 +129,71 @@ pub async fn handle_quote_get(
         return Ok(());
     };
 
-    let content = quote_link(&row.name, &row.url);
-    crate::error::fluxer(message.reply(fluxer, content).await)?;
+    // The same resolution (and validation) `!quote <name>` uses: the row's
+    // `url` is a bare filename in QUOTES_DIR, never a URL.
+    let quotes = crate::voice::quote::QuotesDir::from_env();
+    let path = match crate::voice::quote::resolve(&quotes, &row.name, &row.url) {
+        Ok(path) => path,
+        Err(err) => {
+            crate::error::fluxer(message.reply(fluxer, err.to_string()).await)?;
+            return Ok(());
+        }
+    };
+
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(&row.url)
+        .to_string();
+    let bytes = match tokio::fs::read(&path).await {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            tracing::warn!(path = %path.display(), error = %err, "Failed to read the quote clip");
+            let err = crate::voice::quote::ClipError::Unreadable {
+                name: row.name.clone(),
+            };
+            crate::error::fluxer(message.reply(fluxer, err.to_string()).await)?;
+            return Ok(());
+        }
+    };
+
+    // Upload the clip: the API hands back a presigned upload URL (and the
+    // upload filename) which the client PUTs the bytes to, yielding the
+    // `AttachmentRequest` that the message body carries.
+    let upload = FileUploadParams::builder()
+        .filename(file_name.clone())
+        .content_type(clip_content_type(&file_name))
+        .file_data(bytes)
+        .build();
+    let attachment = crate::error::fluxer(fluxer.upload_file(message.channel_id, upload).await)?;
+
+    let body = CreateMessageBody::builder()
+        .content(row.name.clone())
+        .allowed_mentions(crate::mentions::suppressed())
+        .attachments(vec![attachment])
+        .build();
+    crate::error::fluxer(message.reply(fluxer, body).await)?;
     Ok(())
 }
 
-/// The `!quote get` reply for a quote row: a markdown hyperlink `[name](url)`
-/// when the row carries an `http(s)` URL, otherwise a plain note saying the
-/// quote has no link. The name is escaped so markdown in a stored name cannot
-/// break the link.
+/// The content type announced for an uploaded quote clip, from its filename's
+/// extension. Anything unrecognised is a generic binary.
 ///
-/// Pure so the two shapes are unit-testable without a database.
+/// Pure so the mapping is unit-testable.
 #[must_use]
-pub fn quote_link(name: &str, url: &str) -> String {
-    match reqwest::Url::parse(url) {
-        Ok(parsed) if matches!(parsed.scheme(), "http" | "https") => {
-            format!("[{}]({url})", escape_link_text(name))
-        }
-        _ => format!(
-            "**{}** has no link — its clip is stored as `{}`.",
-            escape_link_text(name),
-            escape_link_text(url)
-        ),
+fn clip_content_type(file_name: &str) -> &'static str {
+    let ext = std::path::Path::new(file_name)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_lowercase);
+    match ext.as_deref() {
+        Some("mp3") => "audio/mpeg",
+        Some("ogg" | "opus") => "audio/ogg",
+        Some("wav") => "audio/wav",
+        Some("m4a") => "audio/mp4",
+        Some("flac") => "audio/flac",
+        _ => "application/octet-stream",
     }
-}
-
-/// Escapes the characters that would break out of a markdown link's text:
-/// brackets (which close the label) and backslashes. Deliberately narrower
-/// than the voice module's markdown escaper: no other character is special
-/// inside `[...]`.
-fn escape_link_text(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
-        if matches!(ch, '[' | ']' | '\\') {
-            out.push('\\');
-        }
-        out.push(ch);
-    }
-    out
 }
 
 /// A quote row as read for `!quote get <name>` and `!quote <name>`.
@@ -178,7 +208,7 @@ pub struct QuoteRow {
     pub user_id: i64,
     /// The quote's name.
     pub name: String,
-    /// The link the quote points at (or a bare clip filename).
+    /// The quote's clip filename inside `QUOTES_DIR`.
     pub url: String,
     /// When the quote was added.
     #[expect(
@@ -529,39 +559,21 @@ mod tests {
     }
 
     #[test]
-    fn a_quote_link_is_a_markdown_hyperlink() {
-        assert_eq!(
-            quote_link("pie", "https://cdn.example/pie.mp3"),
-            "[pie](https://cdn.example/pie.mp3)"
-        );
-        // An `http` link is a link too.
-        assert_eq!(
-            quote_link("pie", "http://cdn.example/pie.mp3"),
-            "[pie](http://cdn.example/pie.mp3)"
-        );
-    }
-
-    #[test]
-    fn a_quote_without_an_http_url_says_so_plainly() {
-        // A legacy bare filename has no link: the reply says so instead of
-        // emitting a broken `[name](PEARINQUOTES.mp3)`.
-        let text = quote_link("pear", "PEARINQUOTES.mp3");
-        assert!(text.contains("no link"), "{text}");
-        assert!(text.contains("PEARINQUOTES.mp3"), "{text}");
-        assert!(!text.contains("]("), "{text}");
-    }
-
-    #[test]
-    fn a_quote_name_cannot_break_out_of_the_link_label() {
-        // Brackets and backslashes in a stored name are escaped so the label
-        // stays a label.
-        assert_eq!(
-            quote_link("a]b[c", "https://cdn.example/x.mp3"),
-            "[a\\]b\\[c](https://cdn.example/x.mp3)"
-        );
-        assert_eq!(
-            quote_link("back\\slash", "https://cdn.example/x.mp3"),
-            "[back\\\\slash](https://cdn.example/x.mp3)"
-        );
+    fn an_uploaded_clip_announces_its_audio_type() {
+        for (file_name, expected) in [
+            ("pie.mp3", "audio/mpeg"),
+            ("pie.MP3", "audio/mpeg"),
+            ("pie.ogg", "audio/ogg"),
+            ("pie.opus", "audio/ogg"),
+            ("pie.wav", "audio/wav"),
+            ("pie.m4a", "audio/mp4"),
+            ("pie.flac", "audio/flac"),
+        ] {
+            assert_eq!(clip_content_type(file_name), expected, "{file_name}");
+        }
+        // No extension (or an unknown one) is a generic binary.
+        for file_name in ["pie", "pie.txt"] {
+            assert_eq!(clip_content_type(file_name), "application/octet-stream");
+        }
     }
 }

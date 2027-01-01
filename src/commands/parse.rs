@@ -24,7 +24,8 @@ pub enum Command {
     Wisdoms(PageArgs),
     /// `!quotes [page]`
     Quotes(PageArgs),
-    /// `!quote [name]` / `!quote get <name>`: play a quote clip, or show its link.
+    /// `!quote [name]` / `!quote get <name>`: play a quote clip, or get the
+    /// clip file as an attachment.
     Quote(QuoteArgs),
     /// `!clear [n|all]`
     Clear(ClearArgs),
@@ -149,9 +150,9 @@ pub enum PageArgs {
 /// Typed arguments for the `!quote` command.
 ///
 /// `!quote` plays a random clip, `!quote <name>` plays that one, and
-/// `!quote get <name>` replies with a link instead of playing. `get` is a
-/// subcommand only when a second token follows it, so a quote literally named
-/// `get` is still playable.
+/// `!quote get <name>` uploads the clip file as an attachment instead of
+/// playing it. `get` is a subcommand only when a second token follows it, so a
+/// quote literally named `get` is still playable.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QuoteArgs {
     /// `!quote`: play a random quote clip.
@@ -161,7 +162,7 @@ pub enum QuoteArgs {
         /// The quote's `(guild_id, name)` key.
         name: String,
     },
-    /// `!quote get <name>`: reply with a link to the quote's clip.
+    /// `!quote get <name>`: upload the quote's clip file as an attachment.
     Get {
         /// The quote's `(guild_id, name)` key.
         name: String,
@@ -569,12 +570,13 @@ pub const COMMANDS: &[CommandInfo] = &[
         usage: "{prefix}add wisdom <phrase> | {prefix}add quote <name> [url]",
         details: "`{prefix}add wisdom <phrase>` — saves a quote of your wisdom for this \
                   server.\n\
-                  `{prefix}add quote <name> [url]` — saves a linkable quote (e.g. a video or \
-                  image).\n\
-                  The URL is optional for quotes: reply to a message with a file/image \
+                  `{prefix}add quote <name> [url]` — saves a sound clip: the sound at the URL \
+                  is downloaded into the bot's quotes directory, and `{prefix}quote <name>` \
+                  plays it from there.\n\
+                  The URL is optional for quotes: reply to a message with an audio/file \
                   attachment and run `{prefix}add quote <name>` (or attach the file to the \
-                  command message itself) and the attachment's URL is used. If both an \
-                  explicit URL and an attachment are available, the explicit URL wins.",
+                  command message itself) and the attachment is downloaded the same way. If \
+                  both an explicit URL and an attachment are available, the explicit URL wins.",
     },
     CommandInfo {
         name: "remove",
@@ -608,13 +610,13 @@ pub const COMMANDS: &[CommandInfo] = &[
         name: "quote",
         aliases: &[],
         category: Category::Saved,
-        description: "Play a quote clip, or show its link.",
+        description: "Play a quote clip, or get the clip as a file.",
         usage: "{prefix}quote [name] | {prefix}quote get <name>",
         details: "`{prefix}quote` — plays a random quote clip in your voice channel, pausing \
                   whatever is playing and resuming it afterwards.\n\
                   `{prefix}quote <name>` — plays that quote's clip instead.\n\
-                  `{prefix}quote get <name>` — replies with a link to the clip instead of \
-                  playing it (no playback, no voice channel needed).\n\
+                  `{prefix}quote get <name>` — uploads the clip file as an attachment instead \
+                  of playing it (no playback, no voice channel needed).\n\
                   Playing a quote requires you to be in a voice channel, the same as \
                   `{prefix}play`: the bot joins your channel if it is not connected. Quote \
                   names are matched exactly (case-sensitively).\n\
