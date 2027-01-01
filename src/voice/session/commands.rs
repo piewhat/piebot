@@ -13,7 +13,8 @@ use fluxer_neptunium::model::{
 };
 use tokio::sync::oneshot;
 
-use super::{LookupTracks, PreparedOutcome, PumpReport};
+use super::queries::PreparedOutcome;
+use super::{LookupTracks, PumpReport};
 use crate::voice::{now_playing::NowPlayingMessage, queue::QueuedTrack};
 
 /// A join request from a command handler: join `channel_id` (already
