@@ -29,7 +29,7 @@ Set these in a `.env` file in the repository root:
 | `GOOGLE_SEARCH_CX` | Programmable Search Engine id |
 | `SPOTIFY_CLIENT_ID` / `SPOTIFY_CLIENT_SECRET` | Spotify client credentials, needed for Spotify links |
 | `MEDIA_CACHE_DIR` | Media disk cache directory (default `<tmp>/piebot-cache`; the Docker image uses `/var/lib/piebot/media-cache`) |
-| `QUOTES_DIR` | Directory holding the `!quote` clip mp3 files (default `<tmp>/piebot-quotes`; the Docker image uses `/var/lib/piebot/quotes`) |
+| `QUOTES_DIR` | Directory holding the `!quote` clip files (`!add quote` downloads into it; default `<tmp>/piebot-quotes`; the Docker image uses `/var/lib/piebot/quotes`) |
 | `MEDIA_CACHE_MAX_BYTES` | Media cache size cap in bytes (default 2 GiB; `0` disables the cap) |
 | `MEDIA_CACHE_MAX_AGE_DAYS` | Delete cached tracks older than this many days (default 30; `0` never) |
 | `LIVEKIT_URL` | Optional override: connect to your own LiveKit server (`wss://…`) instead of the endpoint from the Fluxer voice grant. See [Voice](#voice) |
@@ -42,7 +42,7 @@ Set these in a `.env` file in the repository root:
 - `!image <query>` — search Google Images.
 - `!wisdom [query]` — retrieve a stored piece of wisdom.
 - `!add wisdom <phrase>` — store a wisdom phrase.
-- `!add quote <name> <url>` — store a quote linked to a URL.
+- `!add quote <name> <url>` — download a sound clip into `QUOTES_DIR`.
 - `!quote [name]` — play a quote clip (random with no name) over whatever is playing, resuming the track afterwards.
 - `!quote get <name>` — reply with a link to the quote instead of playing it.
 - `!remove wisdom <phrase>` — remove wisdom (author or admin only).
@@ -135,21 +135,19 @@ $MEDIA_CACHE_DIR/
 `!quote [name]` plays a short local mp3 clip (a random one with no argument)
 over whatever is playing: the current track is set aside at the position it had
 reached, the clip plays, and the track resumes from there (still paused if it
-was paused), with the queue untouched. `!quote get <name>` replies with a
-markdown link to the clip and plays nothing.
+was paused), with the queue untouched. `!quote get <name>` uploads the clip
+file as an attachment and plays nothing.
 
 `QUOTES_DIR` is the directory the clips live in (default
 `<tmp>/piebot-quotes`; the Docker image uses `/var/lib/piebot/quotes`, declared
-as a `VOLUME`). Put the mp3 files there yourself. A quote row's `url` column
-names its clip in one of two ways:
-
-- a **bare filename** (the legacy rows look like `PEARINQUOTES.mp3`): the clip
-  is `$QUOTES_DIR/<name>`. The name must be a single path component — a value
-  containing `/`, `\`, `..`, or starting with `.` is refused, so a stored name
-  can never escape the directory.
-- an **`http(s)` URL**: the clip is fetched into `$QUOTES_DIR/fetched/` (bounded
-  to 32 MiB, keyed by the SHA-256 of the URL so a repeat play is free) and
-  decoded from there.
+as a `VOLUME`). Put your own mp3 files there, or let `!add quote <name> <url>`
+(the URL may also come from a message attachment) download the sound into it —
+that is the only way a clip ever gets there, and playback never fetches
+anything. A quote row's `url` column always holds a **bare filename** (the
+legacy rows look like `PEARINQUOTES.mp3`): the clip is `$QUOTES_DIR/<name>`.
+The name must be a single path component — a value containing `/`, `\`, `..`,
+or starting with `.` is refused, so a stored name can never escape the
+directory; any other value (an `http(s)` URL included) has no playable clip.
 
 While a clip plays, `!skip` ends the clip and resumes the track, `!stop` stops
 everything, and `!pause`/`!resume`/`!prev`/`!restart` are refused with a

@@ -15,9 +15,10 @@ use crate::{
 /// The usage text shown when a quote URL could not be resolved.
 fn quote_usage(prefix: &str) -> String {
     format!(
-        "Usage: `{prefix}add quote <name> <url>` — the name must not contain spaces. \
-         Alternatively, reply to a message with an image/file attachment (or attach one to this \
-         message) and run `{prefix}add quote <name>` — the attachment's URL is used."
+        "Usage: `{prefix}add quote <name> <url>` — the name must not contain spaces; the sound \
+         is downloaded into the bot's quotes directory. Alternatively, reply to a message with an \
+         audio/file attachment (or attach one to this message) and run `{prefix}add quote <name>` \
+         — the attachment is downloaded the same way."
     )
 }
 
@@ -151,6 +152,18 @@ async fn handle_quote(
     name: &str,
     url: reqwest::Url,
 ) -> Result<()> {
+    // The clip is downloaded into the bot's quotes directory first: the row
+    // stores the local filename, never the URL, so `!quote` plays a local file.
+    let quotes = crate::voice::quote::QuotesDir::from_env();
+    let stored_filename =
+        match crate::voice::quote::download_clip(url.as_str(), quotes.path(), name).await {
+            Ok(filename) => filename,
+            Err(err) => {
+                crate::error::fluxer(message.reply(fluxer, err.to_string()).await)?;
+                return Ok(());
+            }
+        };
+
     // A quote is identified by (guild_id, name), compared case-sensitively:
     // a duplicate is the same name already stored in this guild.
     let outcome = quote_db::add_quote(
@@ -158,7 +171,7 @@ async fn handle_quote(
         DbId::new(guild_id).as_i64(),
         DbId::new(message.author.load().id).as_i64(),
         name,
-        url.as_str(),
+        &stored_filename,
     )
     .await?;
 

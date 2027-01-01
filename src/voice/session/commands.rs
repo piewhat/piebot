@@ -103,8 +103,8 @@ pub(super) struct PlayTracksRequest {
 pub(super) struct QuoteRequest {
     /// The quote's name (its `(guild_id, name)` key).
     pub(super) name: String,
-    /// The clip file to decode, already resolved (and fetched, for a
-    /// URL-sourced quote) by the command handler.
+    /// The clip file to decode, already resolved to a local file in
+    /// `QUOTES_DIR` by the command handler.
     pub(super) clip: std::path::PathBuf,
     /// The voice channel the requesting user is in, if any: used to auto-join
     /// and to move the bot to the caller's channel.

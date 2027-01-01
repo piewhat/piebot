@@ -22,7 +22,7 @@
 //! `!quote [name]` plays a quote clip (a random one with no argument) over
 //! whatever is playing, pausing it and resuming it afterwards; it requires the
 //! caller to be in a voice channel and auto-joins the same way `!play` does.
-//! `!quote get <name>` is a plain text reply with a link to the clip and is not
+//! `!quote get <name>` uploads the clip file as an attachment and is not
 //! gated.
 //!
 //! **Voice-presence rule.** `!play` and `!quote` require the caller to be in
@@ -417,8 +417,9 @@ pub async fn handle_play(
 /// exactly like `!play`).
 ///
 /// The clip is resolved here, before the actor is entered: the actor has no
-/// database handle, and a URL-sourced quote is fetched off the actor too. A
-/// quote with no playable clip answers with a plain one-line reason instead.
+/// database handle. A quote clip is always a local file in `QUOTES_DIR`, so
+/// nothing is downloaded at play time; a quote with no playable clip answers
+/// with a plain one-line reason instead.
 ///
 /// `name` is `None` for a random pick (`!quote`). The random pick reuses the
 /// guild quote-name listing and a process-entropy roll rather than a new
@@ -480,8 +481,8 @@ async fn quote_random(
     quote_play(ctx, fluxer, message, guild_id, guild_i64, channel_id, &name).await
 }
 
-/// Looks `name` up, resolves (and, for a URL quote, fetches) its clip, and asks
-/// the supervisor to play it.
+/// Looks `name` up, resolves its local clip file, and asks the supervisor to
+/// play it.
 async fn quote_play(
     ctx: &BotContext,
     fluxer: &Context,
@@ -499,16 +500,7 @@ async fn quote_play(
 
     let quotes = crate::voice::quote::QuotesDir::from_env();
     let clip = match crate::voice::quote::resolve(&quotes, &row.name, &row.url) {
-        Ok(crate::voice::quote::ResolvedClip::Path(path)) => path,
-        Ok(crate::voice::quote::ResolvedClip::Url(url)) => {
-            match quotes.fetch(&row.name, &url).await {
-                Ok(path) => path,
-                Err(err) => {
-                    crate::error::fluxer(message.reply(fluxer, err.to_string()).await)?;
-                    return Ok(());
-                }
-            }
-        }
+        Ok(path) => path,
         Err(err) => {
             crate::error::fluxer(message.reply(fluxer, err.to_string()).await)?;
             return Ok(());

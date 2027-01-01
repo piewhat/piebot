@@ -361,8 +361,8 @@ impl VoiceSessionManager {
     /// Asks the supervisor to play `clip` as the quote `name` in `guild_id`,
     /// and waits for the reply.
     ///
-    /// `clip` is the already-resolved clip file (the command handler resolved
-    /// it from the row's `url` and fetched it when the quote is a URL).
+    /// `clip` is the already-resolved local clip file (the command handler
+    /// resolved the row's `url` filename inside `QUOTES_DIR`).
     /// `author_channel` is the caller's voice channel: the supervisor
     /// auto-joins it when the bot is not connected and moves there when
     /// connected elsewhere, sharing `!play`'s join/move plumbing. A caller not

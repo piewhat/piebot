@@ -23,7 +23,7 @@ pub use session::{
 };
 
 /// The lowercase hex encoding of `bytes` (two characters per byte), used to
-/// name content-addressed media objects and fetched quote clips.
+/// name content-addressed media objects.
 #[must_use]
 pub(crate) fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
