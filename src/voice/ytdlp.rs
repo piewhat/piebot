@@ -627,7 +627,7 @@ impl YtdlpResolver {
             host = url.host_str().unwrap_or("<missing>"),
             "Fetched the media stream to a temp file"
         );
-        Ok(MediaSource::File(self.cache_or_temp(media, video_id)))
+        Ok(MediaSource::File(self.cache_or_temp(media, video_id).await))
     }
 
     /// Sends the media GET for `url` with `range`, retrying a `403` (a freshly
@@ -709,17 +709,31 @@ impl YtdlpResolver {
         Some(MediaFile::cached(path))
     }
 
+    /// [`Self::store_in_cache`] on a blocking thread: hashing, moving and
+    /// evicting must not hold up an async worker that is feeding audio.
+    async fn cache_or_temp(&self, media: MediaFile, video_id: &str) -> MediaFile {
+        let cache = self.cache.clone();
+        let video_id = video_id.to_string();
+        let task =
+            tokio::task::spawn_blocking(move || Self::store_in_cache(&cache, media, &video_id));
+        match task.await {
+            Ok(media) => media,
+            // The task is never aborted, so a join error is a panic.
+            Err(err) => std::panic::resume_unwind(err.into_panic()),
+        }
+    }
+
     /// Moves a finished download into the cache, returning a non-deleting
     /// [`MediaFile`] for the cached copy. On any cache write failure the
     /// original temp file is returned unchanged (it still plays, and is
     /// deleted when dropped).
-    fn cache_or_temp(&self, media: MediaFile, video_id: &str) -> MediaFile {
+    fn store_in_cache(cache: &MediaCache, media: MediaFile, video_id: &str) -> MediaFile {
         // The cache path is only built for a valid video id, which a download
         // that reached this point already had.
-        let Some(dest) = self.cache.path_for(video_id) else {
+        let Some(dest) = cache.path_for(video_id) else {
             return media;
         };
-        if !self.cache.insert(media.path(), &dest) {
+        if !cache.insert(media.path(), &dest) {
             return media;
         }
         // The temp file was renamed (or copied) into the cache: disarm its
@@ -727,8 +741,8 @@ impl YtdlpResolver {
         // the cache. `probe` refreshes the mtime (a fresh insert is already
         // inside the eviction grace window).
         media.disarm();
-        let cached = self.cache.probe(video_id).unwrap_or(dest);
-        let evicted = self.cache.evict();
+        let cached = cache.probe(video_id).unwrap_or(dest);
+        let evicted = cache.evict();
         if evicted > 0 {
             info!(
                 files = evicted,
@@ -1233,12 +1247,12 @@ impl ChunkedStream {
         if let Some(total) = self.total()
             && start >= total
         {
-            self.finish();
+            self.finish().await;
             return Ok(None);
         }
         let bytes = self.fetch_chunk(start).await?;
         if bytes.is_empty() {
-            self.finish();
+            self.finish().await;
             return Ok(None);
         }
         let mut handle = OpenOptions::new()
@@ -1272,7 +1286,7 @@ impl ChunkedStream {
             None => (bytes.len() as u64) < chunk_len(start, None),
         };
         if at_end {
-            self.finish();
+            self.finish().await;
         }
         Ok(Some(bytes))
     }
@@ -1282,7 +1296,7 @@ impl ChunkedStream {
     /// or disconnected) keeps its temp file only until the `Arc` drops, which
     /// deletes it: a partial body must never be cached, since a cache hit is
     /// returned as a complete file.
-    fn finish(&self) {
+    async fn finish(&self) {
         self.finished.store(true, Ordering::Relaxed);
         let Some(total) = self.total() else {
             return;
@@ -1296,13 +1310,30 @@ impl ChunkedStream {
         let Some(dest) = self.resolver.cache.path_for(&self.video_id) else {
             return;
         };
-        if !self.resolver.cache.insert(self.media.path(), &dest) {
-            return;
-        }
+        let cache = self.resolver.cache.clone();
+        let temp = self.media.path().to_path_buf();
+        let task =
+            tokio::task::spawn_blocking(move || cache.insert(&temp, &dest).then(|| cache.evict()));
+        let evicted = match task.await {
+            Ok(Some(evicted)) => evicted,
+            // `None` means the insert failed, so the temp file stays a temp
+            // file (dropped with the stream). A join error means the blocking
+            // task panicked and there is nothing to promote: log it rather than
+            // re-raising it into a feeder whose response has already been sent,
+            // unlike `cache_or_temp` on a live prepare's await path.
+            Ok(None) => return,
+            Err(err) => {
+                warn!(
+                    video_id = %self.video_id,
+                    ?err,
+                    "The cache write for a streamed track did not complete"
+                );
+                return;
+            }
+        };
         // The temp file was moved into the cache: disarm its drop guard so
         // dropping the stream never removes the cached copy.
         self.media.disarm();
-        let evicted = self.resolver.cache.evict();
         info!(
             video_id = %self.video_id,
             bytes = total,

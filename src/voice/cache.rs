@@ -258,7 +258,10 @@ impl MediaCache {
     /// (`objects/<hex>`). Identical content therefore lands on the same object
     /// and dedupes. The object only ever appears under its final name via a
     /// same-directory `rename`, and the link is swapped in by `rename` too, so
-    /// an entry is always complete when visible. An existing complete `dest` is
+    /// an entry is always complete when visible. An object already stored under
+    /// that name is *replaced* by the fresh bytes (it may have been damaged —
+    /// a crash can truncate it — and the copy still dedupes, since the name is
+    /// the content's own digest). An existing complete `dest` is
     /// left alone (another download won the race) and the caller's temp file is
     /// kept; a failed cache write also leaves the temp file alone.
     pub(crate) fn insert(&self, temp: &Path, dest: &Path) -> bool {
@@ -289,9 +292,12 @@ impl MediaCache {
         let target = Path::new(MEDIA_CACHE_OBJECTS_DIR_NAME).join(&digest);
         // Stage the object (a same-directory `rename` from the temp file is
         // atomic when both are on one filesystem; otherwise copy into the
-        // staging name). An object that is already there means identical
-        // content is cached under another id: this insert is a pure dedupe.
-        if !object.exists() && !stage_object(temp, &objects, &object) {
+        // staging name). Identical content lands on the same
+        // object, so it is still stored once.
+        // Always rename the fresh bytes into place, even over an object of the
+        // same name: an existing one may be damaged (a crash can truncate it),
+        // and its old mtime could let a concurrent sweep collect it.
+        if !stage_object(temp, &objects, &object) {
             warn!(
                 path = %dest.display(),
                 "Failed to move the downloaded media into the cache; keeping the temp file"
@@ -305,9 +311,10 @@ impl MediaCache {
             );
             return false;
         }
-        // `temp` has been renamed to the staging object and into place; if the
-        // object already existed it was copied from `temp`, which is still
-        // behind. Either way the cache now holds the bytes.
+        // `temp` was renamed (or, across filesystems, copied) into the staging
+        // object and renamed from there over the object, so the cache now holds
+        // these bytes — a fresh copy replaced any previous object of the same
+        // name — and the temp name is no longer needed.
         let _ = std::fs::remove_file(temp);
         true
     }
@@ -1445,5 +1452,27 @@ mod tests {
         assert!(!stale_object_staging.exists() && !stale_link_staging.exists());
         assert!(live.exists(), "a live entry is untouched");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_fresh_download_replaces_a_damaged_object() {
+        let root = test_dir("repair-test");
+        let cache = MediaCache {
+            dir: root.clone(),
+            ..MediaCache::default()
+        };
+        let dest = cache.path_for("abc").expect("valid id");
+        let temp = root.join("download");
+        std::fs::write(&temp, b"good audio bytes").expect("write");
+        assert!(cache.insert(&temp, &dest));
+        // Truncate the object behind the link, then drop the entry the way a
+        // failed play does: the damaged object stays in `objects/`, so the
+        // re-download must replace it rather than reuse it.
+        std::fs::write(&dest, b"good").expect("damage the object");
+        assert!(cache.invalidate(&dest));
+        std::fs::write(&temp, b"good audio bytes").expect("write");
+        assert!(cache.insert(&temp, &dest));
+        assert_eq!(std::fs::read(&dest).expect("read"), b"good audio bytes");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
