@@ -16,7 +16,7 @@ use crate::{
     voice::{
         queue::QueuedTrack,
         resolve::{ResolveCache, SpotifyMatch, match_spotify_track, memoized_video_id},
-        youtube::{Catalog, is_url},
+        youtube::{Catalog, is_link},
         ytdlp::{MediaError, MediaSource, YtdlpResolver},
     },
 };
@@ -67,14 +67,15 @@ pub(super) const LOOKUP_TIMEOUT: Duration = Duration::from_secs(20);
 /// [`lookup_timeout`].
 pub(super) const URL_LOOKUP_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// The lookup timeout for `query`: an `http(s)` URL may be a playlist, so it
-/// gets [`URL_LOOKUP_TIMEOUT`]; a plain-text query is a single search and
-/// keeps [`LOOKUP_TIMEOUT`]. Whether a URL is actually a playlist is only
-/// known once the load result arrives, so the rule keys on the query alone
-/// (see [`is_url`]).
+/// The lookup timeout for `query`: a link (`http(s)` URL or a
+/// `spotify:{kind}:{id}` URI) may be a playlist, so it gets
+/// [`URL_LOOKUP_TIMEOUT`]; a plain-text query is a single search and keeps
+/// [`LOOKUP_TIMEOUT`]. Whether a link is actually a playlist is only known
+/// once the load result arrives, so the rule keys on the query alone (see
+/// [`is_link`]).
 #[must_use]
 pub(super) fn lookup_timeout(query: &str) -> Duration {
-    if is_url(query) {
+    if is_link(query) {
         URL_LOOKUP_TIMEOUT
     } else {
         LOOKUP_TIMEOUT
@@ -371,6 +372,16 @@ mod tests {
         );
         assert_eq!(lookup_timeout("never gonna give you up"), LOOKUP_TIMEOUT);
         assert_eq!(lookup_timeout("ytsearch:daft punk"), LOOKUP_TIMEOUT);
+        // A `spotify:` URI is not an http(s) URL but is still a link that can
+        // be a playlist, so it must take the long budget too.
+        assert_eq!(
+            lookup_timeout("spotify:playlist:37i9dQZF1DXcBWIGoYBM5M"),
+            URL_LOOKUP_TIMEOUT
+        );
+        assert_eq!(
+            lookup_timeout("spotify:track:4uLU6hMCjMI75M1A2tKUQC"),
+            URL_LOOKUP_TIMEOUT
+        );
         // The reply budget must cover a pending join plus the URL lookup, so a
         // playlist lookup cannot time out the handler at the same moment the
         // lookup itself gives up.

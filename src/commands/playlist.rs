@@ -19,6 +19,11 @@
 //! its creation time): re-saving a URL under the same name is the natural way
 //! to refresh it.
 //!
+//! Only a YouTube or Spotify **playlist** link is accepted
+//! ([`crate::voice::youtube::is_playlist_url`]): a typo or a single-track link
+//! is refused before the database is touched, so it can never overwrite an
+//! existing playlist.
+//!
 //! Caps: a user may own at most [`MAX_PLAYLISTS_PER_USER`] playlists per
 //! guild. Playlists saved before links (queue snapshots) still list, play and
 //! delete.
@@ -256,6 +261,16 @@ async fn handle_save(
             ));
         }
     };
+    // Only a YouTube or Spotify **playlist** link may be saved: anything else
+    // (a typo, a single track, an arbitrary URL) would be stored under `name`
+    // and, if `name` already exists, would overwrite (wipe) it with a link
+    // that may not even play.
+    if !crate::voice::youtube::is_playlist_url(raw_url) {
+        return Ok(format!(
+            "That is not a YouTube or Spotify playlist link. Usage: `{prefix}playlist save \
+             <playlist-url> <name>`."
+        ));
+    }
 
     let outcome = playlist_db::save_playlist(
         &ctx.services.db,

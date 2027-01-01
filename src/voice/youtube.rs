@@ -22,6 +22,36 @@ pub fn is_url(query: &str) -> bool {
     query.starts_with("http://") || query.starts_with("https://")
 }
 
+/// Whether `query` is a link rather than search text: an `http(s)` URL or a
+/// `spotify:{kind}:{id}` URI. Both are resolved in one lookup (no search), so
+/// [`crate::voice::session::queries`] gives them the longer URL budget.
+#[must_use]
+pub fn is_link(query: &str) -> bool {
+    is_url(query) || spotify::parse_link(query).is_some()
+}
+
+/// Whether `query` is a link to a **playlist** this bot can play: a YouTube
+/// playlist (a `/playlist?list=…` link, or a `watch`/`youtu.be` link carrying
+/// `list=`, but not the endless `RD…` mix, which plays as its one video) or a
+/// Spotify playlist link or `spotify:playlist:<id>` URI.
+///
+/// `!playlist save` requires this so a typo or a single-track link cannot be
+/// stored (and overwrite a playlist) under a name that would not play.
+#[must_use]
+pub fn is_playlist_url(query: &str) -> bool {
+    if let Some(spotify::SpotifyLink::Playlist(_)) = spotify::parse_link(query) {
+        return true;
+    }
+    let Some(ids) = youtube_ids(query) else {
+        return false;
+    };
+    match (ids.video, ids.list) {
+        (Some(_), Some(list)) if list.starts_with("RD") => false,
+        (_, Some(_)) => true,
+        _ => false,
+    }
+}
+
 /// What to hand yt-dlp for one query.
 #[derive(Debug, PartialEq, Eq)]
 enum Target {
@@ -49,11 +79,20 @@ fn is_id(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
-/// `None` for a URL that is not a YouTube video or playlist.
-fn classify(query: &str) -> Option<Target> {
+/// The ids an `http(s)` YouTube link carries.
+#[derive(Debug, PartialEq, Eq)]
+struct YouTubeIds {
+    video: Option<String>,
+    list: Option<String>,
+}
+
+/// Reads the video and playlist ids out of an `http(s)` YouTube link, tolerating
+/// a surrounding `<...>`. `None` when the link is not a YouTube link this bot
+/// understands (another host, another path, or no id at all).
+fn youtube_ids(query: &str) -> Option<YouTubeIds> {
     let query = query.trim().trim_start_matches('<').trim_end_matches('>');
     if !is_url(query) {
-        return Some(Target::Search(query.to_string()));
+        return None;
     }
     let url = Url::parse(query).ok()?;
     let param = |name: &str| {
@@ -78,7 +117,17 @@ fn classify(query: &str) -> Option<Target> {
         },
         _ => return None,
     };
-    match (video, list) {
+    Some(YouTubeIds { video, list })
+}
+
+/// `None` for a URL that is not a YouTube video or playlist.
+fn classify(query: &str) -> Option<Target> {
+    let query = query.trim().trim_start_matches('<').trim_end_matches('>');
+    if !is_url(query) {
+        return Some(Target::Search(query.to_string()));
+    }
+    let ids = youtube_ids(query)?;
+    match (ids.video, ids.list) {
         // A "mix" (`RD…`) is generated around one video and has no fixed end,
         // so only that video is queued.
         (Some(video), Some(list)) if list.starts_with("RD") => Some(Target::Video(video)),
@@ -280,6 +329,43 @@ mod tests {
         ] {
             assert_eq!(classify(input), None, "{input}");
         }
+    }
+
+    #[test]
+    fn only_playlist_links_count_as_playlist_urls() {
+        for input in [
+            "https://www.youtube.com/playlist?list=PL1",
+            "https://music.youtube.com/playlist?list=PL1",
+            "https://www.youtube.com/watch?v=abc&list=PL1",
+            "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M",
+            "spotify:playlist:37i9dQZF1DXcBWIGoYBM5M",
+            "<https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M>",
+        ] {
+            assert!(is_playlist_url(input), "{input}");
+        }
+        for input in [
+            // A single video is not a playlist (an RD mix plays as its video).
+            "https://www.youtube.com/watch?v=abc",
+            "https://youtube.com/shorts/abc",
+            "https://www.youtube.com/watch?v=abc&list=RDabc",
+            "https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC",
+            "spotify:track:4uLU6hMCjMI75M1A2tKUQC",
+            "https://open.spotify.com/album/1DFixLWuPkv3KT3TnV35m3",
+            "http://example.com/playlist?list=PL1",
+            "not a url",
+            "",
+        ] {
+            assert!(!is_playlist_url(input), "{input}");
+        }
+    }
+
+    #[test]
+    fn is_link_covers_spotify_uris_as_well_as_http_urls() {
+        assert!(is_link("https://www.youtube.com/watch?v=abc"));
+        assert!(is_link("spotify:playlist:37i9dQZF1DXcBWIGoYBM5M"));
+        assert!(is_link("spotify:track:4uLU6hMCjMI75M1A2tKUQC"));
+        assert!(!is_link("ytsearch:daft punk"));
+        assert!(!is_link("daft punk"));
     }
 
     #[test]

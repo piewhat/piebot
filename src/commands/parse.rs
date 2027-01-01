@@ -202,15 +202,16 @@ pub enum PlaylistArgs {
 /// URL and name.
 ///
 /// The URL is the **first** whitespace-separated token (an
-/// `http://`/`https://` URL); the name is the trimmed remainder, so a
-/// playlist name may itself contain spaces. Returns `None` when no leading
-/// URL is present.
+/// `http://`/`https://` URL or a `spotify:{kind}:{id}` URI); the name is the
+/// trimmed remainder, so a playlist name may itself contain spaces. Returns
+/// `None` when no leading link is present. Whether the link is a *playlist*
+/// link is checked by the command handler, which can explain the refusal.
 #[must_use]
 pub fn split_save_args(rest: &str) -> Option<(String, String)> {
     let rest = rest.trim();
     let (url, name) = rest.split_once(char::is_whitespace)?;
     let name = name.trim();
-    if name.is_empty() || !crate::voice::youtube::is_url(url) {
+    if name.is_empty() || !crate::voice::youtube::is_link(url) {
         return None;
     }
     Some((url.to_string(), name.to_string()))
@@ -1420,6 +1421,14 @@ mod tests {
         );
         assert_eq!(split_save_args("https://x.test"), None);
         assert_eq!(split_save_args("lo-fi https://x.test"), None);
+        // A `spotify:playlist:<id>` URI is a save argument too.
+        assert_eq!(
+            split_save_args("spotify:playlist:37i9dQZF1DXcBWIGoYBM5M lo-fi"),
+            Some((
+                "spotify:playlist:37i9dQZF1DXcBWIGoYBM5M".to_string(),
+                "lo-fi".to_string()
+            ))
+        );
         assert_eq!(
             parse("playlist delete"),
             Command::Playlist(PlaylistArgs::Delete {

@@ -747,6 +747,21 @@ impl GuildState {
         true
     }
 
+    /// Points the guild's now-playing card at a fresh message, replacing any
+    /// previous one (or setting the first). A 💥 burst is scoped to the card
+    /// the reaction was placed on: the old card's reactions go with it, so
+    /// the burst ends here instead of being left on with no way to remove it
+    /// (the actor's `blast_removed` only matches the current card's id).
+    /// Returns whether a burst was ended.
+    pub(super) fn replace_now_playing_message(
+        &mut self,
+        message: Option<now_playing::NowPlayingMessage>,
+    ) -> bool {
+        let ended = self.end_blast();
+        self.now_playing_message = message;
+        ended
+    }
+
     /// The `!leave` transition: drops the pending join and clears the queue,
     /// returning the pending join/play replies so the caller can signal that
     /// the join was cancelled. The live session (if any) is ended by the
@@ -770,9 +785,8 @@ impl GuildState {
         // caller deletes it and these slots start fresh. Its 💥 reactions go
         // with it, so any burst ends too (the volume setting itself is kept).
         self.notify_channel = None;
-        self.now_playing_message = None;
+        self.replace_now_playing_message(None);
         self.now_playing_rendered = NowPlayingShown::Nothing;
-        self.blast = false;
         (self.pending_reply.take(), self.pending_play.take())
     }
 
@@ -1670,6 +1684,48 @@ mod tests {
         state.clear_for_leave();
         assert!(!state.blast);
         assert_eq!(state.volume.percent(), 80);
+    }
+
+    #[test]
+    fn reposting_the_now_playing_message_ends_the_blast() {
+        // The 💥 burst is scoped to the card the reaction was placed on:
+        // reposting the card (a deleted card, a failed edit, a re-post) drops
+        // that card's reactions, so the burst would have no way to end —
+        // `blast_removed` only matches the current card's message id.
+        let channel = Id::new(42);
+        let mut state = GuildState {
+            volume: GuildVolume::clamped(80),
+            now_playing_message: Some(NowPlayingMessage {
+                channel_id: channel,
+                message_id: Id::new(7),
+            }),
+            ..GuildState::default()
+        };
+        assert!(state.start_blast());
+        assert_eq!(state.effective_volume_percent(), BLAST_VOLUME_PERCENT);
+
+        // Posting a fresh card (the re-post path) ends the burst and restores
+        // the pre-burst volume setting, which is itself never touched.
+        let ended = state.replace_now_playing_message(Some(NowPlayingMessage {
+            channel_id: channel,
+            message_id: Id::new(8),
+        }));
+        assert!(ended, "a repost must report that it ended the burst");
+        assert!(!state.blast);
+        assert_eq!(state.effective_volume_percent(), 80);
+        assert_eq!(state.volume.percent(), 80);
+        assert_eq!(
+            state.now_playing_message.map(|message| message.message_id),
+            Some(Id::new(8))
+        );
+
+        // Forgetting the card (a failed edit) ends a burst too, and a repost
+        // while not blasting is a no-op that reports so.
+        assert!(state.start_blast());
+        assert!(state.replace_now_playing_message(None));
+        assert!(!state.blast);
+        assert!(state.now_playing_message.is_none());
+        assert!(!state.replace_now_playing_message(None));
     }
 
     #[test]

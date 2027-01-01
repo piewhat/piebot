@@ -447,7 +447,7 @@ impl GuildActor {
                                 ?err,
                                 "Failed to edit the now-playing message; reposting it"
                             );
-                            self.state.now_playing_message = None;
+                            self.state.replace_now_playing_message(None);
                         }
                         Err(_) => {
                             // A timeout is ambiguous (the edit may still have
@@ -469,10 +469,11 @@ impl GuildActor {
                     .await
                     {
                         Ok(Ok(message_id)) => {
-                            self.state.now_playing_message = Some(NowPlayingMessage {
-                                channel_id,
-                                message_id,
-                            });
+                            self.state
+                                .replace_now_playing_message(Some(NowPlayingMessage {
+                                    channel_id,
+                                    message_id,
+                                }));
                             rendered = true;
                             self.add_control_reactions(&ctx, channel_id, message_id);
                         }
@@ -658,11 +659,14 @@ impl GuildActor {
     /// it. Used when the session ends (`!leave`, a room disconnect); a failure
     /// is only logged, since the message may already be gone.
     async fn delete_now_playing_message(&mut self) {
-        let Some(message) = self.state.now_playing_message.take() else {
-            self.state.now_playing_rendered = NowPlayingShown::Nothing;
+        let message = self.state.now_playing_message;
+        // Forgetting the card ends any 💥 burst with it: the reactions that
+        // keep it going live on that card.
+        self.state.replace_now_playing_message(None);
+        self.state.now_playing_rendered = NowPlayingShown::Nothing;
+        let Some(message) = message else {
             return;
         };
-        self.state.now_playing_rendered = NowPlayingShown::Nothing;
         let Some(ctx) = self.ctx() else {
             return;
         };
