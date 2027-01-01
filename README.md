@@ -42,7 +42,7 @@ Set these in a `.env` file in the repository root:
 - `!image <query>` — search Google Images.
 - `!wisdom [query]` — retrieve a stored piece of wisdom.
 - `!add wisdom <phrase>` — store a wisdom phrase.
-- `!add quote <name> <url>` — download a sound clip into `QUOTES_DIR`.
+- `!add quote <name>` with a sound attached (or replying to one) — download it into `QUOTES_DIR`.
 - `!quote [name]` — play a quote clip (random with no name) over whatever is playing, resuming the track afterwards.
 - `!quote get <name>` — reply with a link to the quote instead of playing it.
 - `!remove wisdom <phrase>` — remove wisdom (author or admin only).
@@ -140,10 +140,10 @@ file as an attachment and plays nothing.
 
 `QUOTES_DIR` is the directory the clips live in (default
 `<tmp>/piebot-quotes`; the Docker image uses `/var/lib/piebot/quotes`, declared
-as a `VOLUME`). Put your own mp3 files there, or let `!add quote <name> <url>`
-(the URL may also come from a message attachment) download the sound into it —
-that is the only way a clip ever gets there, and playback never fetches
-anything. A quote row's `url` column always holds a **bare filename** (the
+as a `VOLUME`). Put your own mp3 files there, or attach a sound to an
+`!add quote <name>` message (or reply to a message that has one) and let the
+bot download the clip into it — that is the only way a clip ever gets there,
+and playback never fetches anything. A quote row's `url` column always holds a **bare filename** (the
 legacy rows look like `PEARINQUOTES.mp3`): the clip is `$QUOTES_DIR/<name>`.
 The name must be a single path component — a value containing `/`, `\`, `..`,
 or starting with `.` is refused, so a stored name can never escape the

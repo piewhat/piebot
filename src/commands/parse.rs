@@ -16,7 +16,7 @@ pub enum Command {
     Image(ImageArgs),
     /// `!wisdom [query]`
     Wisdom(WisdomArgs),
-    /// `!add wisdom <phrase>` or `!add quote <name> <url>`
+    /// `!add wisdom <phrase>` or `!add quote <name>`
     Add(AddArgs),
     /// `!remove wisdom <phrase>` or `!remove quote <name>`
     Remove(RemoveArgs),
@@ -81,11 +81,13 @@ pub struct WisdomArgs {
 pub enum AddArgs {
     /// `!add wisdom <phrase>`
     Wisdom { phrase: String },
-    /// `!add quote <name> <url>`
+    /// `!add quote <name>` — a trailing URL token is still parsed into `url`
+    /// for compatibility but is never fetched: the clip always comes from an
+    /// attachment on this message or its reply target.
     Quote { name: String, url: reqwest::Url },
-    /// `!add quote <name>` with no URL argument — the URL may still be supplied
-    /// by an attachment (on this message or its reply target), which the
-    /// handler resolves before deciding the command is incomplete.
+    /// `!add quote <name>` with no URL argument — the clip comes from an
+    /// attachment on this message or its reply target, which the handler
+    /// resolves before deciding the command is incomplete.
     QuoteNeedsUrl { name: String },
     /// The `wisdom` or `quote` subcommand was given but required arguments are
     /// missing (e.g. `!add wisdom` with no phrase).
@@ -567,16 +569,13 @@ pub const COMMANDS: &[CommandInfo] = &[
         aliases: &[],
         category: Category::Saved,
         description: "Add a piece of wisdom or a quote.",
-        usage: "{prefix}add wisdom <phrase> | {prefix}add quote <name> [url]",
+        usage: "{prefix}add wisdom <phrase> | {prefix}add quote <name>",
         details: "`{prefix}add wisdom <phrase>` — saves a quote of your wisdom for this \
                   server.\n\
-                  `{prefix}add quote <name> [url]` — saves a sound clip: the sound at the URL \
-                  is downloaded into the bot's quotes directory, and `{prefix}quote <name>` \
-                  plays it from there.\n\
-                  The URL is optional for quotes: reply to a message with an audio/file \
-                  attachment and run `{prefix}add quote <name>` (or attach the file to the \
-                  command message itself) and the attachment is downloaded the same way. If \
-                  both an explicit URL and an attachment are available, the explicit URL wins.",
+                  `{prefix}add quote <name>` — saves a sound clip: attach an audio file to \
+                  the command message (or reply to a message that has one). It is downloaded \
+                  into the bot's quotes directory, and `{prefix}quote <name>` plays it from \
+                  there.",
     },
     CommandInfo {
         name: "remove",

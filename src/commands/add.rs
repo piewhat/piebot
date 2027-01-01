@@ -12,13 +12,12 @@ use crate::{
     ids::DbId,
 };
 
-/// The usage text shown when a quote URL could not be resolved.
+/// The usage text shown when `!add quote` arrived with no attachment to
+/// download (on the message itself or its reply target).
 fn quote_usage(prefix: &str) -> String {
     format!(
-        "Usage: `{prefix}add quote <name> <url>` — the name must not contain spaces; the sound \
-         is downloaded into the bot's quotes directory. Alternatively, reply to a message with an \
-         audio/file attachment (or attach one to this message) and run `{prefix}add quote <name>` \
-         — the attachment is downloaded the same way."
+        "Usage: add a sound attachment (or reply to a message that has one) and run \
+         `{prefix}add quote <name>` — the name must not contain spaces."
     )
 }
 
@@ -44,14 +43,10 @@ pub async fn handle(
 ) -> Result<()> {
     match args {
         AddArgs::Wisdom { phrase } => handle_wisdom(ctx, fluxer, message, guild_id, &phrase).await,
-        AddArgs::Quote { name, url } => {
-            handle_quote(ctx, fluxer, message, guild_id, &name, url).await
-        }
-        AddArgs::QuoteNeedsUrl { name } => {
-            // No explicit URL: try an attachment on this message or its
-            // reply target before giving up. The explicit-URL case wins when
-            // both are present (it parses as `Quote` directly, never reaching
-            // here).
+        // Only an attachment is downloaded. A typed URL would let any member
+        // make the bot fetch an address on its own network and read the answer
+        // back with `!quote get`.
+        AddArgs::Quote { name, .. } | AddArgs::QuoteNeedsUrl { name } => {
             match resolve_attachment_url(message) {
                 Some(url) => handle_quote(ctx, fluxer, message, guild_id, &name, url).await,
                 None => {
@@ -76,7 +71,7 @@ pub async fn handle(
         AddArgs::Unknown { kind } => {
             let msg = if kind.is_empty() {
                 format!(
-                    "Usage: `{p}add wisdom <phrase>` or `{p}add quote <name> <url>`.",
+                    "Usage: `{p}add wisdom <phrase>` or `{p}add quote <name>` with a sound attached.",
                     p = ctx.config.prefix
                 )
             } else {
@@ -173,7 +168,12 @@ async fn handle_quote(
         name,
         &stored_filename,
     )
-    .await?;
+    .await;
+    if !matches!(outcome, Ok(InsertOutcome::Inserted)) {
+        // No row points at the download, so do not leave it behind.
+        let _ = tokio::fs::remove_file(quotes.path().join(&stored_filename)).await;
+    }
+    let outcome = outcome?;
 
     let reply = match outcome {
         InsertOutcome::Inserted => "Quote added.".to_string(),
@@ -190,7 +190,6 @@ mod tests {
     #[test]
     fn usage_text_uses_the_configured_prefix() {
         let usage = quote_usage("?");
-        assert!(usage.contains("?add quote <name> <url>"));
         assert!(usage.contains("?add quote <name>"));
         assert!(!usage.contains("!add"));
         assert!(usage.contains("attachment"));

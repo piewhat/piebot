@@ -203,7 +203,8 @@ fn clip_file_name(name: &str, url: &str) -> String {
 }
 
 /// `name` with a trailing known audio extension (`.mp3`, `.ogg`, ...) removed,
-/// so `!add quote pie.mp3 <url>` does not store `pie.mp3.mp3`.
+/// so `!add quote pie.mp3` with an attached `pie.mp3` does not store
+/// `pie.mp3.mp3`.
 #[must_use]
 fn strip_audio_extension(name: &str) -> String {
     match name.rsplit_once('.') {
@@ -292,7 +293,9 @@ pub async fn download_clip(url: &str, dir: &Path, name: &str) -> Result<String, 
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_nanos())
     ));
-    let filename = clip_file_name(name, url);
+    // Unique per download: the directory is shared by every server, and two
+    // quotes may sanitize to the same name.
+    let filename = unique_file_name(&clip_file_name(name, url));
     let dest = dir.join(&filename);
     if let Err(err) = write_bounded(response, &staging, name).await {
         let _ = tokio::fs::remove_file(&staging).await;
@@ -367,6 +370,17 @@ async fn write_bounded(
                 name: name.to_string(),
             }
         })
+}
+
+/// `pie.mp3` becomes `pie-<nanos>.mp3`.
+fn unique_file_name(file_name: &str) -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    match file_name.rsplit_once('.') {
+        Some((stem, ext)) => format!("{stem}-{nanos}.{ext}"),
+        None => format!("{file_name}-{nanos}"),
+    }
 }
 
 #[cfg(test)]
@@ -583,5 +597,18 @@ mod tests {
             name: "pie".to_string(),
         };
         assert!(unusable.to_string().contains("pie"));
+    }
+
+    #[test]
+    fn stored_names_keep_the_extension_and_do_not_repeat() {
+        let first = unique_file_name("pie.ogg");
+        std::thread::sleep(Duration::from_millis(2));
+        let second = unique_file_name("pie.ogg");
+        assert_ne!(first, second);
+        assert!(
+            first.starts_with("pie-") && first.ends_with(".ogg"),
+            "{first}"
+        );
+        assert!(is_safe_file_name(&first));
     }
 }

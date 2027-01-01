@@ -475,7 +475,7 @@ async fn quote_random(
     let names = crate::commands::browse::list_guild_quotes(&ctx.services.db, guild_i64).await?;
     let Some(name) = pick_random(&names) else {
         let msg = format!(
-            "No quotes are saved in this server yet. Add one: `{prefix}add quote <name> <url>`."
+            "No quotes are saved in this server yet. Add one: `{prefix}add quote <name>` with a sound attached."
         );
         crate::error::fluxer(message.reply(fluxer, msg).await)?;
         return Ok(());

@@ -103,7 +103,7 @@ pub async fn list_playlists(
 ) -> Result<Vec<PlaylistSummary>> {
     sqlx::query_as!(
         PlaylistSummary,
-        r#"SELECT p.name, p.source_url, count(t.position) AS track_count FROM saved_playlists p LEFT JOIN saved_playlist_tracks t ON t.guild_id = p.guild_id AND t.owner_id = p.owner_id AND t.playlist_name = p.name WHERE p.guild_id = $1 AND p.owner_id = $2 GROUP BY p.name, p.source_url, p.created_at ORDER BY p.created_at ASC, p.name ASC"#,
+        r#"SELECT p.name, p.source_url, count(t.position) AS "track_count!" FROM saved_playlists p LEFT JOIN saved_playlist_tracks t ON t.guild_id = p.guild_id AND t.owner_id = p.owner_id AND t.playlist_name = p.name WHERE p.guild_id = $1 AND p.owner_id = $2 GROUP BY p.name, p.source_url, p.created_at ORDER BY p.created_at ASC, p.name ASC"#,
         guild_id,
         owner_id
     )
@@ -216,7 +216,7 @@ pub async fn save_playlist(
         .map_err(database_error)?;
     } else {
         let count = sqlx::query_scalar!(
-            r#"SELECT count(*) AS count FROM saved_playlists WHERE guild_id = $1 AND owner_id = $2"#,
+            r#"SELECT count(*) AS "count!" FROM saved_playlists WHERE guild_id = $1 AND owner_id = $2"#,
             guild_id,
             owner_id
         )
