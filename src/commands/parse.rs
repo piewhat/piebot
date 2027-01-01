@@ -623,7 +623,7 @@ pub const COMMANDS: &[CommandInfo] = &[
     },
     CommandInfo {
         name: "image",
-        aliases: &["i"],
+        aliases: &["i", "img"],
         category: Category::Misc,
         description: "Search for an image.",
         usage: "{prefix}image <query>",
@@ -1385,6 +1385,13 @@ mod tests {
         assert_eq!(parse("back"), Command::Prev);
         assert_eq!(parse("controls"), Command::Player);
         assert_eq!(parse("card"), Command::Player);
+        // `img` is an alias for `image`, alongside `i`.
+        assert_eq!(
+            parse("img cute cat"),
+            Command::Image(ImageArgs {
+                query: "cute cat".to_string()
+            })
+        );
     }
 
     #[test]
@@ -1587,6 +1594,7 @@ mod tests {
             "back",
             "controls",
             "card",
+            "img",
             "pl",
         ];
         for alias in aliases {

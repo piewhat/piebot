@@ -1554,6 +1554,11 @@ impl GuildActor {
     /// 💥 burst with it, since the reactions live on that card) and resets the
     /// rendered state, so the caller's `sync_now_playing` posts a new card
     /// instead of editing the old one.
+    ///
+    /// The success answer is empty: the reposted card is the command's output,
+    /// and the handler drops an empty reply instead of posting a second
+    /// message. The error answers above are the user's only answer when no
+    /// card is posted, so they stay.
     async fn handle_player(&mut self, channel_id: Id<ChannelMarker>, prefix: &str) -> String {
         if !self.state.is_live() {
             return "Not connected to voice in this server.".to_string();
@@ -1577,7 +1582,8 @@ impl GuildActor {
             channel = %channel_id,
             "Reposting the now-playing controls message"
         );
-        format!("Posted the player controls in <#{channel_id}>.")
+        // The card itself is the answer: no extra text is posted on success.
+        String::new()
     }
 
     /// Handles the shuffle control: shuffles the pending queue in place.

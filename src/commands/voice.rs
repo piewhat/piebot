@@ -545,6 +545,10 @@ pub async fn handle_prev(
 /// controls) in the channel the command was run in and deletes the previous
 /// card, so the controls are back within reach after the card scrolled up.
 /// Playback is untouched: the same track keeps playing.
+///
+/// The card is the command's output, so a successful repost posts nothing
+/// else: the actor answers with an empty reply, which is dropped here. Error
+/// answers (not connected, nothing playing, a failed repost) are still posted.
 pub async fn handle_player(
     ctx: &BotContext,
     fluxer: &Context,
@@ -559,7 +563,18 @@ pub async fn handle_player(
         .voice
         .repost_player(guild_id, message.channel_id, &ctx.config.prefix)
         .await;
+    let Some(reply) = player_reply_to_post(reply) else {
+        return Ok(());
+    };
     send_playback_reply(ctx, fluxer, message, guild_id, reply).await
+}
+
+/// The text `!player` should post for the actor's `reply`. The reposted card
+/// is the command's output, so the actor's success answer is empty and posts
+/// nothing; anything else is an error (not connected, nothing playing, a
+/// supervisor failure) the user has to see. Pure so the decision is testable.
+fn player_reply_to_post(reply: String) -> Option<String> {
+    (!reply.is_empty()).then_some(reply)
 }
 
 /// Handles `!volume [0-200]`.
@@ -748,7 +763,10 @@ fn blast_reactions(
 
 #[cfg(test)]
 mod tests {
-    use super::{control_gate, format_channel_names, join_target_gate, play_channel_for};
+    use super::{
+        control_gate, format_channel_names, join_target_gate, play_channel_for,
+        player_reply_to_post,
+    };
     use crate::voice::same_voice_channel;
     use crate::voice::voice_states::VoiceLocation;
     use fluxer_neptunium::model::id::{
@@ -758,6 +776,25 @@ mod tests {
 
     fn channel(id: u64) -> Id<ChannelMarker> {
         Id::<ChannelMarker>::new(id)
+    }
+
+    #[test]
+    fn player_posts_nothing_when_the_repost_succeeded() {
+        // A successful repost answers with an empty reply: the card itself is
+        // the output, so the command must not post a second message.
+        assert_eq!(player_reply_to_post(String::new()), None);
+        // Error answers (not connected, nothing playing, supervisor failures)
+        // are the user's only answer when no card is posted: they stay.
+        for error in [
+            "Not connected to voice in this server.",
+            "Nothing is playing. Start something with `!play <query>`.",
+            "The voice supervisor timed out; please try again in a moment.",
+        ] {
+            assert_eq!(
+                player_reply_to_post(error.to_string()).as_deref(),
+                Some(error)
+            );
+        }
     }
 
     #[test]
