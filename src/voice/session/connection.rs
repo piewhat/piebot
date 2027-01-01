@@ -262,11 +262,17 @@ pub(super) async fn connect_room(
     // Publish explicitly as a microphone source: Fluxer grants voice
     // permissions per participant channel permissions, and the SDK's
     // default source can come through as an unspecified kind. Music, not
-    // speech: 128 kbps stereo, and no silence suppression (DTX would gate
+    // speech: 160 kbps stereo, and no silence suppression (DTX would gate
     // quiet passages of the music).
+    //
+    // Same shape as the SDK's `MUSIC_HIGH_QUALITY_STEREO` preset, which tops
+    // out at 128 kbps; `AudioEncoding` carries only `max_bitrate`, so we build
+    // it directly to get headroom for music.
     let publish_options = TrackPublishOptions {
         source: TrackSource::Microphone,
-        audio_encoding: Some(livekit::options::audio::MUSIC_HIGH_QUALITY_STEREO.encoding),
+        audio_encoding: Some(livekit::options::AudioEncoding {
+            max_bitrate: 160_000,
+        }),
         dtx: false,
         ..Default::default()
     };
