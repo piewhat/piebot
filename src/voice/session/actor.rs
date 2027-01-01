@@ -1236,6 +1236,11 @@ impl GuildActor {
                     media: Some(active.media),
                 };
                 active.pump.abort();
+                // The aborted pump's report must not look current: bumping the
+                // track generation is what discards it (otherwise a
+                // `PumpReport` already queued behind this command would clear
+                // the playback slot out from under the clip).
+                self.state.next_generation();
                 (from, Some(stash))
             }
             Playback::Paused(active) => {
@@ -1247,6 +1252,8 @@ impl GuildActor {
                     media: Some(active.media),
                 };
                 active.pump.abort();
+                // Same reason as `Playing`: the aborted pump's report is stale.
+                self.state.next_generation();
                 (from, Some(stash))
             }
         }
@@ -1611,11 +1618,12 @@ impl GuildActor {
 
         let mut dropped = self.state.queue.clear();
         // A playing quote clip is stopped along with the track it set aside:
-        // `clear_playback` aborts it (it lives beside the playback slot), and a
-        // clip with nothing stashed still counts as the thing that was stopped.
+        // `clear_playback` aborts it (it lives beside the playback slot). It is
+        // not a queued track, so it is noted separately instead of inflating
+        // the track count.
         let clip_playing = self.state.is_quote_playing();
         let stopped = self.state.clear_playback(PlaybackChange::Stop);
-        if stopped.is_some() || clip_playing {
+        if stopped.is_some() {
             dropped += 1;
         }
         // A user-initiated stop clears the recovery bound along with the queue.
@@ -1631,8 +1639,13 @@ impl GuildActor {
                 || "Still connected".to_string(),
                 |channel_id| format!("Still in <#{channel_id}>"),
             );
+        let clip_note = if clip_playing {
+            " The quote clip was stopped too."
+        } else {
+            ""
+        };
         format!(
-            "Stopped and cleared {dropped} track{}. {where_is_bot} — `{prefix}leave` to disconnect.",
+            "Stopped and cleared {dropped} track{}.{clip_note} {where_is_bot} — `{prefix}leave` to disconnect.",
             if dropped == 1 { "" } else { "s" }
         )
     }
