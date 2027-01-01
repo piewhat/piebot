@@ -22,7 +22,7 @@ use tokio::sync::oneshot;
 use tokio::task::AbortHandle;
 
 use super::commands::PendingPlay;
-use super::{ActiveSession, PendingJoin};
+use super::connection::{ActiveSession, PendingJoin};
 use crate::voice::{
     ffmpeg::{
         BLAST_VOLUME_PERCENT, DEFAULT_VOLUME_PERCENT, MAX_VOLUME_PERCENT, PlaybackControl,

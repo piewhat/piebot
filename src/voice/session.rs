@@ -34,41 +34,29 @@ use std::{
 use fluxer_neptunium::{
     events::context::Context,
     model::{
-        gateway::payload::{
-            incoming::VoiceServerUpdate,
-            outgoing::{OutgoingGatewayMessage, VoiceStateUpdateOutgoing},
-        },
+        gateway::payload::incoming::VoiceServerUpdate,
         guild::Emoji,
         id::{
             Id,
             marker::{ChannelMarker, GuildMarker, MessageMarker, UserMarker},
         },
-        misc::MissingOrNull,
     },
-};
-use livekit::{
-    prelude::{
-        LocalAudioTrack, LocalTrack, Room, RoomEvent, RoomOptions, TrackPublishOptions, TrackSource,
-    },
-    webrtc::audio_source::{AudioSourceOptions, RtcAudioSource, native::NativeAudioSource},
 };
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, info, warn};
 
-use crate::{
-    error::{AppError, Result},
-    voice::{
-        ffmpeg::{BLAST_VOLUME_PERCENT, NUM_CHANNELS, PlaybackControl, PlaybackSpec, SAMPLE_RATE},
-        livekit_connect::{self, LiveKitConnectConfig},
-        now_playing::{self, ControlAction, NowPlayingMessage},
-        queue::{QueuedTrack, TrackSource as QueuedSource, format_duration},
-        resolve::ResolveCache,
-        youtube::Catalog,
-        ytdlp::{MediaSource, YtdlpResolver},
-    },
+use crate::voice::{
+    ffmpeg::{BLAST_VOLUME_PERCENT, PlaybackControl, PlaybackSpec},
+    livekit_connect::LiveKitConnectConfig,
+    now_playing::{self, ControlAction, NowPlayingMessage},
+    queue::{QueuedTrack, TrackSource as QueuedSource, format_duration},
+    resolve::ResolveCache,
+    youtube::Catalog,
+    ytdlp::{MediaSource, YtdlpResolver},
 };
 
 mod commands;
+mod connection;
 mod pump;
 mod queries;
 mod reply;
@@ -77,10 +65,13 @@ mod state;
 use commands::{
     GuildCommand, JoinRequest, LeaveRequest, MusicRequest, PendingPlay, PlayTracksRequest,
 };
+use connection::{
+    ActiveSession, JoinStart, PendingJoin, connect_room, end_session, send_op4, watch_room,
+};
 use pump::{silence_pump, spawn_music_pump, spawn_stream_pump};
 use queries::{
-    FailureDisposition, JOIN_TIMEOUT, NETWORK_TIMEOUT, NOTE_TIMEOUT, PLAY_REPLY_TIMEOUT,
-    PreparedOutcome, REPLY_TIMEOUT, failure_disposition, prepare_track, resolve_query,
+    FailureDisposition, JOIN_TIMEOUT, NOTE_TIMEOUT, PLAY_REPLY_TIMEOUT, PreparedOutcome,
+    REPLY_TIMEOUT, failure_disposition, prepare_track, resolve_query,
 };
 use reply::{
     escape_markdown, full_queue_note, playlist_reply_prefix, source_recovery_failed_note,
@@ -532,58 +523,6 @@ async fn await_reply_with(reply_rx: oneshot::Receiver<String>, timeout: Duration
         Ok(Err(_)) => "The voice supervisor went away.".to_string(),
         Err(_) => "The voice supervisor timed out; please try again in a moment.".to_string(),
     }
-}
-
-/// A live connection to a guild's voice channel: the gateway connection ID,
-/// the LiveKit room, and the published audio source every pump feeds.
-pub(super) struct ActiveSession {
-    /// Identifies this session to the room-event watcher, so a disconnect from
-    /// a room that has already been replaced cannot tear down its successor.
-    id: u64,
-    /// The gateway voice state's connection ID, needed to leave. Refreshed
-    /// whenever a new grant arrives (a channel move mints a new connection).
-    connection_id: String,
-    /// The voice channel the session is in (for user-facing hints); `None`
-    /// only if a grant arrived without a recorded join channel.
-    channel_id: Option<Id<ChannelMarker>>,
-    /// The LiveKit room; closing it disconnects the media path.
-    room: Room,
-    /// The published native audio source; pumps capture frames into it.
-    source: NativeAudioSource,
-    /// Handle to the running pump (silence or music); aborted when replaced
-    /// or when the session ends.
-    pump: tokio::task::JoinHandle<()>,
-}
-
-/// A join whose op 4 was sent and whose grant has not arrived (or whose
-/// LiveKit connect is still running).
-pub(super) struct PendingJoin {
-    /// Identifies this join to its expiry timer, so a timer for an older join
-    /// cannot expire a newer one.
-    id: u64,
-    /// The channel being joined.
-    channel_id: Id<ChannelMarker>,
-    /// The configured command prefix, interpolated into the join reply.
-    prefix: String,
-    /// Whether the grant has arrived and the connect has started (so a
-    /// duplicate grant does not reconnect).
-    connecting: bool,
-    /// Whether this join is a move out of an existing session (changes the
-    /// reply text and means the replaced room must be closed on arrival).
-    moving: bool,
-}
-
-/// How a `!join` attempt ended.
-enum JoinStart {
-    /// A new join is pending; the caller owns the reply.
-    Pending,
-    /// The bot is already in the requested channel.
-    AlreadyThere,
-    /// op 4 was sent to move an existing session; the new grant will replace
-    /// it and the caller owns the reply until then.
-    Moving,
-    /// The op 4 could not be sent; the payload is the user-facing message.
-    Failed(String),
 }
 
 /// One guild's actor: owns that guild's [`GuildState`], its gateway/lookup/
@@ -2776,213 +2715,6 @@ impl GuildActor {
             active.source.clear_buffer();
             active.pump = tokio::spawn(silence_pump(active.source.clone()));
         }
-    }
-}
-
-/// Watches a LiveKit room's event stream and tells the guild actor when the
-/// room disconnects on its own. `session_id` lets the actor ignore a late event
-/// from a room that has already been replaced.
-async fn watch_room(
-    session_id: u64,
-    mut events: mpsc::UnboundedReceiver<RoomEvent>,
-    tx: mpsc::UnboundedSender<GuildCommand>,
-) {
-    while let Some(event) = events.recv().await {
-        if let RoomEvent::Disconnected { reason } = event {
-            let reason = format!("{reason:?}");
-            let _ = tx.send(GuildCommand::RoomDisconnected { session_id, reason });
-            return;
-        }
-    }
-}
-
-/// Sends gateway op 4 (`VoiceStateUpdateOutgoing`).
-async fn send_op4(
-    ctx: &Context,
-    guild_id: Id<GuildMarker>,
-    channel_id: Option<Id<ChannelMarker>>,
-    connection_id: Option<&str>,
-) -> Result<()> {
-    let msg = OutgoingGatewayMessage::VoiceStateUpdate(VoiceStateUpdateOutgoing {
-        guild_id: MissingOrNull::Some(guild_id),
-        channel_id: match channel_id {
-            Some(id) => MissingOrNull::Some(id),
-            None => MissingOrNull::Null,
-        },
-        connection_id: connection_id.map(str::to_string),
-        self_mute: Some(false),
-        self_deaf: Some(false),
-        self_video: Some(false),
-        self_stream: Some(false),
-        is_mobile: Some(false),
-        viewer_stream_keys: MissingOrNull::Missing,
-        latitude: None,
-        longitude: None,
-        p2p: Some(false),
-    });
-    let send = ctx.send_any_gateway_message(msg);
-    match tokio::time::timeout(NETWORK_TIMEOUT, send).await {
-        Ok(result) => crate::error::fluxer(result),
-        Err(_) => Err(exn::Exn::new(AppError::internal(
-            "The gateway voice-state update timed out.",
-        ))),
-    }
-}
-
-/// A connected LiveKit room with its published audio source, before any
-/// pump is spawned (the caller chooses silence or music).
-struct LiveRoom {
-    /// The gateway voice state's connection ID.
-    connection_id: String,
-    /// The connected room.
-    room: Room,
-    /// The published native audio source.
-    source: NativeAudioSource,
-    /// The room's own event stream, watched for a room-side disconnect.
-    events: mpsc::UnboundedReceiver<RoomEvent>,
-}
-
-/// Connects to the LiveKit endpoint from the grant (or the operator's
-/// `LIVEKIT_URL` override — see [`LiveKitConnectConfig`]) and publishes the
-/// audio track, returning the connected room (the caller spawns the pump).
-async fn connect_room(
-    event: &VoiceServerUpdate,
-    config: &LiveKitConnectConfig,
-) -> std::result::Result<LiveRoom, AppError> {
-    let resolved = config.resolve(&event.endpoint, &event.token);
-
-    // Token precedence: self-minted (when LIVEKIT_API_KEY/SECRET are set) >
-    // the gateway grant token.
-    let token = match resolved.minted {
-        Some(creds) => {
-            // The room name is not a field of the gateway grant: Fluxer puts
-            // it in the grant token's video grant, so read it from there.
-            // Without it there is nothing to pin to - fall back to an
-            // all-rooms grant and say so, rather than guessing a room the
-            // humans are not in.
-            let room = livekit_connect::room_from_grant_token(&event.token).unwrap_or_else(|| {
-                warn!(
-                    guild = ?event.guild_id,
-                    "The gateway grant token carries no room; minting an unscoped join token"
-                );
-                "*".to_string()
-            });
-            // One participant identity per guild session, not a shared
-            // constant: two guilds connected at once must not collide.
-            let identity = match event.guild_id {
-                Some(guild_id) => format!("piebot-{guild_id}"),
-                None => "piebot".to_string(),
-            };
-            info!(
-                url = resolved.url,
-                %identity,
-                %room,
-                "Minting a LiveKit join token from LIVEKIT_API_KEY/SECRET"
-            );
-            livekit_connect::mint_join_token(creds, &identity, &room).map_err(|err| {
-                AppError::config(format!("Failed to mint a LiveKit join token: {err}"))
-            })?
-        }
-        None => resolved.token.unwrap_or_default().to_string(),
-    };
-
-    info!(
-        endpoint = resolved.url,
-        url_source = resolved.source.as_str(),
-        "Connecting to LiveKit"
-    );
-
-    // Single peer connection is disabled deliberately: the SDK default
-    // (single PC for both publish and subscribe) was implicated in
-    // `wait_pc_connection timed out` against some servers; dual peer
-    // connections are the classic, best-tested negotiation path.
-    let mut room_options = RoomOptions::default();
-    room_options.single_peer_connection = false;
-
-    let connected = tokio::time::timeout(
-        NETWORK_TIMEOUT,
-        Room::connect(resolved.url, &token, room_options),
-    )
-    .await
-    .map_err(|_| {
-        AppError::internal(format!(
-            "LiveKit connect timed out (endpoint: {}, source: {})",
-            resolved.url,
-            resolved.source.as_str()
-        ))
-    })?;
-    let (room, events) = connected.map_err(|err| {
-        AppError::internal(format!(
-            "LiveKit connect failed: {err} (endpoint: {}, source: {})",
-            resolved.url,
-            resolved.source.as_str()
-        ))
-    })?;
-
-    // Create the audio source and publish it. Every pump (silence or music)
-    // captures frames into this source.
-    let source = NativeAudioSource::new(
-        AudioSourceOptions {
-            echo_cancellation: false,
-            noise_suppression: false,
-            auto_gain_control: false,
-        },
-        SAMPLE_RATE,
-        NUM_CHANNELS,
-        200, // 200 ms internal queue
-    );
-    let track =
-        LocalAudioTrack::create_audio_track("piebot-audio", RtcAudioSource::Native(source.clone()));
-    // Publish explicitly as a microphone source: Fluxer grants voice
-    // permissions per participant channel permissions, and the SDK's
-    // default source can come through as an unspecified kind. Music, not
-    // speech: 128 kbps stereo, and no silence suppression (DTX would gate
-    // quiet passages of the music).
-    let publish_options = TrackPublishOptions {
-        source: TrackSource::Microphone,
-        audio_encoding: Some(livekit::options::audio::MUSIC_HIGH_QUALITY_STEREO.encoding),
-        dtx: false,
-        ..Default::default()
-    };
-    // Bounded: a publish that never completes must not hold the actor (this
-    // runs inside the grant handler) past `NETWORK_TIMEOUT`.
-    let participant = room.local_participant();
-    let publish = participant.publish_track(LocalTrack::Audio(track), publish_options);
-    match tokio::time::timeout(NETWORK_TIMEOUT, publish).await {
-        Ok(Ok(_)) => {}
-        Ok(Err(err)) => {
-            return Err(AppError::internal(format!(
-                "Failed to publish the audio track: {err}"
-            )));
-        }
-        Err(_) => {
-            return Err(AppError::internal(
-                "Publishing the audio track timed out.".to_string(),
-            ));
-        }
-    }
-
-    Ok(LiveRoom {
-        connection_id: event.connection_id.clone(),
-        room,
-        source,
-        events,
-    })
-}
-
-/// Ends a session: aborts the pump and closes the LiveKit room.
-fn end_session(session: &mut Option<ActiveSession>) {
-    if let Some(active) = session.take() {
-        active.pump.abort();
-        // Best effort: the room close is asynchronous and its failure is not
-        // actionable here (the gateway op 4 already tells Fluxer we left).
-        let room = active.room;
-        tokio::spawn(async move {
-            // `Room::close` disconnects with `ClientInitiated`.
-            if let Err(err) = room.close().await {
-                debug!(%err, "Failed to close the LiveKit room cleanly");
-            }
-        });
     }
 }
 
