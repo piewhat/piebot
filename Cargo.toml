@@ -75,14 +75,3 @@ livekit = { version = "0.14", default-features = false, features = [
 # Same crate the livekit SDK's own tests use; version kept in sync with
 # the one livekit 0.14 depends on.
 livekit-token = { version = "0.6", default-features = false }
-
-# webrtc-sys-build (a build-dependency of libwebrtc) hardcodes
-# reqwest 0.12 with `rustls-tls-native-roots`, which enables rustls' *ring*
-# provider in the *build* graph — build-dependencies share feature
-# unification, so this would put ring into the build graph too. Harmless
-# (ring is sqlx's runtime provider anyway), but the patched copy keeps the
-# build graph OpenSSL-only, consistent with the rest of the TLS strategy.
-# Regenerate with:
-#   cargo vendor webrtc-sys-build@0.3.22  (or re-copy from the registry cache)
-[patch.crates-io]
-webrtc-sys-build = { path = "vendor/webrtc-sys-build" }
