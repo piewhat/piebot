@@ -120,5 +120,14 @@ ENV MEDIA_CACHE_DIR=/var/lib/piebot/media-cache
 RUN mkdir -p /var/lib/piebot/media-cache
 VOLUME /var/lib/piebot/media-cache
 
+# Quote clips: the local mp3 files `!quote` plays. Put the clips here yourself
+# (or mount a volume holding them); a quote row's `url` column names its clip
+# as a bare filename in this directory, or as an http(s) URL that is fetched
+# into `fetched/` inside it. Declaring it a VOLUME keeps the clips (and the
+# fetch cache) across container re-creates. `QUOTES_DIR` overrides the path.
+ENV QUOTES_DIR=/var/lib/piebot/quotes
+RUN mkdir -p /var/lib/piebot/quotes
+VOLUME /var/lib/piebot/quotes
+
 COPY --from=builder /build/release/piebot /usr/local/bin/piebot
 CMD ["piebot"]
