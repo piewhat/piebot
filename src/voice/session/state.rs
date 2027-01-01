@@ -15,11 +15,12 @@ use fluxer_neptunium::model::{
     guild::Emoji,
     id::{
         Id,
-        marker::{ChannelMarker, MessageMarker},
+        marker::{ChannelMarker, GuildMarker, MessageMarker},
     },
 };
 use tokio::sync::oneshot;
 use tokio::task::AbortHandle;
+use tracing::{debug, info};
 
 use super::commands::PendingPlay;
 use super::connection::{ActiveSession, PendingJoin};
@@ -180,6 +181,132 @@ impl Playback {
     /// Whether nothing is playing.
     pub(super) fn is_idle(&self) -> bool {
         matches!(self, Self::Idle)
+    }
+
+    /// The state's name, for the playback state-change log (`Idle`,
+    /// `Preparing`, `Playing`, `Paused`).
+    pub(super) fn state_name(&self) -> &'static str {
+        match self {
+            Self::Idle => "Idle",
+            Self::Preparing(_) => "Preparing",
+            Self::Playing(_) => "Playing",
+            Self::Paused(_) => "Paused",
+        }
+    }
+}
+
+/// Why this guild's [`Playback`] state changed, for the state-change log.
+///
+/// Every transition names its cause, so a log line answers "what stopped the
+/// player?" instead of only "it stopped".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PlaybackChange {
+    /// A track was launched for preparation (`!play`, queue advance, resume of
+    /// a suspended track).
+    Play,
+    /// The prepared media arrived and the decoder started.
+    Prepared,
+    /// The track decoded to its end.
+    TrackFinished,
+    /// `!skip` (or the ⏭ control).
+    Skip,
+    /// `!stop` (or the ⏹ control).
+    Stop,
+    /// `!pause` (or the ⏯ control).
+    Pause,
+    /// `!resume` (or the ⏯ control).
+    Resume,
+    /// `!restart` (or the 🔁 control).
+    Restart,
+    /// `!prev` (or the ⏮ control).
+    Prev,
+    /// The LiveKit audio source closed mid-track.
+    SourceClosed,
+    /// The LiveKit room disconnected, or the bot was removed from voice.
+    RoomDisconnected,
+    /// A voice channel move interrupted the track (it is requeued).
+    Move,
+    /// A failed rejoin/leave-path teardown put the interrupted track back.
+    Disconnected,
+    /// A decode failure (FFmpeg failed) dropped the track.
+    DecodeFailed,
+    /// The prepare task failed (lookup/download error for this track).
+    PrepareFailed,
+    /// `!leave`: the session and its playback are gone.
+    Leave,
+    /// An interrupted decode is retried from where it stopped.
+    Interrupted,
+}
+
+impl PlaybackChange {
+    /// The short reason word logged with the transition.
+    pub(super) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Play => "play",
+            Self::Prepared => "prepared",
+            Self::TrackFinished => "track_finished",
+            Self::Skip => "skip",
+            Self::Stop => "stop",
+            Self::Pause => "pause",
+            Self::Resume => "resume",
+            Self::Restart => "restart",
+            Self::Prev => "prev",
+            Self::SourceClosed => "source_closed",
+            Self::RoomDisconnected => "room_disconnected",
+            Self::Move => "move",
+            Self::Disconnected => "disconnected",
+            Self::DecodeFailed => "decode_failed",
+            Self::PrepareFailed => "prepare_failed",
+            Self::Leave => "leave",
+            Self::Interrupted => "interrupted",
+        }
+    }
+}
+
+/// Logs one playback state transition: `info` when the state kind changed
+/// (Idle→Preparing, Preparing→Playing, Playing→Paused, Playing→Idle, …, the
+/// low-volume transitions worth seeing at `info`), `debug` when the same kind
+/// was replaced by another of its kind (a fresh `Preparing` replacing a
+/// `Preparing` on a skip, or a `Playing` replaced by a `Playing` on a
+/// restart), which is the noisy path.
+fn log_playback_transition(
+    guild: Option<Id<GuildMarker>>,
+    track: Option<&QueuedTrack>,
+    from: &'static str,
+    to: &'static str,
+    reason: PlaybackChange,
+) {
+    const NONE: &str = "<none>";
+    // A command that changed nothing (a `!pause` while already idle) is not a
+    // transition and must not add a line to the log.
+    if from == to && track.is_none() {
+        return;
+    }
+    let guild = guild.map_or_else(|| "<unknown>".to_string(), |id| id.to_string());
+    let identity = track.map(QueuedTrack::identity);
+    let identity = identity.as_deref().unwrap_or(NONE);
+    let title = track.map_or(NONE, |track| track.title.as_str());
+    let reason = reason.as_str();
+    if from == to {
+        debug!(
+            guild,
+            track = identity,
+            title,
+            from,
+            to,
+            reason,
+            "playback state replaced"
+        );
+    } else {
+        info!(
+            guild,
+            track = identity,
+            title,
+            from,
+            to,
+            reason,
+            "playback state changed"
+        );
     }
 }
 
@@ -369,6 +496,10 @@ pub(super) fn unprompted_move_target(
 /// is ever held across an `.await`).
 #[derive(Default)]
 pub(super) struct GuildState {
+    /// The guild this state belongs to. Log context only: the actor sets it
+    /// once at creation so every playback transition can name its guild
+    /// without threading the id through each call. `None` in tests.
+    pub(super) guild: Option<Id<GuildMarker>>,
     /// The live session, if any.
     pub(super) session: Option<ActiveSession>,
     /// A pending join waiting for its `VOICE_SERVER_UPDATE` grant.
@@ -474,6 +605,35 @@ impl NowPlayingShown {
 }
 
 impl GuildState {
+    /// Installs `playback` as the guild's new playback state, logging the
+    /// transition (guild, track, from → to, reason). Every playback
+    /// transition routes through here, so the log is a complete record of what
+    /// the player did and why.
+    pub(super) fn set_playback(&mut self, playback: Playback, reason: PlaybackChange) {
+        let from = self.playback.state_name();
+        self.set_playback_from(from, playback, reason);
+    }
+
+    /// [`Self::set_playback`] for a transition whose outgoing state was
+    /// already vacated from the slot (the handlers that `mem::replace` the
+    /// playback out to match on it, and then put the rest back): `from` is the
+    /// state name captured before the vacate, so the log still records the
+    /// real transition.
+    pub(super) fn set_playback_from(
+        &mut self,
+        from: &'static str,
+        playback: Playback,
+        reason: PlaybackChange,
+    ) {
+        let to = playback.state_name();
+        // Log the track the transition is about: the incoming one when there
+        // is one, otherwise the outgoing one (a track finishing or being
+        // cleared still names itself).
+        let track = playback.track().or(self.playback.track()).cloned();
+        self.playback = playback;
+        log_playback_transition(self.guild, track.as_ref(), from, to, reason);
+    }
+
     /// Whether a live voice session exists in this guild.
     pub(super) fn is_live(&self) -> bool {
         self.session.is_some()
@@ -503,7 +663,7 @@ impl GuildState {
     pub(super) fn record_finished_track(&mut self) -> Option<QueuedTrack> {
         let finished = self.playback.track().cloned()?;
         self.history.record(finished.clone());
-        self.clear_playback();
+        self.clear_playback(PlaybackChange::TrackFinished);
         Some(finished)
     }
 
@@ -684,14 +844,17 @@ impl GuildState {
     /// Aborts whatever the current playback is (a prepare or a decoder) and
     /// returns to idle, dropping the temp file. Bumps the generation so a
     /// notification already queued for delivery is discarded. Returns the
-    /// track that was displaced, if any.
-    pub(super) fn clear_playback(&mut self) -> Option<QueuedTrack> {
+    /// track that was displaced, if any. `reason` names the transition in the
+    /// playback state log.
+    pub(super) fn clear_playback(&mut self, reason: PlaybackChange) -> Option<QueuedTrack> {
         let track = self.playback.track().cloned();
+        let from = self.playback.state_name();
         match std::mem::replace(&mut self.playback, Playback::Idle) {
             Playback::Idle => {}
             Playback::Preparing(preparing) => preparing.abort.abort(),
             Playback::Playing(active) | Playback::Paused(active) => active.pump.abort(),
         }
+        log_playback_transition(self.guild, track.as_ref(), from, "Idle", reason);
         // The file is no longer the active track: eviction may reclaim it.
         self.unpin_media();
         self.next_generation();
@@ -745,8 +908,8 @@ impl GuildState {
     /// Puts the current track back at the front of the queue and returns to
     /// idle, dropping the temp file. Returns whether anything was put back.
     /// This is the shared core of `!prev` and of a room-side disconnect/move.
-    pub(super) fn displace_playback(&mut self) -> bool {
-        match self.clear_playback() {
+    pub(super) fn displace_playback(&mut self, reason: PlaybackChange) -> bool {
+        match self.clear_playback(reason) {
             Some(track) => {
                 self.queue.requeue_front(track);
                 true
@@ -759,8 +922,8 @@ impl GuildState {
     /// room-side disconnect or a channel move interrupted it) so it can be
     /// restarted on the next/current room. Returns whether anything was put
     /// back.
-    pub(super) fn suspend_playback(&mut self) -> bool {
-        self.displace_playback()
+    pub(super) fn suspend_playback(&mut self, reason: PlaybackChange) -> bool {
+        self.displace_playback(reason)
     }
 
     /// Whether `join_id` is the current pending join.
@@ -846,6 +1009,32 @@ impl GuildState {
         ended
     }
 
+    /// The state half of `!player`: forgets the current now-playing card (and
+    /// its 💥 burst, whose reactions live on that card) and points upcoming
+    /// posts at `channel_id`, so the actor's next `sync_now_playing` posts a
+    /// fresh card there instead of editing the old one. Returns the message id
+    /// the caller must still delete (if any) before posting the new card.
+    ///
+    /// `None` when nothing is playing (or still loading): there is no player
+    /// to repost, and the caller answers the command instead. Liveness is the
+    /// caller's check: a session that is gone has no player either.
+    pub(super) fn begin_player_repost(
+        &mut self,
+        channel_id: Id<ChannelMarker>,
+    ) -> Option<Option<NowPlayingMessage>> {
+        if self.playback.is_idle() {
+            return None;
+        }
+        self.notify_channel = Some(channel_id);
+        let previous = self.now_playing_message;
+        // Forgetting the card ends any 💥 burst with it, exactly as a failed
+        // edit or a move re-post does; the new card's controls carry no burst.
+        self.replace_now_playing_message(None);
+        // Force the next sync to post rather than treat the state as rendered.
+        self.now_playing_rendered = NowPlayingShown::Nothing;
+        Some(previous)
+    }
+
     /// The `!leave` transition: drops the pending join and clears the queue,
     /// returning the pending join/play replies so the caller can signal that
     /// the join was cancelled. The live session (if any) is ended by the
@@ -856,7 +1045,7 @@ impl GuildState {
         // Invalidate any in-flight track before the queue is dropped, so a
         // `TrackFinished` already queued behind this `!leave` is discarded
         // rather than advancing a session that no longer exists.
-        self.clear_playback();
+        self.clear_playback(PlaybackChange::Leave);
         // A lookup in flight belongs to the session that is ending: cancel it
         // (its held tracks die with the queue below).
         let _ = self.cancel_lookup(|_| "Join cancelled: left the voice channel.".to_string());
@@ -1220,10 +1409,12 @@ mod tests {
         state.playback = preparing(&mut state, "a");
         let generation = state.playback.generation().expect("a generation");
 
-        let cancelled = state.clear_playback().expect("returns the track");
+        let cancelled = state
+            .clear_playback(PlaybackChange::Stop)
+            .expect("returns the track");
         assert_eq!(cancelled.title, "a");
         assert!(state.playback.is_idle());
-        assert!(state.clear_playback().is_none());
+        assert!(state.clear_playback(PlaybackChange::Stop).is_none());
         // The generation moved on, so a late result from the cancelled prepare
         // cannot look current.
         assert!(!state.is_current_generation(generation));
@@ -1471,12 +1662,12 @@ mod tests {
         let mut state = GuildState::default();
         state.playback = playing(&mut state, "playing", 0);
         state.queue.push([track("next")]);
-        assert!(state.suspend_playback());
+        assert!(state.suspend_playback(PlaybackChange::Move));
         assert!(state.playback.is_idle());
         assert_eq!(pending_titles(&state), ["playing", "next"]);
 
         // Nothing playing and nothing preparing: nothing to suspend.
-        assert!(!state.suspend_playback());
+        assert!(!state.suspend_playback(PlaybackChange::Move));
     }
 
     #[test]
@@ -1488,7 +1679,7 @@ mod tests {
         state.playback = paused(&mut state, "playing", 12_000);
         state.queue.push([track("next")]);
 
-        assert!(state.suspend_playback());
+        assert!(state.suspend_playback(PlaybackChange::Move));
         assert!(state.playback.is_idle());
         assert_eq!(pending_titles(&state), ["playing", "next"]);
     }
@@ -1499,7 +1690,7 @@ mod tests {
         state.playback = preparing(&mut state, "fetching");
         state.queue.push([track("next")]);
 
-        assert!(state.suspend_playback());
+        assert!(state.suspend_playback(PlaybackChange::Move));
         assert!(state.playback.is_idle());
         assert_eq!(pending_titles(&state), ["fetching", "next"]);
     }
@@ -1512,7 +1703,7 @@ mod tests {
         state.playback = playing(&mut state, "playing", 0);
         state.queue.push([track("next")]);
 
-        assert!(state.displace_playback());
+        assert!(state.displace_playback(PlaybackChange::Prev));
         assert!(state.playback.is_idle());
         assert_eq!(pending_titles(&state), ["playing", "next"]);
     }
@@ -1523,7 +1714,7 @@ mod tests {
         state.playback = preparing(&mut state, "fetching");
         state.queue.push([track("next")]);
 
-        assert!(state.displace_playback());
+        assert!(state.displace_playback(PlaybackChange::Prev));
         assert_eq!(pending_titles(&state), ["fetching", "next"]);
     }
 
@@ -1617,7 +1808,7 @@ mod tests {
 
         // Dropping the playback state (skip/stop/leave/track end) deletes the
         // temp file.
-        state.clear_playback();
+        state.clear_playback(PlaybackChange::Stop);
         assert!(
             !path.exists(),
             "clearing playback must delete the temp file"
@@ -1716,7 +1907,9 @@ mod tests {
         let mut state = GuildState::default();
         state.playback = preparing(&mut state, "playing");
         state.queue.push([track("next")]);
-        let displaced = state.clear_playback().expect("the track");
+        let displaced = state
+            .clear_playback(PlaybackChange::Stop)
+            .expect("the track");
         state.queue.requeue_front(displaced);
         assert_eq!(pending_titles(&state), ["playing", "next"]);
     }
@@ -1762,7 +1955,9 @@ mod tests {
             paused: false,
             abort,
         });
-        let cancelled = state.clear_playback().expect("the preparing track");
+        let cancelled = state
+            .clear_playback(PlaybackChange::Stop)
+            .expect("the preparing track");
         assert_eq!(cancelled.title, "One");
         let joined = task.await;
         assert!(
@@ -1941,7 +2136,7 @@ mod tests {
 
         // A room change drops the paused track (and its file) into the queue.
         state.playback = paused(&mut state, "playing", 12_000);
-        state.suspend_playback();
+        state.suspend_playback(PlaybackChange::Move);
         assert!(state.playback.is_idle());
         assert_eq!(pending_titles(&state), ["playing", "next"]);
     }
@@ -2202,5 +2397,120 @@ mod tests {
         );
         // No now-playing message at all: nothing to control.
         assert_eq!(control_action_for(None, message, channel, &skip), None);
+    }
+
+    #[test]
+    fn the_playback_state_names_are_stable() {
+        // The state-change log is keyed on these names: a rename would change
+        // what the log reports, so they are pinned here.
+        let mut state = GuildState::default();
+        assert_eq!(state.playback.state_name(), "Idle");
+        state.playback = preparing(&mut state, "a");
+        assert_eq!(state.playback.state_name(), "Preparing");
+        state.playback = playing(&mut state, "a", 0);
+        assert_eq!(state.playback.state_name(), "Playing");
+        state.playback = paused(&mut state, "a", 1_000);
+        assert_eq!(state.playback.state_name(), "Paused");
+    }
+
+    #[test]
+    fn every_playback_change_has_a_short_reason_word() {
+        // The reason is logged verbatim, so each one must be a non-empty,
+        // lowercase snake_case word (no spaces, no placeholders).
+        for change in [
+            PlaybackChange::Play,
+            PlaybackChange::Prepared,
+            PlaybackChange::TrackFinished,
+            PlaybackChange::Skip,
+            PlaybackChange::Stop,
+            PlaybackChange::Pause,
+            PlaybackChange::Resume,
+            PlaybackChange::Restart,
+            PlaybackChange::Prev,
+            PlaybackChange::SourceClosed,
+            PlaybackChange::RoomDisconnected,
+            PlaybackChange::Move,
+            PlaybackChange::Disconnected,
+            PlaybackChange::DecodeFailed,
+            PlaybackChange::PrepareFailed,
+            PlaybackChange::Leave,
+            PlaybackChange::Interrupted,
+        ] {
+            let word = change.as_str();
+            assert!(!word.is_empty());
+            assert!(
+                word.chars().all(|c| c.is_ascii_lowercase() || c == '_'),
+                "{word} is not snake_case"
+            );
+        }
+    }
+
+    #[test]
+    fn set_playback_installs_the_new_state() {
+        let mut state = GuildState::default();
+        let preparing_playback = preparing(&mut state, "a");
+        state.set_playback(preparing_playback, PlaybackChange::Play);
+        assert!(state.is_preparing());
+        // A transition to idle logs the outgoing track even though the slot is
+        // empty afterwards.
+        let cleared = state.clear_playback(PlaybackChange::Skip);
+        assert_eq!(cleared.map(|track| track.title), Some("a".to_string()));
+        assert!(state.playback.is_idle());
+    }
+
+    #[test]
+    fn a_player_repost_forgets_the_old_card_and_moves_to_the_new_channel() {
+        // A live session with a track playing and a card already posted in the
+        // channel playback was started in.
+        let old = Id::new(42);
+        let new = Id::new(77);
+        let mut state = GuildState {
+            notify_channel: Some(old),
+            now_playing_message: Some(NowPlayingMessage {
+                channel_id: old,
+                message_id: Id::new(7),
+            }),
+            now_playing_rendered: NowPlayingShown::Idle,
+            ..GuildState::default()
+        };
+        let playing_playback = playing(&mut state, "a", 0);
+        state.playback = playing_playback;
+
+        // `!player` in the new channel: the old card is handed back to be
+        // deleted, the slot is cleared, and the next sync posts in `new`.
+        let previous = state
+            .begin_player_repost(new)
+            .expect("a live session with a track has a player to repost");
+        assert_eq!(
+            previous.map(|message| (message.channel_id, message.message_id)),
+            Some((old, Id::new(7))),
+            "the old card is returned so the caller can delete it"
+        );
+        assert_eq!(state.notify_channel, Some(new));
+        assert!(state.now_playing_message.is_none());
+        // The rendered state is reset, so sync_now_playing posts a fresh card
+        // instead of treating the view as already rendered.
+        assert_eq!(state.now_playing_rendered, NowPlayingShown::Nothing);
+        // `wanted_now_playing` also needs a live session (unbuildable here),
+        // so the card's content is checked through the view builder: the fresh
+        // card shows the playing track, not the idle card.
+        assert!(
+            state.now_playing_view().is_some(),
+            "the track view is what the fresh card should show"
+        );
+        // Playback itself is untouched: the track is still playing.
+        assert!(matches!(state.playback, Playback::Playing(_)));
+    }
+
+    #[test]
+    fn a_player_repost_with_nothing_playing_does_nothing() {
+        // No track: the command answers "Nothing is playing." instead of
+        // posting an idle card.
+        let mut state = GuildState {
+            notify_channel: Some(Id::new(42)),
+            ..GuildState::default()
+        };
+        assert!(state.begin_player_repost(Id::new(77)).is_none());
+        assert_eq!(state.notify_channel, Some(Id::new(42)));
     }
 }

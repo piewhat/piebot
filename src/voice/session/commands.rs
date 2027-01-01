@@ -274,6 +274,16 @@ pub(super) enum GuildCommand {
         /// Where to send the reply.
         reply: oneshot::Sender<String>,
     },
+    /// `!player`: repost the now-playing message (and its controls) in
+    /// `channel_id`, deleting the previous card. Playback is untouched.
+    Player {
+        /// The channel the command was run in: where the fresh card is posted.
+        channel_id: Id<ChannelMarker>,
+        /// The configured command prefix, interpolated into user-facing hints.
+        prefix: String,
+        /// Where to send the reply.
+        reply: oneshot::Sender<String>,
+    },
     /// `!volume [n]`: show or change the guild's playback volume.
     Volume {
         /// The requested change (or a show).

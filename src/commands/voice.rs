@@ -541,6 +541,27 @@ pub async fn handle_prev(
     send_playback_reply(ctx, fluxer, message, guild_id, reply).await
 }
 
+/// Handles `!player`: posts a fresh now-playing message (with its reaction
+/// controls) in the channel the command was run in and deletes the previous
+/// card, so the controls are back within reach after the card scrolled up.
+/// Playback is untouched: the same track keeps playing.
+pub async fn handle_player(
+    ctx: &BotContext,
+    fluxer: &Context,
+    message: &CachedMessage,
+    guild_id: Id<GuildMarker>,
+) -> Result<()> {
+    if refused_by_presence_gate(ctx, fluxer, message, guild_id, "player").await? {
+        return Ok(());
+    }
+    let reply = ctx
+        .services
+        .voice
+        .repost_player(guild_id, message.channel_id, &ctx.config.prefix)
+        .await;
+    send_playback_reply(ctx, fluxer, message, guild_id, reply).await
+}
+
 /// Handles `!volume [0-200]`.
 pub async fn handle_volume(
     ctx: &BotContext,

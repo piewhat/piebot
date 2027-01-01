@@ -111,6 +111,7 @@ impl VoiceSessionManager {
                     livekit: self.livekit.clone(),
                     tx: tx.clone(),
                     state: GuildState {
+                        guild: Some(guild_id),
                         media_cache: self.ytdlp.cache().clone(),
                         ..GuildState::default()
                     },
@@ -443,6 +444,34 @@ impl VoiceSessionManager {
         let prefix = prefix.to_string();
         self.request(guild_id, move |reply| GuildCommand::Prev { prefix, reply })
             .await
+    }
+
+    /// Asks the guild's actor to repost its now-playing message (and reaction
+    /// controls) in `channel_id` (`!player`), deleting the previous card.
+    /// Returns the actor's one-line reply; a guild with no voice actor has
+    /// nothing playing, so it answers without spawning one.
+    pub async fn repost_player(
+        &self,
+        guild_id: Id<GuildMarker>,
+        channel_id: Id<ChannelMarker>,
+        prefix: &str,
+    ) -> String {
+        let prefix = prefix.to_string();
+        let Some(tx) = self.existing_sender(guild_id) else {
+            return "Nothing is playing.".to_string();
+        };
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if tx
+            .send(GuildCommand::Player {
+                channel_id,
+                prefix,
+                reply: reply_tx,
+            })
+            .is_err()
+        {
+            return "The voice supervisor is not running.".to_string();
+        }
+        await_reply(reply_rx).await
     }
 
     /// Asks the supervisor to show or set the playback volume in `guild_id`.

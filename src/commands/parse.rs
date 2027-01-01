@@ -48,6 +48,9 @@ pub enum Command {
     Restart,
     /// `!prev`
     Prev,
+    /// `!player` (aliases `!controls`, `!card`): (re)post the player controls
+    /// message in this channel.
+    Player,
     /// `!volume [0-200]`
     Volume(VolumeArgs),
     /// `!playlist save|play|list|show|delete ...` (alias `!pl`)
@@ -454,6 +457,18 @@ pub const COMMANDS: &[CommandInfo] = &[
                   in the bot's voice channel to use this command.",
     },
     CommandInfo {
+        name: "player",
+        aliases: &["controls", "card"],
+        category: Category::Music,
+        description: "Post a fresh player controls message.",
+        usage: "{prefix}player",
+        details: "Posts a new now-playing message with the reaction controls in this channel and \
+                  deletes the previous one, so the controls are back within reach after the card \
+                  scrolled away. Nothing is interrupted: the track keeps playing. With nothing \
+                  playing there is no card to show and the command says so. You must be in the \
+                  bot's voice channel to use this command.",
+    },
+    CommandInfo {
         name: "volume",
         aliases: &["vol"],
         category: Category::Music,
@@ -670,6 +685,7 @@ pub fn parse(input: &str) -> Command {
         "resume" => Command::Resume,
         "restart" => Command::Restart,
         "prev" => Command::Prev,
+        "player" => Command::Player,
         "volume" => Command::Volume(parse_volume_args(args)),
         "playlist" => Command::Playlist(parse_playlist_args(args)),
         "help" => Command::Help(args.next().map(str::to_string)),
@@ -1241,6 +1257,7 @@ mod tests {
         assert_eq!(parse("resume"), Command::Resume);
         assert_eq!(parse("restart"), Command::Restart);
         assert_eq!(parse("prev"), Command::Prev);
+        assert_eq!(parse("player"), Command::Player);
         // Trailing junk is ignored (no arguments).
         assert_eq!(parse("pause now"), Command::Pause);
         assert_eq!(parse("prev 2"), Command::Prev);
@@ -1363,6 +1380,8 @@ mod tests {
         assert_eq!(parse("replay"), Command::Restart);
         assert_eq!(parse("previous"), Command::Prev);
         assert_eq!(parse("back"), Command::Prev);
+        assert_eq!(parse("controls"), Command::Player);
+        assert_eq!(parse("card"), Command::Player);
     }
 
     #[test]
@@ -1537,6 +1556,7 @@ mod tests {
         assert!(names.contains(&"resume"));
         assert!(names.contains(&"restart"));
         assert!(names.contains(&"prev"));
+        assert!(names.contains(&"player"));
         assert!(names.contains(&"volume"));
         assert!(names.contains(&"playlist"));
         assert!(names.contains(&"help"));
@@ -1562,6 +1582,8 @@ mod tests {
             "replay",
             "previous",
             "back",
+            "controls",
+            "card",
             "pl",
         ];
         for alias in aliases {

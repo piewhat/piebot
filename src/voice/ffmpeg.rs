@@ -139,6 +139,11 @@ impl PlaybackProgress {
 pub(crate) struct PlaybackControl {
     progress: PlaybackProgress,
     paused: AtomicBool,
+    /// How many 20 ms audio frames this pump has published. Unlike the
+    /// position (`progress`), which a seek/restart also moves, this counter
+    /// only advances when a real decoded frame reaches LiveKit, so the stall
+    /// watchdog ([`StallWatch`]) can tell "still decoding" from "stuck".
+    frames_published: AtomicU64,
     /// The effective gain in percent: the guild's `!volume` setting, or
     /// [`BLAST_VOLUME_PERCENT`] while a 💥 reaction is active. Wider than the
     /// command's `u8` percent so the easter egg can exceed [`MAX_VOLUME_PERCENT`].
@@ -153,8 +158,16 @@ impl PlaybackControl {
                 position_ms: AtomicU64::new(offset_ms),
             },
             paused: AtomicBool::new(false),
+            frames_published: AtomicU64::new(0),
             volume_percent: AtomicU16::new(volume_percent.min(BLAST_VOLUME_PERCENT)),
         })
+    }
+
+    /// How many 20 ms frames this pump has published to LiveKit so far. The
+    /// stall watchdog compares it between ticks: it only moves when a decoded
+    /// frame actually reached the source.
+    pub(crate) fn frames_published(&self) -> u64 {
+        self.frames_published.load(Ordering::Relaxed)
     }
 
     /// How far into the track playback has reached, in milliseconds.
@@ -187,6 +200,7 @@ impl PlaybackControl {
     /// Records one published 20 ms frame, advancing the position.
     fn record_frame(&self) {
         self.progress.record_frame();
+        self.frames_published.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Moves the position back to 0 (the decoder will be restarted from the
@@ -206,6 +220,67 @@ const READ_BUFFER_BYTES: usize = FRAME_BYTES * 4;
 /// How long the decoder may produce no output before it is treated as stalled.
 /// A paused pump does not read at all and is exempt from this bound.
 const READ_INACTIVITY_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a playing track may publish no frames before the stall watchdog
+/// warns about it. Well below [`READ_INACTIVITY_TIMEOUT`], which is where the
+/// pump finally gives up: the warning is the diagnostic that explains a
+/// playback that went quiet.
+pub(crate) const STALL_WARN_AFTER: Duration = Duration::from_secs(5);
+
+/// What the stall watchdog decided at one tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StallEvent {
+    /// Frames are still being published, the pump is paused, or a stall was
+    /// already reported and has not ended yet.
+    None,
+    /// A stall just started: no frame has been published for this long.
+    Warn { silent_for: Duration },
+}
+
+/// The pure timing logic of the no-frames watchdog: the pump reports how many
+/// frames it has published and whether it is paused, once per tick, and this
+/// decides whether to warn.
+///
+/// A stall is reported **once**, when the frame count has not moved for
+/// [`STALL_WARN_AFTER`]; the stall ends (and a later one can be reported
+/// again) as soon as a frame is published. A paused pump is exempt: while
+/// paused no frames are expected, and the clock is reset so the paused
+/// interval is never counted as a stall.
+#[derive(Debug, Default)]
+pub(crate) struct StallWatch {
+    /// The frame count at the last tick, if any tick happened yet.
+    last_frames: Option<u64>,
+    /// How long the frame count has been unchanged (since the last frame, or
+    /// since the last tick that observed a change).
+    silent_for: Duration,
+    /// Whether the current stall has already been reported.
+    warned: bool,
+}
+
+impl StallWatch {
+    /// Observes one tick. `frames` is the pump's published-frame count,
+    /// `paused` its pause flag, and `elapsed` the time since the previous tick
+    /// (zero for the baseline tick).
+    pub(crate) fn tick(&mut self, frames: u64, paused: bool, elapsed: Duration) -> StallEvent {
+        let changed = match self.last_frames {
+            None => true, // the first tick only establishes the baseline
+            Some(previous) => previous != frames,
+        };
+        self.last_frames = Some(frames);
+        if paused || changed {
+            self.silent_for = Duration::ZERO;
+            self.warned = false;
+            return StallEvent::None;
+        }
+        self.silent_for += elapsed;
+        if self.silent_for >= STALL_WARN_AFTER && !self.warned {
+            self.warned = true;
+            return StallEvent::Warn {
+                silent_for: self.silent_for,
+            };
+        }
+        StallEvent::None
+    }
+}
 /// How long FFmpeg gets to exit after it closed its stdout. Without this bound
 /// a decoder that never exits keeps the pump alive forever after stdout EOF,
 /// so the track never reports finished and the queue freezes.
@@ -938,10 +1013,10 @@ mod tests {
     use super::{
         BLAST_VOLUME_PERCENT, DEFAULT_VOLUME_PERCENT, FRAME_BYTES, FRAME_MS, FRAME_SAMPLES,
         MAX_VOLUME_PERCENT, NUM_CHANNELS, PlaybackControl, PlaybackProgress, PlaybackSpec,
-        SAMPLE_RATE, STDERR_TAIL_BYTES, ffmpeg_args, ffmpeg_stream_args, push_tail, scale_sample,
-        scale_samples, with_stderr_tail,
+        SAMPLE_RATE, STALL_WARN_AFTER, STDERR_TAIL_BYTES, StallEvent, StallWatch, ffmpeg_args,
+        ffmpeg_stream_args, push_tail, scale_sample, scale_samples, with_stderr_tail,
     };
-    use std::{collections::VecDeque, path::Path};
+    use std::{collections::VecDeque, path::Path, time::Duration};
 
     #[test]
     fn frame_size_is_twenty_ms_of_stereo_s16le() {
@@ -1147,5 +1222,87 @@ mod tests {
         let seek = args.iter().position(|a| a == "-ss").expect("seek");
         assert!(seek > input, "the stream seek must be output-side");
         assert_eq!(args.get(seek + 1).map(String::as_str), Some("83.045"));
+    }
+
+    #[test]
+    fn the_stall_watch_warns_once_when_no_frames_are_published() {
+        let mut watch = StallWatch::default();
+        let tick = Duration::from_secs(1);
+        // A publishing pump never warns: every tick sees a new frame count.
+        for frame in 0..20 {
+            assert_eq!(watch.tick(frame, false, tick), StallEvent::None);
+        }
+        // The pump stalls at frame 19: nothing published for 4 ticks.
+        for _ in 0..4 {
+            assert_eq!(watch.tick(19, false, tick), StallEvent::None);
+        }
+        // The fifth silent tick crosses STALL_WARN_AFTER and warns once.
+        assert_eq!(
+            watch.tick(19, false, tick),
+            StallEvent::Warn {
+                silent_for: STALL_WARN_AFTER
+            }
+        );
+        // Further silent ticks do not repeat the warning for the same stall.
+        for _ in 0..10 {
+            assert_eq!(watch.tick(19, false, tick), StallEvent::None);
+        }
+        // Frames resume, then a *second* stall warns again.
+        assert_eq!(watch.tick(20, false, tick), StallEvent::None);
+        for _ in 0..4 {
+            assert_eq!(watch.tick(20, false, tick), StallEvent::None);
+        }
+        assert!(matches!(
+            watch.tick(20, false, tick),
+            StallEvent::Warn { .. }
+        ));
+    }
+
+    #[test]
+    fn the_stall_watch_is_silent_while_paused() {
+        let mut watch = StallWatch::default();
+        let tick = Duration::from_secs(1);
+        assert_eq!(watch.tick(7, false, tick), StallEvent::None);
+        // Paused for far longer than the threshold: no frames are expected.
+        for _ in 0..30 {
+            assert_eq!(watch.tick(7, true, tick), StallEvent::None);
+        }
+        // Resuming restarts the clock: the paused interval is not a stall, so
+        // the warning still needs the full STALL_WARN_AFTER of silence after it.
+        for _ in 0..4 {
+            assert_eq!(watch.tick(7, false, tick), StallEvent::None);
+        }
+        assert!(matches!(
+            watch.tick(7, false, tick),
+            StallEvent::Warn { .. }
+        ));
+    }
+
+    #[test]
+    fn the_stall_watch_needs_a_full_silent_window() {
+        // The baseline tick never warns, however long the gap was.
+        let mut watch = StallWatch::default();
+        assert_eq!(
+            watch.tick(0, false, Duration::from_secs(60)),
+            StallEvent::None
+        );
+        // A single silent tick shorter than the threshold does not warn either.
+        assert_eq!(
+            watch.tick(0, false, Duration::from_secs(1)),
+            StallEvent::None
+        );
+    }
+
+    #[test]
+    fn published_frames_count_only_captured_frames() {
+        let control = PlaybackControl::new(0, 100);
+        assert_eq!(control.frames_published(), 0);
+        control.record_frame();
+        control.record_frame();
+        assert_eq!(control.frames_published(), 2);
+        // A seek moves the position without pretending a frame was published.
+        control.seek(30_000);
+        assert_eq!(control.frames_published(), 2);
+        assert_eq!(control.position_ms(), 30_000);
     }
 }

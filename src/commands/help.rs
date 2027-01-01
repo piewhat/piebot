@@ -103,6 +103,8 @@ mod tests {
         assert_eq!(find_command("p").map(|c| c.name), Some("play"));
         assert_eq!(find_command("NEXT").map(|c| c.name), Some("skip"));
         assert_eq!(find_command("np").map(|c| c.name), Some("queue"));
+        assert_eq!(find_command("player").map(|c| c.name), Some("player"));
+        assert_eq!(find_command("Controls").map(|c| c.name), Some("player"));
         assert_eq!(find_command("dc").map(|c| c.name), Some("leave"));
         assert_eq!(find_command("h").map(|c| c.name), Some("help"));
     }

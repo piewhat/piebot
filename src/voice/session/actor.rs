@@ -40,9 +40,10 @@ use super::reply::{
 };
 use super::state::{
     ActiveTrack, BotVoiceState, GuildState, GuildVolume, Lookup, LookupTracks,
-    MAX_CONSECUTIVE_START_FAILURES, NowPlayingShown, Playback, Preparing, PumpReport,
-    SourceClosedAction, SourceRecovery, blast_ends, bot_voice_state_action, control_action_for,
-    note_channel_for, same_voice_channel, source_closed_action, unprompted_move_target,
+    MAX_CONSECUTIVE_START_FAILURES, NowPlayingShown, Playback, PlaybackChange, Preparing,
+    PumpReport, SourceClosedAction, SourceRecovery, blast_ends, bot_voice_state_action,
+    control_action_for, note_channel_for, same_voice_channel, source_closed_action,
+    unprompted_move_target,
 };
 use crate::voice::{
     ffmpeg::{BLAST_VOLUME_PERCENT, PlaybackControl, PlaybackSpec},
@@ -148,6 +149,16 @@ impl GuildActor {
                 GuildCommand::Prev { prefix, reply } => {
                     self.remember_prefix(&prefix);
                     let outcome = self.handle_prev(&prefix);
+                    let _ = reply.send(outcome);
+                    self.sync_now_playing().await;
+                }
+                GuildCommand::Player {
+                    channel_id,
+                    prefix,
+                    reply,
+                } => {
+                    self.remember_prefix(&prefix);
+                    let outcome = self.handle_player(channel_id, &prefix).await;
                     let _ = reply.send(outcome);
                     self.sync_now_playing().await;
                 }
@@ -856,7 +867,7 @@ impl GuildActor {
                     });
                     move_resume = true;
                 }
-                let suspended = self.state.suspend_playback();
+                let suspended = self.state.suspend_playback(PlaybackChange::Move);
 
                 // The session is live but nothing is queued: publish silence
                 // until `!play` replaces it with music.
@@ -953,7 +964,7 @@ impl GuildActor {
                 // start retries it (the success arm and the room-disconnect
                 // path do the same), instead of leaving it "playing" with
                 // nowhere to go and `!skip`/`!stop` reporting "not connected".
-                self.state.suspend_playback();
+                self.state.suspend_playback(PlaybackChange::Disconnected);
                 // Fixed user-facing text: the error's frames name the resolved
                 // LiveKit endpoint, which is an operator detail (logged above)
                 // and not something a guild channel should see.
@@ -1328,7 +1339,7 @@ impl GuildActor {
         // Abort the prepare or the pump and drop the temp file, and bump the
         // generation so a notification already queued behind this `!skip` is
         // discarded.
-        self.state.clear_playback();
+        self.state.clear_playback(PlaybackChange::Skip);
         // A user-initiated skip earns a fresh `SourceClosed` recovery bound.
         self.state.reset_source_recovery();
         if let Some(session) = self.state.session.as_mut() {
@@ -1376,7 +1387,7 @@ impl GuildActor {
         }
 
         let mut dropped = self.state.queue.clear();
-        if self.state.clear_playback().is_some() {
+        if self.state.clear_playback(PlaybackChange::Stop).is_some() {
             dropped += 1;
         }
         // A user-initiated stop clears the recovery bound along with the queue.
@@ -1449,6 +1460,8 @@ impl GuildActor {
         let previous = std::mem::replace(&mut self.state.playback, Playback::Idle);
         match previous {
             Playback::Paused(active) => {
+                // Not a transition: already paused, so the state goes back
+                // without a log line.
                 self.state.playback = Playback::Paused(active);
                 "Playback is already paused.".to_string()
             }
@@ -1463,7 +1476,11 @@ impl GuildActor {
                 active.control.set_paused(true);
                 let position_ms = active.control.position_ms();
                 let title = active.track.title.clone();
-                self.state.playback = Playback::Paused(active);
+                self.state.set_playback_from(
+                    "Playing",
+                    Playback::Paused(active),
+                    PlaybackChange::Pause,
+                );
                 format!(
                     "Paused **{}** at `{}` ({}% volume). Use `{prefix}resume` to continue.",
                     escape_markdown(&title),
@@ -1487,7 +1504,11 @@ impl GuildActor {
                 active.control.set_paused(false);
                 let position_ms = active.control.position_ms();
                 let title = active.track.title.clone();
-                self.state.playback = Playback::Playing(active);
+                self.state.set_playback_from(
+                    "Paused",
+                    Playback::Playing(active),
+                    PlaybackChange::Resume,
+                );
                 format!(
                     "Resuming **{}** from `{}` ({}% volume).",
                     escape_markdown(&title),
@@ -1507,6 +1528,43 @@ impl GuildActor {
                 format!("Nothing is paused. Start something with `{prefix}play <query>`.")
             }
         }
+    }
+
+    /// Handles `!player`: posts a fresh now-playing card (with its reaction
+    /// controls) in `channel_id` - the channel the command was run in - and
+    /// deletes the previous card so the guild is left with exactly one. The
+    /// track is not touched: it keeps playing and the new card shows it
+    /// (paused, loading, or playing) exactly as the old one did.
+    ///
+    /// The delete-and-repost is the same pair the move/blast handling relies
+    /// on: [`Self::delete_now_playing_message`] forgets the old card (ending a
+    /// 💥 burst with it, since the reactions live on that card) and resets the
+    /// rendered state, so the caller's `sync_now_playing` posts a new card
+    /// instead of editing the old one.
+    async fn handle_player(&mut self, channel_id: Id<ChannelMarker>, prefix: &str) -> String {
+        if !self.state.is_live() {
+            return "Not connected to voice in this server.".to_string();
+        }
+        let Some(previous) = self.state.begin_player_repost(channel_id) else {
+            return format!("Nothing is playing. Start something with `{prefix}play <query>`.");
+        };
+        // Delete the old card so the channel is left with exactly one player;
+        // a failure is only logged (the message may already be gone).
+        if let Some(previous) = previous
+            && let Some(ctx) = self.ctx()
+        {
+            let _ = tokio::time::timeout(
+                NOTE_TIMEOUT,
+                now_playing::delete_now_playing(&ctx, previous),
+            )
+            .await;
+        }
+        debug!(
+            guild = %self.guild_id,
+            channel = %channel_id,
+            "Reposting the now-playing controls message"
+        );
+        format!("Posted the player controls in <#{channel_id}>.")
     }
 
     /// Handles the shuffle control: shuffles the pending queue in place.
@@ -1543,6 +1601,7 @@ impl GuildActor {
         }
         // A user-initiated restart earns a fresh `SourceClosed` recovery bound.
         self.state.reset_source_recovery();
+        let from = self.state.playback.state_name();
         let previous = std::mem::replace(&mut self.state.playback, Playback::Idle);
         let was_paused = matches!(previous, Playback::Paused(_));
         match previous {
@@ -1555,7 +1614,11 @@ impl GuildActor {
                 preparing.abort.abort();
                 self.state.next_generation();
                 let track = preparing.track;
-                self.launch_prepare(track.clone(), self.state.current_spec(0));
+                self.launch_prepare(
+                    track.clone(),
+                    self.state.current_spec(0),
+                    PlaybackChange::Restart,
+                );
                 format!(
                     "Restarting {} from the beginning.",
                     track_byline(&track.title, &track.author)
@@ -1570,7 +1633,11 @@ impl GuildActor {
                     let track = active.track.clone();
                     active.pump.abort();
                     drop(active);
-                    self.launch_prepare(track.clone(), self.state.current_spec(0));
+                    self.launch_prepare(
+                        track.clone(),
+                        self.state.current_spec(0),
+                        PlaybackChange::Restart,
+                    );
                     return format!(
                         "Restarting {} from the beginning.",
                         track_byline(&track.title, &track.author)
@@ -1603,12 +1670,16 @@ impl GuildActor {
                     self.tx.clone(),
                 );
                 let track = active.track.clone();
-                self.state.playback = Playback::Playing(ActiveTrack {
-                    generation,
-                    pump,
-                    retried: false,
-                    ..active
-                });
+                self.state.set_playback_from(
+                    from,
+                    Playback::Playing(ActiveTrack {
+                        generation,
+                        pump,
+                        retried: false,
+                        ..active
+                    }),
+                    PlaybackChange::Restart,
+                );
                 format!(
                     "Restarting {} from the beginning.",
                     track_byline(&track.title, &track.author)
@@ -1632,11 +1703,11 @@ impl GuildActor {
         };
         // Abort the in-flight prepare or pump and drop its temp file, then keep
         // the interrupted track behind the replayed one.
-        self.state.displace_playback();
+        self.state.displace_playback(PlaybackChange::Prev);
         // A user-initiated replay earns a fresh `SourceClosed` recovery bound.
         self.state.reset_source_recovery();
         let spec = self.state.current_spec(0);
-        self.launch_prepare(previous.clone(), spec);
+        self.launch_prepare(previous.clone(), spec, PlaybackChange::Prev);
         format!(
             "Replaying: {} (`{}`).",
             track_byline(&previous.title, &previous.author),
@@ -1762,7 +1833,7 @@ impl GuildActor {
         // start begins at 0:00.
         let resume = self.state.take_recovery_resume_for(&track.identity());
         let spec = self.state.current_spec(resume.offset_ms);
-        self.launch_prepare(track.clone(), spec);
+        self.launch_prepare(track.clone(), spec, PlaybackChange::Play);
         self.state.mark_preparing_paused(resume.paused);
         Some(track)
     }
@@ -1778,15 +1849,20 @@ impl GuildActor {
     /// position for a retry whose media file disappeared). The guild's volume
     /// is not part of the spec: it is applied to the decoded samples at publish
     /// time, so a volume change never re-prepares a track.
-    fn launch_prepare(&mut self, track: QueuedTrack, spec: PlaybackSpec) {
-        self.launch_prepare_inner(track, spec, false);
+    fn launch_prepare(&mut self, track: QueuedTrack, spec: PlaybackSpec, reason: PlaybackChange) {
+        self.launch_prepare_inner(track, spec, false, reason);
     }
 
     /// Re-prepares a track whose chunked stream was interrupted: the fresh
     /// `ActiveTrack` is marked retried, so a second interruption advances the
     /// queue instead of looping.
-    fn launch_prepare_retry(&mut self, track: QueuedTrack, spec: PlaybackSpec) {
-        self.launch_prepare_inner(track, spec, true);
+    fn launch_prepare_retry(
+        &mut self,
+        track: QueuedTrack,
+        spec: PlaybackSpec,
+        reason: PlaybackChange,
+    ) {
+        self.launch_prepare_inner(track, spec, true, reason);
     }
 
     /// The shared body of [`Self::launch_prepare`] and
@@ -1796,7 +1872,13 @@ impl GuildActor {
     /// This is where a Spotify track is matched to YouTube: the match runs in
     /// the spawned task (never on the actor), just before the download, so
     /// only the track actually being prepared searches.
-    fn launch_prepare_inner(&mut self, track: QueuedTrack, spec: PlaybackSpec, retried: bool) {
+    fn launch_prepare_inner(
+        &mut self,
+        track: QueuedTrack,
+        spec: PlaybackSpec,
+        retried: bool,
+        reason: PlaybackChange,
+    ) {
         if let Some(session) = self.state.session.as_mut() {
             session.pump.abort();
             session.source.clear_buffer();
@@ -1816,14 +1898,17 @@ impl GuildActor {
                 outcome,
             });
         });
-        self.state.playback = Playback::Preparing(Preparing {
-            generation,
-            track,
-            spec,
-            retried,
-            paused: false,
-            abort: handle.abort_handle(),
-        });
+        self.state.set_playback(
+            Playback::Preparing(Preparing {
+                generation,
+                track,
+                spec,
+                retried,
+                paused: false,
+                abort: handle.abort_handle(),
+            }),
+            reason,
+        );
     }
 
     /// Handles the result of a prepare task. A result whose generation is stale
@@ -1859,6 +1944,11 @@ impl GuildActor {
             debug!(
                 guild = %self.guild_id,
                 "Discarding a prepare result: the session is no longer live."
+            );
+            self.state.set_playback_from(
+                "Preparing",
+                Playback::Idle,
+                PlaybackChange::RoomDisconnected,
             );
             return;
         }
@@ -1923,7 +2013,7 @@ impl GuildActor {
                 // one started; the same track keeps its record so an automatic
                 // recovery cannot reset its own bound.
                 self.state.note_track_started(&track.identity());
-                self.state.playback = if was_paused {
+                let started = if was_paused {
                     Playback::Paused(ActiveTrack {
                         generation,
                         track: track.clone(),
@@ -1942,6 +2032,8 @@ impl GuildActor {
                         retried,
                     })
                 };
+                self.state
+                    .set_playback_from("Preparing", started, PlaybackChange::Prepared);
                 self.state.reset_start_failures();
                 info!(
                     guild = %self.guild_id,
@@ -1963,6 +2055,13 @@ impl GuildActor {
                 // track-level failure, so a systemic error never consumes the
                 // cap.
                 let message = failure.message();
+                // The prepare is gone and the slot is idle again: log the
+                // transition before a possible next track is launched.
+                self.state.set_playback_from(
+                    "Preparing",
+                    Playback::Idle,
+                    PlaybackChange::PrepareFailed,
+                );
                 let may_try_next = !failure.is_systemic() && self.state.record_start_failure();
                 match failure_disposition(&failure, may_try_next) {
                     FailureDisposition::Requeue => {
@@ -2049,11 +2148,11 @@ impl GuildActor {
                         path = %path.display(),
                         "FFmpeg failed on a cached media file; invalidating it and re-downloading once"
                     );
-                    let track = self.state.clear_playback();
+                    let track = self.state.clear_playback(PlaybackChange::DecodeFailed);
                     self.state.cache_retry_used = true;
                     if let Some(track) = track {
                         let spec = self.state.current_spec(0);
-                        self.launch_prepare(track, spec);
+                        self.launch_prepare(track, spec, PlaybackChange::DecodeFailed);
                     } else {
                         self.play_idle_silence();
                     }
@@ -2107,7 +2206,7 @@ impl GuildActor {
         // Put the interrupted track back at the front of the queue (once),
         // dropping its temp file: the new session's start re-prepares it. The
         // position was captured above, before the control is dropped.
-        self.state.suspend_playback();
+        self.state.suspend_playback(PlaybackChange::SourceClosed);
         match action {
             SourceClosedAction::Recover(channel_id) => {
                 warn!(
@@ -2243,7 +2342,7 @@ impl GuildActor {
             session.source.clear_buffer();
         }
         let Some(source) = self.state.session.as_ref().map(|s| s.source.clone()) else {
-            self.state.clear_playback();
+            self.state.clear_playback(PlaybackChange::Disconnected);
             return;
         };
         if is_stream {
@@ -2253,18 +2352,18 @@ impl GuildActor {
             // from byte 0 decoded with an output-side `-ss <position>`). The
             // retried flag is carried into the new prepare so a second
             // interruption advances the queue.
-            self.state.clear_playback();
+            self.state.clear_playback(PlaybackChange::Interrupted);
             let spec = self.state.current_spec(offset_ms);
-            self.launch_prepare_retry(track, spec);
+            self.launch_prepare_retry(track, spec, PlaybackChange::Interrupted);
             return;
         }
         if !media_path.exists() {
             // The temp file is gone (e.g. swept): fetch the media again from
             // the current position. The old track is dropped (its file is
             // already gone) and the prepare re-creates it.
-            self.state.clear_playback();
+            self.state.clear_playback(PlaybackChange::Interrupted);
             let spec = self.state.current_spec(offset_ms);
-            self.launch_prepare(track, spec);
+            self.launch_prepare(track, spec, PlaybackChange::Interrupted);
             return;
         }
         // Re-decode the same file from the current position.
@@ -2339,7 +2438,8 @@ impl GuildActor {
         });
         // A track that was playing or being prepared belongs to the dead room:
         // put it back at the front of the queue so the next start retries it.
-        self.state.suspend_playback();
+        self.state
+            .suspend_playback(PlaybackChange::RoomDisconnected);
         // A `SourceClosed` recovery bound belongs to the session that died
         // with the room; the caller's note is this path's own report.
         self.state.reset_source_recovery();

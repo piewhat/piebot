@@ -7,6 +7,7 @@
 //! actor replaces it (skip/stop/leave/restart).
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use fluxer_neptunium::model::id::{Id, marker::GuildMarker};
 use livekit::webrtc::{audio_frame::AudioFrame, audio_source::native::NativeAudioSource};
@@ -17,10 +18,66 @@ use tracing::warn;
 use super::commands::GuildCommand;
 use super::state::PumpReport;
 use crate::voice::{
-    ffmpeg::{self, NUM_CHANNELS, PlaybackControl, PlaybackSpec, PumpOutcome, SAMPLE_RATE},
+    ffmpeg::{
+        self, NUM_CHANNELS, PlaybackControl, PlaybackSpec, PumpOutcome, SAMPLE_RATE, StallEvent,
+        StallWatch,
+    },
     queue::QueuedTrack,
     ytdlp::ChunkedStream,
 };
+
+/// How often the stall watchdog samples a playing track's published-frame
+/// count. A fifth of [`STALL_WARN_AFTER`], so the warning lands within a
+/// second of the threshold instead of up to a whole tick late.
+const STALL_WATCHDOG_TICK: Duration = Duration::from_secs(1);
+
+/// Watches a decoding track for a stall and logs it: while the pump publishes
+/// no frames for [`STALL_WARN_AFTER`] seconds (and is not paused), one `warn!`
+/// names the guild and the track, so a playback that simply went quiet is
+/// diagnosable instead of only showing up as a 60-second read timeout.
+///
+/// The timing rule itself is the pure [`StallWatch`]; this only drives it. The
+/// task is aborted when the pump returns or is cancelled: dropping the guard
+/// ends the watchdog with the pump it was watching.
+struct StallWatchdog {
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for StallWatchdog {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
+impl StallWatchdog {
+    /// Starts watching `control` for the track `track` in `guild_id`.
+    fn spawn(guild_id: Id<GuildMarker>, track: QueuedTrack, control: Arc<PlaybackControl>) -> Self {
+        let handle = tokio::spawn(async move {
+            let mut watch = StallWatch::default();
+            let mut interval = tokio::time::interval(STALL_WATCHDOG_TICK);
+            // The first tick of a tokio interval fires immediately: skip it so
+            // the baseline is established after one real tick.
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                if let StallEvent::Warn { silent_for } = watch.tick(
+                    control.frames_published(),
+                    control.is_paused(),
+                    STALL_WATCHDOG_TICK,
+                ) {
+                    warn!(
+                        guild = %guild_id,
+                        track = %track.title,
+                        track_id = %track.identity(),
+                        seconds = silent_for.as_secs_f32(),
+                        "A playing track published no audio frames"
+                    );
+                }
+            }
+        });
+        Self { handle }
+    }
+}
 
 /// Captures silence frames while the session is idle. The same 20 ms frame
 /// cadence is paced by LiveKit's `capture_frame` implementation.
@@ -111,6 +168,7 @@ pub(super) async fn music_stream_pump(
         control,
         tx,
     } = args;
+    let _watchdog = StallWatchdog::spawn(guild_id, track.clone(), Arc::clone(&control));
     let report = match ffmpeg::pump_stream(stream, source, spec, control).await {
         Ok(PumpOutcome::TrackFinished) => PumpReport::Finished,
         Ok(PumpOutcome::SourceClosed) => PumpReport::SourceClosed,
@@ -215,6 +273,7 @@ pub(super) async fn music_pump(source: NativeAudioSource, args: MusicPump) {
         control,
         tx,
     } = args;
+    let _watchdog = StallWatchdog::spawn(guild_id, track.clone(), Arc::clone(&control));
     let report = match ffmpeg::pump_response(&media_path, source, spec, control).await {
         Ok(PumpOutcome::TrackFinished) => PumpReport::Finished,
         Ok(PumpOutcome::SourceClosed) => PumpReport::SourceClosed,

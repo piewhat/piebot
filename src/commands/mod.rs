@@ -294,6 +294,9 @@ impl Handler {
             parse::Command::Prev => {
                 voice::handle_prev(self.ctx.as_ref(), fluxer, message, guild_id).await
             }
+            parse::Command::Player => {
+                voice::handle_player(self.ctx.as_ref(), fluxer, message, guild_id).await
+            }
             parse::Command::Volume(args) => {
                 voice::handle_volume(self.ctx.as_ref(), fluxer, message, guild_id, args).await
             }
@@ -410,6 +413,7 @@ mod tests {
             "join",
             "skip",
             "queue",
+            "player",
             "playlist save x",
             "pl list",
         ] {
