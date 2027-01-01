@@ -51,10 +51,6 @@ reqwest = { version = "0.13", default-features = false, features = [
 ] }
 dashmap = "6.1.0"
 serde = { version = "1.0.228", features = ["derive"] }
-# SHA-256 for the content-addressed media cache (an object is named by the hash
-# of its bytes). Already in the dependency graph via sqlx-core and
-# livekit-token, so this resolves to the locked 0.10.9 with no new download.
-sha2 = "0.10"
 
 # Phase 2: LiveKit media transport for voice. Publishing takes PCM (i16,
 # interleaved) via NativeAudioSource; the SDK encodes Opus internally. Raw

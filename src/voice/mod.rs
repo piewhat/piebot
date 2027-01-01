@@ -21,16 +21,3 @@ pub mod ytdlp;
 pub use session::{
     ReactionOutcome, TrackPlayback, VoiceSessionManager, VolumeRequest, same_voice_channel,
 };
-
-/// The lowercase hex encoding of `bytes` (two characters per byte), used to
-/// name content-addressed media objects.
-#[must_use]
-pub(crate) fn hex(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-
-    let mut hex = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        let _ = write!(hex, "{byte:02x}");
-    }
-    hex
-}

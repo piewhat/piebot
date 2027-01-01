@@ -90,45 +90,20 @@ so the second play of any track is free whether or not it was ever saved to a
 playlist; the stored `saved_playlist_tracks.identifier` is the cache key, so no
 schema change was needed.
 
-The store is content-addressed, in the spirit of the Nix store:
+Each track is one file, `$MEDIA_CACHE_DIR/<video_id>.media`.
 
-```
-$MEDIA_CACHE_DIR/
-  dQw4w9WgXcQ.media  -> objects/9f86d0…   (symlink: one video id)
-  oBbXyz12345.media  -> objects/9f86d0…   (identical bytes ⇒ one object)
-  objects/
-    9f86d0…                                (immutable, named by its SHA-256)
-```
-
-- Each finished download becomes an immutable object named by the SHA-256 of
-  its bytes (`objects/<hex>`), and `<video_id>.media` is a symlink to it. Two
-  ids whose downloads are byte-identical (the same track reached through
-  different links, a re-encoded duplicate) share a single object, so the bytes
-  are stored once; the symlink targets are relative, so the whole directory can
-  be mounted at a different path without breaking the links.
 - `MEDIA_CACHE_DIR` sets the directory (default `<tmp>/piebot-cache`; the
   Docker image uses `/var/lib/piebot/media-cache`, declared as a `VOLUME`).
-  It is deliberately separate from the temp download directory
-  (`<tmp>/piebot-media`), so the per-track delete-on-drop and the startup
-  temp-file sweep never touch cached tracks.
+  Keep it separate from the temp download directory (`<tmp>/piebot-media`).
 - `MEDIA_CACHE_MAX_BYTES` (default 2 GiB) and `MEDIA_CACHE_MAX_AGE_DAYS`
-  (default 30) bound the store. Garbage collection runs at startup and after
-  each new cache insert: entries older than the age limit are unlinked, then
-  the least-recently-used (oldest link mtime) are unlinked until the live
-  objects fit the cap. An object is counted once however many ids share it,
-  and is deleted when its last link goes; an object no link points at is
-  collected too. Entries modified in the last 5 minutes are never evicted (a
-  prepare may be about to open one), and a pinned entry (the playing track)
-  keeps its object alive. Set either limit to `0` to disable it.
-- An entry is only visible once it is complete: the object appears by a
-  same-filesystem `rename` (a cross-filesystem download is copied to a staging
-  name in `objects/` first), and the symlink is swapped in by `rename` too. A
-  cached entry is never deleted when a track finishes or is skipped. A cache
-  entry left by an older version as a plain file is still a hit and is evicted
-  like any other; there is no migration step.
-- Saved playlists download nothing up front: `!playlist save` stores only the
-  URL, and the playlist's tracks are cached as they are played. The first play
-  of each track downloads (and caches) it, and every later play is a cache hit.
+  (default 30) bound it. At startup and after each insert, entries unused for
+  longer than the age limit are removed, then the least recently used until the
+  rest fit the cap. The playing track and entries used in the last 5 minutes
+  are never removed. Set either limit to `0` to disable it.
+- A download is moved into place with a `rename`, so an entry is either whole
+  or absent. An entry that fails to play is removed and downloaded again.
+- Files from the earlier `objects/` layout are removed by the first sweep, so
+  those tracks are downloaded again when next played.
 
 ### Quote clips
 
