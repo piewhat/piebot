@@ -204,6 +204,8 @@ pub(super) enum GuildCommand {
         /// The channel the gateway says the bot is in now; `None` when it was
         /// removed from voice.
         channel_id: Option<Id<ChannelMarker>>,
+        /// The connection the event is about.
+        connection_id: String,
     },
     /// `!play <query>`: resolve and queue, start if idle.
     Play(MusicRequest),

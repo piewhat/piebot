@@ -509,6 +509,8 @@ pub(super) fn bot_voice_state_action(
     joining: bool,
     session_channel: Option<Id<ChannelMarker>>,
     channel_id: Option<Id<ChannelMarker>>,
+    session_connection_id: Option<&str>,
+    event_connection_id: &str,
 ) -> BotVoiceState {
     // A join/move is already in flight: its grant will replace the session.
     if joining {
@@ -520,7 +522,11 @@ pub(super) fn bot_voice_state_action(
     }
     match channel_id {
         // Removed from voice by someone else.
-        None => BotVoiceState::Removed,
+        // Only the session's own connection going away is a removal: an old
+        // connection from a rejoin (or another instance of the bot) ending
+        // must not tear this session down.
+        None if session_connection_id == Some(event_connection_id) => BotVoiceState::Removed,
+        None => BotVoiceState::Ignore,
         // A mute/deafen update: the bot did not change channel.
         Some(target) if session_channel == Some(target) => BotVoiceState::Ignore,
         Some(target) => BotVoiceState::Moved(target),
@@ -651,6 +657,9 @@ pub(super) struct GuildState {
     /// [`Prefetch`]). Dropped when that track is no longer next or nothing is
     /// playing any more.
     pub(super) prefetch: Option<Prefetch>,
+    /// A prefetch that was still running when its track started: the prepare
+    /// generation now waiting on it, and the track's identity.
+    pub(super) adopted_prefetch: Option<(u64, String)>,
 }
 
 /// What a guild's now-playing message currently shows.
@@ -1004,6 +1013,11 @@ impl GuildState {
             return None;
         }
         let outcome = prefetch.outcome?;
+        // A failure may be minutes old (a network blip while the previous
+        // track played): prepare the track afresh rather than replay it.
+        if matches!(outcome, PreparedOutcome::Failed(_)) {
+            return None;
+        }
         // The prepared media may have been swept off disk while the previous
         // track played: a decode of a missing file would fail, so fall back to
         // the ordinary prepare (which fetches it again).
@@ -1018,6 +1032,28 @@ impl GuildState {
             return None;
         }
         Some(outcome)
+    }
+
+    /// Removes a still-running prefetch for `track_identity` from the slot
+    /// without cancelling it, handing its task to the caller.
+    pub(super) fn take_in_flight_prefetch(&mut self, track_identity: &str) -> Option<AbortHandle> {
+        let running = self.prefetch.as_ref().is_some_and(|prefetch| {
+            prefetch.identity == track_identity && prefetch.outcome.is_none()
+        });
+        if !running {
+            return None;
+        }
+        self.prefetch.take()?.abort
+    }
+
+    /// The prepare generation waiting on the adopted prefetch for
+    /// `track_identity`, if that prepare is still the current one.
+    pub(super) fn claim_adopted_prefetch(&mut self, track_identity: &str) -> Option<u64> {
+        let (generation, _) = self
+            .adopted_prefetch
+            .take_if(|(_, identity)| identity == track_identity)?;
+        matches!(&self.playback, Playback::Preparing(p) if p.generation == generation)
+            .then_some(generation)
     }
 
     /// Records the outcome of the prefetch task for `track_identity`, if that
@@ -1678,35 +1714,56 @@ mod tests {
     fn a_bot_voice_state_is_classified_from_the_guild_state() {
         // A moderator moved the bot to another channel: follow it.
         assert_eq!(
-            bot_voice_state_action(true, false, Some(Id::new(10)), Some(Id::new(11))),
+            bot_voice_state_action(
+                true,
+                false,
+                Some(Id::new(10)),
+                Some(Id::new(11)),
+                Some("conn"),
+                "conn"
+            ),
             BotVoiceState::Moved(Id::new(11))
         );
         // Same channel: a mute/deafen update, not a move.
         assert_eq!(
-            bot_voice_state_action(true, false, Some(Id::new(10)), Some(Id::new(10))),
+            bot_voice_state_action(
+                true,
+                false,
+                Some(Id::new(10)),
+                Some(Id::new(10)),
+                Some("conn"),
+                "conn"
+            ),
             BotVoiceState::Ignore
         );
         // No channel: the bot was removed from voice by someone else.
         assert_eq!(
-            bot_voice_state_action(true, false, Some(Id::new(10)), None),
+            bot_voice_state_action(true, false, Some(Id::new(10)), None, Some("conn"), "conn"),
             BotVoiceState::Removed
         );
         // A join or move is already in flight: its grant owns the session.
         assert_eq!(
-            bot_voice_state_action(true, true, Some(Id::new(10)), Some(Id::new(11))),
+            bot_voice_state_action(
+                true,
+                true,
+                Some(Id::new(10)),
+                Some(Id::new(11)),
+                Some("conn"),
+                "conn"
+            ),
             BotVoiceState::Ignore
         );
         assert_eq!(
-            bot_voice_state_action(true, true, Some(Id::new(10)), None),
+            bot_voice_state_action(true, true, Some(Id::new(10)), None, Some("conn"), "conn"),
             BotVoiceState::Ignore
         );
         // No live session: nothing to follow.
         assert_eq!(
-            bot_voice_state_action(false, false, None, Some(Id::new(11))),
+            bot_voice_state_action(false, false, None, Some(Id::new(11)), Some("conn"), "conn"),
             BotVoiceState::Ignore
         );
         assert_eq!(
-            bot_voice_state_action(false, false, None, None),
+            bot_voice_state_action(false, false, None, None, Some("conn"), "conn"),
             BotVoiceState::Ignore
         );
     }
@@ -2732,6 +2789,37 @@ mod tests {
     }
 
     #[test]
+    fn a_removal_of_another_connection_is_ignored() {
+        let here = Some(Id::new(10));
+        assert_eq!(
+            bot_voice_state_action(true, false, here, None, Some("new"), "old"),
+            BotVoiceState::Ignore
+        );
+        assert_eq!(
+            bot_voice_state_action(true, false, here, None, Some("new"), "new"),
+            BotVoiceState::Removed
+        );
+    }
+
+    #[tokio::test]
+    async fn a_running_prefetch_is_adopted_not_cancelled() {
+        let task = tokio::spawn(std::future::pending::<()>());
+        let mut state = GuildState {
+            prefetch: Some(Prefetch::in_flight(
+                "youtube:next".to_string(),
+                task.abort_handle(),
+            )),
+            ..GuildState::default()
+        };
+        assert!(state.take_in_flight_prefetch("youtube:other").is_none());
+        assert!(state.take_in_flight_prefetch("youtube:next").is_some());
+        assert!(state.prefetch.is_none());
+        tokio::task::yield_now().await;
+        assert!(!task.is_finished(), "adopting must not abort the download");
+        task.abort();
+    }
+
+    #[test]
     fn a_prefetch_whose_media_file_is_gone_is_discarded() {
         // A file swept off disk while the previous track played must not be
         // handed to the decoder: the start falls back to a fresh prepare.
@@ -2801,9 +2889,7 @@ mod tests {
     }
 
     #[test]
-    fn a_prefetched_failure_is_handed_over_like_a_ready_outcome() {
-        // A failed prefetch is kept and consumed as a failure, so it counts as
-        // a start failure exactly as a live prepare would.
+    fn a_prefetched_failure_is_prepared_again() {
         let mut state = GuildState {
             prefetch: Some(Prefetch {
                 identity: "spotify:sp1".to_string(),
@@ -2812,13 +2898,8 @@ mod tests {
             }),
             ..GuildState::default()
         };
-        let outcome = state
-            .take_prefetch_for("spotify:sp1")
-            .expect("the prefetched failure");
-        assert!(matches!(
-            outcome,
-            PreparedOutcome::Failed(StartFailure::NoMatch)
-        ));
+        assert!(state.take_prefetch_for("spotify:sp1").is_none());
+        assert!(state.prefetch.is_none());
     }
 
     #[tokio::test]

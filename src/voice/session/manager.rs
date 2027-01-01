@@ -214,6 +214,7 @@ impl VoiceSessionManager {
         &self,
         guild_id: Id<GuildMarker>,
         channel_id: Option<Id<ChannelMarker>>,
+        connection_id: String,
     ) {
         let Some(tx) = self.existing_sender(guild_id) else {
             debug!(
@@ -223,7 +224,13 @@ impl VoiceSessionManager {
             );
             return;
         };
-        if tx.send(GuildCommand::BotVoiceState { channel_id }).is_err() {
+        if tx
+            .send(GuildCommand::BotVoiceState {
+                channel_id,
+                connection_id,
+            })
+            .is_err()
+        {
             warn!("Voice supervisor is gone; dropping a bot voice-state update.");
         }
     }

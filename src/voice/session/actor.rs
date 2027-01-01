@@ -94,8 +94,11 @@ impl GuildActor {
                     self.handle_voice_server_update(&event).await;
                     self.sync_now_playing().await;
                 }
-                GuildCommand::BotVoiceState { channel_id } => {
-                    self.handle_bot_voice_state(channel_id);
+                GuildCommand::BotVoiceState {
+                    channel_id,
+                    connection_id,
+                } => {
+                    self.handle_bot_voice_state(channel_id, &connection_id);
                     self.sync_now_playing().await;
                 }
                 GuildCommand::Play(req) => {
@@ -186,7 +189,10 @@ impl GuildActor {
                 GuildCommand::Prefetched {
                     track_identity,
                     outcome,
-                } => self.handle_prefetched(track_identity, outcome),
+                } => {
+                    self.handle_prefetched(track_identity, outcome);
+                    self.sync_now_playing().await;
+                }
                 GuildCommand::LookupDone { generation, result } => {
                     self.handle_lookup_done(generation, result);
                     self.sync_now_playing().await;
@@ -699,12 +705,21 @@ impl GuildActor {
     /// removed it from voice. Both leave the session pointing at a room the
     /// bot is no longer in, so it is followed (a move) or torn down (a
     /// removal) here instead of silently playing to nobody.
-    fn handle_bot_voice_state(&mut self, channel_id: Option<Id<ChannelMarker>>) {
+    fn handle_bot_voice_state(
+        &mut self,
+        channel_id: Option<Id<ChannelMarker>>,
+        connection_id: &str,
+    ) {
         let action = bot_voice_state_action(
             self.state.is_live(),
             self.state.is_joining(),
             self.state.session_channel(),
             channel_id,
+            self.state
+                .session
+                .as_ref()
+                .map(|s| s.connection_id.as_str()),
+            connection_id,
         );
         match action {
             BotVoiceState::Ignore => {}
@@ -1862,6 +1877,11 @@ impl GuildActor {
         // goes straight to the decoder. Anything else (no prefetch, one for a
         // different track, one still downloading, or a file that is gone)
         // takes the ordinary prepare path.
+        // A prefetch still downloading carries on as this start's prepare.
+        if let Some(abort) = self.state.take_in_flight_prefetch(&track.identity()) {
+            self.adopt_prefetch(track.clone(), spec, resume.paused, abort);
+            return Some(track);
+        }
         match self.state.take_prefetch_for(&track.identity()) {
             Some(outcome) => {
                 self.start_prefetched(track.clone(), spec, resume.paused, outcome);
@@ -1872,6 +1892,35 @@ impl GuildActor {
             }
         }
         Some(track)
+    }
+
+    /// Makes the running prefetch task the prepare for `track`, so the part
+    /// already downloaded is not thrown away.
+    fn adopt_prefetch(
+        &mut self,
+        track: QueuedTrack,
+        spec: PlaybackSpec,
+        paused: bool,
+        abort: tokio::task::AbortHandle,
+    ) {
+        if let Some(session) = self.state.session.as_mut() {
+            session.pump.abort();
+            session.source.clear_buffer();
+            session.pump = tokio::spawn(silence_pump(session.source.clone()));
+        }
+        let generation = self.state.next_generation();
+        self.state.adopted_prefetch = Some((generation, track.identity()));
+        self.state.set_playback(
+            Playback::Preparing(Preparing {
+                generation,
+                track,
+                spec,
+                retried: false,
+                paused,
+                abort: Some(abort),
+            }),
+            PlaybackChange::Play,
+        );
     }
 
     /// Starts `track` from a prefetched outcome: the same settlement the
@@ -2032,6 +2081,10 @@ impl GuildActor {
     /// prefetch that was discarded or replaced (a skip, a shuffle, a new front)
     /// is dropped.
     fn handle_prefetched(&mut self, track_identity: String, outcome: PreparedOutcome) {
+        if let Some(generation) = self.state.claim_adopted_prefetch(&track_identity) {
+            self.handle_prepared(generation, outcome);
+            return;
+        }
         if !self.state.complete_prefetch(&track_identity, outcome) {
             debug!(
                 guild = %self.guild_id,

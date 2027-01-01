@@ -89,10 +89,11 @@ impl EventHandler for Handler {
                 "Bot voice-state update"
             );
             if let Some(guild_id) = event.guild_id {
-                self.ctx
-                    .services
-                    .voice
-                    .bot_voice_state(guild_id, event.channel_id);
+                self.ctx.services.voice.bot_voice_state(
+                    guild_id,
+                    event.channel_id,
+                    event.connection_id.to_string(),
+                );
             }
         }
         Ok(())
