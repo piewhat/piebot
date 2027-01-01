@@ -26,6 +26,62 @@ fn removal_message(kind: Kind, number: Option<u32>, entry: &str) -> String {
     }
 }
 
+/// Handles `!remove` typed in a DM.
+///
+/// Wisdom and quotes are guild-scoped (their primary key includes the guild),
+/// so a DM has no server of its own. The bot DMs the numbered list from a
+/// guild command and remembers that guild for the user (see
+/// [`crate::context::RemoveDmContexts`]); the DM answer resolves the server
+/// from that memory and otherwise runs exactly the guild command.
+pub async fn handle_dm(
+    ctx: &BotContext,
+    fluxer: &Context,
+    message: &CachedMessage,
+    args: RemoveArgs,
+) -> Result<()> {
+    let author_id = message.author.load().id;
+
+    // An unknown kind is a usage problem, not a server-resolution one: answer
+    // it the same way in a DM as in a guild.
+    if let RemoveArgs::Unknown { kind } = args {
+        return unknown_kind_reply(ctx, fluxer, message, kind).await;
+    }
+
+    let Some(guild_id) = ctx.remove_contexts.lookup(author_id) else {
+        let msg = no_context_message(&ctx.config.prefix);
+        crate::error::fluxer(message.reply(fluxer, msg).await)?;
+        return Ok(());
+    };
+
+    // A listing asked for in the DM has no reason to be DM'd again: the caller
+    // is already in the private channel, so answer right there.
+    if let RemoveArgs::List { kind } = args {
+        let entries = fetch_own_entries(ctx, guild_id, author_id, kind).await?;
+        if entries.is_empty() {
+            let msg = listing::empty_listing_message(kind.name());
+            crate::error::fluxer(message.reply(fluxer, msg).await)?;
+            return Ok(());
+        }
+        for chunk in listing::chunk_listings(&ctx.config.prefix, kind.name(), &entries) {
+            crate::error::fluxer(message.reply(fluxer, chunk).await)?;
+        }
+        return Ok(());
+    }
+
+    handle(ctx, fluxer, message, guild_id, args).await
+}
+
+/// The reply to a DM `!remove` from a user the bot has no listing DM for: the
+/// bot cannot know which server to remove from, so it asks for a guild-side
+/// `!remove` first.
+#[must_use]
+fn no_context_message(prefix: &str) -> String {
+    format!(
+        "I don't know which server that is for. Run `{prefix}remove` in the server first so \
+         I know which server to remove from."
+    )
+}
+
 /// Handles the `!remove` command with typed arguments.
 pub async fn handle(
     ctx: &BotContext,
@@ -48,20 +104,29 @@ pub async fn handle(
         RemoveArgs::QuoteByNumber { number } => {
             handle_remove_by_number(ctx, fluxer, message, guild_id, Kind::Quote, number).await
         }
-        RemoveArgs::Unknown { kind } => {
-            let msg = if kind.is_empty() {
-                format!(
-                    "Usage: `{p}remove wisdom <phrase>` or `{p}remove quote <name>`. \
-                     Run `{p}remove wisdom` / `{p}remove quote` with no name for a numbered list.",
-                    p = ctx.config.prefix
-                )
-            } else {
-                format!("Unknown kind: `{kind}`. Available kinds: `wisdom`, `quote`.")
-            };
-            crate::error::fluxer(message.reply(fluxer, msg).await)?;
-            Ok(())
-        }
+        RemoveArgs::Unknown { kind } => unknown_kind_reply(ctx, fluxer, message, kind).await,
     }
+}
+
+/// The reply to `!remove` with a missing or unrecognized kind. Shared by the
+/// guild and DM paths so both answer identically.
+async fn unknown_kind_reply(
+    ctx: &BotContext,
+    fluxer: &Context,
+    message: &CachedMessage,
+    kind: String,
+) -> Result<()> {
+    let msg = if kind.is_empty() {
+        format!(
+            "Usage: `{p}remove wisdom <phrase>` or `{p}remove quote <name>`. \
+             Run `{p}remove wisdom` / `{p}remove quote` with no name for a numbered list.",
+            p = ctx.config.prefix
+        )
+    } else {
+        format!("Unknown kind: `{kind}`. Available kinds: `wisdom`, `quote`.")
+    };
+    crate::error::fluxer(message.reply(fluxer, msg).await)?;
+    Ok(())
 }
 
 /// `!remove wisdom` / `!remove quote` with no name: DM the caller a numbered
@@ -85,9 +150,13 @@ async fn handle_list(
     let author_id = message.author.load().id;
     match crate::commands::dm::send_listing(fluxer, author_id, &messages).await {
         Some(_) => {
+            // Remember which server this listing is about so the caller's
+            // answer (`!remove wisdom 3`) works in the DM too.
+            ctx.remove_contexts.remember(author_id, guild_id);
             // Delivered privately; confirm in the guild without leaking the list.
             let msg = format!(
-                "Sent your numbered {} list by DM. Remove one with `{p}remove {} <number>`.",
+                "Sent your numbered {} list by DM. Remove one with `{p}remove {} <number>` \
+                 (here or in the DM).",
                 kind.name(),
                 kind.name(),
                 p = ctx.config.prefix
@@ -287,5 +356,13 @@ mod tests {
             removal_message(Kind::Quote, None, "pie"),
             "Removed quote: pie"
         );
+    }
+
+    #[test]
+    fn no_context_message_names_the_configured_prefix_and_the_server_step() {
+        let msg = no_context_message("?");
+        assert!(msg.contains("`?remove`"), "{msg}");
+        assert!(msg.contains("in the server"), "{msg}");
+        assert!(!msg.contains("!remove"), "{msg}");
     }
 }

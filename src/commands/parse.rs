@@ -573,7 +573,10 @@ pub const COMMANDS: &[CommandInfo] = &[
                   With no name (`{prefix}remove wisdom` / `{prefix}remove quote`) the bot DMs \
                   you a numbered list of your own entries for this server; remove one with \
                   its number: `{prefix}remove wisdom 3` or `{prefix}remove quote 3`. Numbers \
-                  map to the current ordered list, so list again if entries changed.",
+                  map to the current ordered list, so list again if entries changed.\n\
+                  The numbered remove also works in a DM with the bot: it uses the server of \
+                  the most recent listing DM it sent you (run `{prefix}remove` in that server \
+                  to set it).",
     },
     CommandInfo {
         name: "quotes",

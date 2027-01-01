@@ -163,6 +163,75 @@ impl CachedStarboardChannel {
     }
 }
 
+/// How long the guild of a `!remove` listing DM is remembered for.
+///
+/// Long enough to read the list and answer in the DM, short enough that a DM
+/// sent hours later does not silently act on a server the caller has forgotten
+/// about.
+pub const REMOVE_DM_CONTEXT_TTL: Duration = Duration::from_secs(900);
+
+/// The guild remembered for a user's DM `!remove`, with an expiry.
+#[derive(Debug, Clone, Copy)]
+pub struct RememberedGuild {
+    /// The guild the listing DM was generated for.
+    pub guild_id: Id<GuildMarker>,
+    /// When the memory expires.
+    pub expires: Instant,
+}
+
+impl RememberedGuild {
+    /// Creates a new memory with [`REMOVE_DM_CONTEXT_TTL`].
+    #[must_use]
+    pub fn new(guild_id: Id<GuildMarker>) -> Self {
+        Self {
+            guild_id,
+            expires: Instant::now() + REMOVE_DM_CONTEXT_TTL,
+        }
+    }
+
+    /// Whether the memory is still fresh.
+    #[must_use]
+    pub fn is_fresh(&self) -> bool {
+        Instant::now() < self.expires
+    }
+}
+
+/// Per-user memory of which guild a `!remove` numbered-list DM belongs to.
+///
+/// Wisdom and quotes are guild-scoped (their primary key includes the guild),
+/// so `!remove wisdom 3` typed in a DM has no guild of its own. The bot DMs
+/// the listing from a guild command, and remembers that guild here; the DM
+/// command then resolves the server from this memory. Bounded by pruning
+/// expired entries whenever a new one is recorded, and read paths treat an
+/// expired entry as absent.
+#[derive(Debug, Default)]
+pub struct RemoveDmContexts {
+    /// User -> the guild of the most recent listing DM sent to them.
+    guilds: dashmap::DashMap<Id<UserMarker>, RememberedGuild>,
+}
+
+impl RemoveDmContexts {
+    /// Records that the user's most recent `!remove` listing DM was generated
+    /// for `guild_id`, dropping any expired memories on the way.
+    pub fn remember(&self, user_id: Id<UserMarker>, guild_id: Id<GuildMarker>) {
+        let now = Instant::now();
+        self.guilds.retain(|_, remembered| now < remembered.expires);
+        self.guilds.insert(user_id, RememberedGuild::new(guild_id));
+    }
+
+    /// The guild remembered for `user_id`, or `None` when nothing was
+    /// remembered or the memory has expired (an expired entry is dropped).
+    #[must_use]
+    pub fn lookup(&self, user_id: Id<UserMarker>) -> Option<Id<GuildMarker>> {
+        let remembered = *self.guilds.get(&user_id)?;
+        if remembered.is_fresh() {
+            return Some(remembered.guild_id);
+        }
+        self.guilds.remove(&user_id);
+        None
+    }
+}
+
 /// Information about a message that has been posted to the starboard.
 #[derive(Debug, Clone, Copy)]
 pub struct StarboardEntry {
@@ -182,6 +251,9 @@ pub struct BotContext {
     pub starboard: StarboardState,
     /// Browsable `!image` result lists, keyed by the bot's reply message.
     pub image_results: crate::commands::ImageResultsState,
+    /// Which guild each user's most recent `!remove` listing DM came from,
+    /// so `!remove` works in that DM.
+    pub remove_contexts: RemoveDmContexts,
 }
 
 impl BotContext {
@@ -193,6 +265,7 @@ impl BotContext {
             services,
             starboard: StarboardState::default(),
             image_results: crate::commands::ImageResultsState::default(),
+            remove_contexts: RemoveDmContexts::default(),
         }
     }
 
@@ -306,9 +379,12 @@ pub async fn resolve_user_name(fluxer: &Context, user_id: Id<UserMarker>) -> Str
 mod tests {
     use std::sync::Arc;
 
-    use fluxer_neptunium::model::id::{Id, marker::MessageMarker};
+    use fluxer_neptunium::model::id::{
+        Id,
+        marker::{GuildMarker, MessageMarker, UserMarker},
+    };
 
-    use super::{CachedStarboardChannel, StarboardState};
+    use super::{CachedStarboardChannel, RememberedGuild, RemoveDmContexts, StarboardState};
 
     #[test]
     fn channel_cache_distinguishes_hits_and_misses() {
@@ -334,5 +410,44 @@ mod tests {
             !Arc::ptr_eq(&a, &other),
             "distinct messages must not share a lock"
         );
+    }
+
+    #[test]
+    fn remove_dm_context_remembers_the_latest_listing_guild() {
+        let contexts = RemoveDmContexts::default();
+        let user = Id::<UserMarker>::new(10);
+
+        // Nothing remembered yet: a DM `!remove` has no server to act on.
+        assert_eq!(contexts.lookup(user), None);
+
+        contexts.remember(user, Id::<GuildMarker>::new(1));
+        assert_eq!(contexts.lookup(user), Some(Id::<GuildMarker>::new(1)));
+
+        // A newer listing in another server replaces the remembered guild.
+        contexts.remember(user, Id::<GuildMarker>::new(2));
+        assert_eq!(contexts.lookup(user), Some(Id::<GuildMarker>::new(2)));
+
+        // Memories are per user.
+        assert_eq!(contexts.lookup(Id::<UserMarker>::new(11)), None);
+    }
+
+    #[test]
+    fn remove_dm_context_treats_an_expired_memory_as_absent() {
+        let contexts = RemoveDmContexts::default();
+        let user = Id::<UserMarker>::new(10);
+        contexts.remember(user, Id::<GuildMarker>::new(1));
+
+        // Simulate the memory ageing past its TTL.
+        contexts.guilds.insert(
+            user,
+            RememberedGuild {
+                guild_id: Id::new(1),
+                expires: std::time::Instant::now() - std::time::Duration::from_secs(1),
+            },
+        );
+
+        assert_eq!(contexts.lookup(user), None);
+        // The expired entry is dropped on lookup, not kept forever.
+        assert!(!contexts.guilds.contains_key(&user));
     }
 }

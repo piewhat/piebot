@@ -146,8 +146,9 @@ impl EventHandler for Handler {
         };
 
         // Commands are guild-scoped (the database is keyed by guild), except
-        // for the handful that do not need a guild: `!help` and `!ping`.
-        // Refuse only the guild-scoped ones in DMs.
+        // for the handful that do not need a guild: `!help`, `!ping` and
+        // `!remove` (whose guild comes from the last listing DM).
+        // Refuse only the remaining guild-scoped ones in DMs.
         let result = match event.guild_id {
             Some(guild_id) => self.dispatch(&ctx, guild_id, &message, input).await,
             None => self.dispatch_dm(&ctx, &message, input).await,
@@ -310,8 +311,9 @@ impl Handler {
         }
     }
 
-    /// Runs the subset of commands that work outside a guild (DMs): `!help`
-    /// and `!ping`. Everything else is refused with a "server only" reply; an
+    /// Runs the subset of commands that work outside a guild (DMs): `!help`,
+    /// `!ping` and `!remove` (whose server is resolved from the most recent
+    /// listing DM). Everything else is refused with a "server only" reply; an
     /// unknown command still gets the unknown-command note (it is not
     /// guild-scoped, it simply does not exist).
     async fn dispatch_dm(
@@ -327,7 +329,10 @@ impl Handler {
                 parse::Command::Help(topic) => {
                     help::handle(fluxer, message, &self.ctx.config.prefix, topic.as_deref()).await
                 }
-                // `dm_outcome` only returns `Handle` for the two arms above.
+                parse::Command::Remove(args) => {
+                    remove::handle_dm(self.ctx.as_ref(), fluxer, message, args).await
+                }
+                // `dm_outcome` only returns `Handle` for the arms above.
                 _ => Ok(()),
             },
             DmOutcome::Unknown => match command {
@@ -367,7 +372,8 @@ impl Handler {
 /// What to do with a command that arrives in a DM.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DmOutcome {
-    /// Run it: the command does not need a guild (`!help`, `!ping`).
+    /// Run it: the command does not need a guild (`!help`, `!ping`) or can
+    /// resolve one (`!remove`, from the last listing DM).
     Handle,
     /// Answer with the unknown-command note (`!foobar`).
     Unknown,
@@ -375,14 +381,16 @@ enum DmOutcome {
     Refuse,
 }
 
-/// Classifies a command received in a DM. Only the commands that do not need
-/// a guild (`!help`, `!ping`) are allowed there; every other real command is
-/// refused with a "server only" reply. An unknown command is not guild-scoped
-/// — it just does not exist — so it gets the unknown-command note instead of a
-/// misleading "server only" refusal.
+/// Classifies a command received in a DM. `!help`, `!ping` and `!remove` are
+/// allowed there; every other real command is refused with a "server only"
+/// reply. An unknown command is not guild-scoped — it just does not exist — so
+/// it gets the unknown-command note instead of a misleading "server only"
+/// refusal.
 fn dm_outcome(command: &parse::Command) -> DmOutcome {
     match command {
-        parse::Command::Help(_) | parse::Command::Ping => DmOutcome::Handle,
+        parse::Command::Help(_) | parse::Command::Ping | parse::Command::Remove(_) => {
+            DmOutcome::Handle
+        }
         parse::Command::Unknown(_) => DmOutcome::Unknown,
         _ => DmOutcome::Refuse,
     }
@@ -393,11 +401,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dm_allows_only_help_and_ping() {
+    fn dm_allows_only_help_ping_and_remove() {
         assert_eq!(dm_outcome(&parse::parse("help")), DmOutcome::Handle);
         assert_eq!(dm_outcome(&parse::parse("h")), DmOutcome::Handle);
         assert_eq!(dm_outcome(&parse::parse("help clear")), DmOutcome::Handle);
         assert_eq!(dm_outcome(&parse::parse("ping")), DmOutcome::Handle);
+        // `!remove` works in DMs: the server comes from the last listing DM.
+        assert_eq!(
+            dm_outcome(&parse::parse("remove wisdom 3")),
+            DmOutcome::Handle
+        );
+        assert_eq!(
+            dm_outcome(&parse::parse("remove quote pie")),
+            DmOutcome::Handle
+        );
+        assert_eq!(
+            dm_outcome(&parse::parse("remove wisdom")),
+            DmOutcome::Handle
+        );
 
         // Guild-scoped commands are refused in DMs.
         for input in [
@@ -409,7 +430,6 @@ mod tests {
             "play",
             "image cat",
             "add wisdom x",
-            "remove quote pie",
             "join",
             "skip",
             "queue",
