@@ -1,10 +1,10 @@
 //! One guild's voice actor: its state, its dependencies, and its command loop.
 //!
 //! [`GuildActor`] owns one guild's [`GuildState`] and the gateway/lookup/
-//! LiveKit handles that go with it. Commands arrive as
-//! [`GuildCommand`](super::commands::GuildCommand) messages on its channel and
-//! are handled one at a time, so no lock is ever held across an `.await` and
-//! slow network work in one guild never blocks another guild's actor.
+//! LiveKit handles that go with it. Commands arrive as [`GuildCommand`]
+//! messages on its channel and are handled one at a time, so no lock is ever
+//! held across an `.await` and slow network work in one guild never blocks
+//! another guild's actor.
 
 use std::sync::{Arc, OnceLock};
 
