@@ -24,7 +24,7 @@ pub enum Command {
     Wisdoms(PageArgs),
     /// `!quotes [page]`
     Quotes(PageArgs),
-    /// `!quote <name>`
+    /// `!quote [name]` / `!quote get <name>`: play a quote clip, or show its link.
     Quote(QuoteArgs),
     /// `!clear [n|all]`
     Clear(ClearArgs),
@@ -146,11 +146,26 @@ pub enum PageArgs {
     Invalid { token: String },
 }
 
-/// Typed arguments for the `!quote <name>` command.
+/// Typed arguments for the `!quote` command.
+///
+/// `!quote` plays a random clip, `!quote <name>` plays that one, and
+/// `!quote get <name>` replies with a link instead of playing. `get` is a
+/// subcommand only when a second token follows it, so a quote literally named
+/// `get` is still playable.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct QuoteArgs {
-    /// The quote name to show (empty when no name was given).
-    pub name: String,
+pub enum QuoteArgs {
+    /// `!quote`: play a random quote clip.
+    Random,
+    /// `!quote <name>`: play the quote called `name`.
+    Play {
+        /// The quote's `(guild_id, name)` key.
+        name: String,
+    },
+    /// `!quote get <name>`: reply with a link to the quote's clip.
+    Get {
+        /// The quote's `(guild_id, name)` key.
+        name: String,
+    },
 }
 
 /// Typed arguments for the `!join` command.
@@ -593,9 +608,15 @@ pub const COMMANDS: &[CommandInfo] = &[
         name: "quote",
         aliases: &[],
         category: Category::Saved,
-        description: "Show a quote by name.",
-        usage: "{prefix}quote <name>",
-        details: "Shows the link saved under `name` in this server, and who added it. Quote \
+        description: "Play a quote clip, or show its link.",
+        usage: "{prefix}quote [name] | {prefix}quote get <name>",
+        details: "`{prefix}quote` — plays a random quote clip in your voice channel, pausing \
+                  whatever is playing and resuming it afterwards.\n\
+                  `{prefix}quote <name>` — plays that quote's clip instead.\n\
+                  `{prefix}quote get <name>` — replies with a link to the clip instead of \
+                  playing it (no playback, no voice channel needed).\n\
+                  Playing a quote requires you to be in a voice channel, the same as \
+                  `{prefix}play`: the bot joins your channel if it is not connected. Quote \
                   names are matched exactly (case-sensitively).\n\
                   Example: `{prefix}quote pie`",
     },
@@ -670,9 +691,7 @@ pub fn parse(input: &str) -> Command {
         "remove" => Command::Remove(parse_remove_args(args)),
         "wisdoms" => Command::Wisdoms(parse_page_args(args)),
         "quotes" => Command::Quotes(parse_page_args(args)),
-        "quote" => Command::Quote(QuoteArgs {
-            name: args.next().unwrap_or_default().to_string(),
-        }),
+        "quote" => Command::Quote(parse_quote_args(args)),
         "clear" => Command::Clear(parse_clear_args(args)),
         "join" => Command::Join(JoinArgs {
             target: args.next().map(str::to_string),
@@ -832,6 +851,25 @@ fn parse_page_args(mut args: Args<'_>) -> PageArgs {
         None => PageArgs::Invalid {
             token: token.to_string(),
         },
+    }
+}
+
+fn parse_quote_args(mut args: Args<'_>) -> QuoteArgs {
+    let Some(first) = args.next() else {
+        // `!quote` with no argument: a random clip.
+        return QuoteArgs::Random;
+    };
+    // `get` is a subcommand only when a second token follows it: a quote
+    // literally named `get` is still playable as `!quote get`.
+    if first.eq_ignore_ascii_case("get")
+        && let Some(name) = args.next()
+    {
+        return QuoteArgs::Get {
+            name: name.to_string(),
+        };
+    }
+    QuoteArgs::Play {
+        name: first.to_string(),
     }
 }
 
@@ -1538,15 +1576,30 @@ mod tests {
         );
         assert_eq!(
             parse("quote pie"),
-            Command::Quote(QuoteArgs {
+            Command::Quote(QuoteArgs::Play {
                 name: "pie".to_string()
             })
         );
-        // No name: kept empty so the handler can reply with usage.
+        // No name: a random clip.
+        assert_eq!(parse("quote"), Command::Quote(QuoteArgs::Random));
+        // `get` is a subcommand only when a second token follows it.
         assert_eq!(
-            parse("quote"),
-            Command::Quote(QuoteArgs {
-                name: String::new()
+            parse("quote get pie"),
+            Command::Quote(QuoteArgs::Get {
+                name: "pie".to_string()
+            })
+        );
+        assert_eq!(
+            parse("quote get"),
+            Command::Quote(QuoteArgs::Play {
+                name: "get".to_string()
+            })
+        );
+        // `get` is matched case-insensitively as a subcommand.
+        assert_eq!(
+            parse("quote GET pie"),
+            Command::Quote(QuoteArgs::Get {
+                name: "pie".to_string()
             })
         );
     }

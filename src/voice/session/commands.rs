@@ -14,7 +14,7 @@ use fluxer_neptunium::model::{
 use tokio::sync::oneshot;
 
 use super::queries::PreparedOutcome;
-use super::state::{LookupTracks, PumpReport};
+use super::state::{LookupTracks, PumpReport, QuoteReport};
 use crate::voice::{now_playing::NowPlayingMessage, queue::QueuedTrack};
 
 /// A join request from a command handler: join `channel_id` (already
@@ -89,6 +89,32 @@ pub(super) struct PlayTracksRequest {
     pub(super) reply: oneshot::Sender<String>,
 }
 
+/// The what/who for one `!quote` playback: the quote's name and the clip file
+/// the command handler resolved from the row's `url` (the actor has no
+/// database handle and must not block on an HTTP fetch), plus the caller's
+/// voice channel (auto-join) and where to reply.
+///
+/// Because it is carried by [`PendingPlay`], it shares `!play`'s
+/// join/move/supersede plumbing: a `!quote` while the bot is not connected
+/// joins the caller's channel first and plays the clip when the grant arrives.
+/// It carries no `notify_channel`: a clip is not a queued track, so it never
+/// moves or posts the now-playing card.
+#[derive(Debug)]
+pub(super) struct QuoteRequest {
+    /// The quote's name (its `(guild_id, name)` key).
+    pub(super) name: String,
+    /// The clip file to decode, already resolved (and fetched, for a
+    /// URL-sourced quote) by the command handler.
+    pub(super) clip: std::path::PathBuf,
+    /// The voice channel the requesting user is in, if any: used to auto-join
+    /// and to move the bot to the caller's channel.
+    pub(super) author_channel: Option<Id<ChannelMarker>>,
+    /// The configured command prefix, interpolated into user-facing hints.
+    pub(super) prefix: String,
+    /// Where to send the reply.
+    pub(super) reply: oneshot::Sender<String>,
+}
+
 /// The arguments of [`VoiceSessionManager::play_tracks`]: a saved playlist's
 /// tracks plus who asked for them and where to report. The manager owns the
 /// reply channel.
@@ -110,15 +136,18 @@ pub struct TrackPlayback {
 }
 
 /// Something to play once the caller's voice channel is available: either a
-/// `!play` query to resolve through the catalog or a saved playlist's tracks.
+/// `!play` query to resolve through the catalog, a saved playlist's tracks, or
+/// a quote clip.
 ///
-/// Both share the join/move plumbing (`handle_play`): they are held while a
-/// join or channel move completes and run as soon as the grant arrives.
+/// All three share the join/move plumbing (`handle_play`): they are held while
+/// a join or channel move completes and run as soon as the grant arrives.
 pub(super) enum PendingPlay {
     /// `!play <query>` waiting for its voice session.
     Query(MusicRequest),
     /// `!playlist play <name>` waiting for its voice session.
     Tracks(PlayTracksRequest),
+    /// `!quote [name]` waiting for its voice session.
+    Quote(QuoteRequest),
 }
 
 impl PendingPlay {
@@ -127,15 +156,18 @@ impl PendingPlay {
         match self {
             Self::Query(req) => &req.prefix,
             Self::Tracks(req) => &req.prefix,
+            Self::Quote(req) => &req.prefix,
         }
     }
 
     /// The channel the command arrived in, where the now-playing message
-    /// belongs.
+    /// belongs. A `!quote` never moves the card (a clip is not a queued track
+    /// and the card keeps showing the pre-clip view), so it reports `None`.
     pub(super) fn notify_channel(&self) -> Option<Id<ChannelMarker>> {
         match self {
             Self::Query(req) => req.notify_channel,
             Self::Tracks(req) => req.notify_channel,
+            Self::Quote(_) => None,
         }
     }
 
@@ -144,6 +176,7 @@ impl PendingPlay {
         match self {
             Self::Query(req) => req.author_channel,
             Self::Tracks(req) => req.author_channel,
+            Self::Quote(req) => req.author_channel,
         }
     }
 
@@ -152,8 +185,24 @@ impl PendingPlay {
         let reply = match self {
             Self::Query(req) => req.reply,
             Self::Tracks(req) => req.reply,
+            Self::Quote(req) => req.reply,
         };
         let _ = reply.send(message);
+    }
+
+    /// The command to run again after this request was cancelled or superseded:
+    /// a `!play`-style request points at `!play <query>`, a quote at `!quote`,
+    /// so the retry hint always names the command the user actually ran.
+    #[must_use]
+    pub(super) fn retry_command(&self) -> String {
+        let prefix = self.prefix();
+        match self {
+            Self::Query(_) | Self::Tracks(_) => format!("`{prefix}play <query>`"),
+            Self::Quote(req) => match req.name.as_str() {
+                "" => format!("`{prefix}quote`"),
+                name => format!("`{prefix}quote {name}`"),
+            },
+        }
     }
 }
 
@@ -211,6 +260,8 @@ pub(super) enum GuildCommand {
     Play(MusicRequest),
     /// `!playlist play <name>`: queue the saved tracks, start if idle.
     PlayTracks(PlayTracksRequest),
+    /// `!quote [name]`: play a quote clip over the (stashed) track.
+    PlayQuote(QuoteRequest),
     /// Which voice channel this guild's live session is in, if any. Used by
     /// the voice-presence gate to compare a caller's (or reactor's) channel
     /// against the bot's without keeping a second source of truth.
@@ -302,6 +353,15 @@ pub(super) enum GuildCommand {
         generation: u64,
         /// How the pump ended.
         report: PumpReport,
+    },
+    /// A quote-clip pump task ended and reports why. Separate from
+    /// [`GuildCommand::PumpReport`] because a clip is not a queued track: its
+    /// end resumes the stashed track instead of advancing the queue.
+    QuoteReport {
+        /// The generation of the clip pump that ended.
+        generation: u64,
+        /// How the clip pump ended.
+        report: QuoteReport,
     },
     /// A prepare task finished matching and opening a track's media.
     /// `generation` discards a result whose prepare was cancelled (`!skip`,

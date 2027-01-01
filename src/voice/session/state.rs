@@ -194,6 +194,45 @@ pub(super) struct ActiveTrack {
     pub(super) retried: bool,
 }
 
+/// A track set aside while a `!quote` clip plays: the track that was playing
+/// (or paused) when the clip started, where it had got to, whether it was
+/// paused, and the media that was being decoded so resuming does not re-fetch
+/// it.
+///
+/// `media` is `None` when nothing reusable was kept: either the track was a
+/// chunked stream (its temp file is only a prefix of the body, so resuming
+/// re-prepares it) or the file was gone. A `File` keeps its handle (and the
+/// cache pin stays in place) so the resume re-decodes the same file from the
+/// stored offset.
+pub(super) struct Stash {
+    /// The track that was set aside.
+    pub(super) track: QueuedTrack,
+    /// How far into the track it had played, in milliseconds.
+    pub(super) offset_ms: u64,
+    /// Whether the track was paused when the clip started: the restore puts it
+    /// back paused instead of resuming a track the user had paused.
+    pub(super) was_paused: bool,
+    /// The decoded media to re-use, when it is reusable (a complete file).
+    pub(super) media: Option<MediaSource>,
+}
+
+/// A quote clip playing over the (possibly stashed) playback state.
+///
+/// The clip is not a queued track: it has no place in the queue or history, so
+/// it lives beside [`Playback`] instead of inside it. While this is `Some`, a
+/// clip is playing and the guards (`!pause`, `!prev`, …) answer accordingly.
+pub(super) struct QuotePlayback {
+    /// The generation the clip's pump reports under.
+    pub(super) generation: u64,
+    /// The quote's name (for the log and the reply).
+    pub(super) name: String,
+    /// The running decode task; aborted when the clip is skipped, stopped,
+    /// replaced by another clip, or the session ends.
+    pub(super) pump: AbortHandle,
+    /// Pause flag, volume, and position shared with the clip pump.
+    pub(super) control: Arc<PlaybackControl>,
+}
+
 /// What this guild is playing: the single source of truth for the current
 /// track. The variants are mutually exclusive, so a track can never be both
 /// "preparing" and "playing", or both "paused" and "playing".
@@ -210,32 +249,40 @@ pub(super) enum Playback {
     /// The current track is paused: the decoder and its temp file are kept,
     /// and the pump publishes silence until resumed.
     Paused(ActiveTrack),
+    /// A quote clip is playing: the track is set aside (with its position and,
+    /// when reusable, its media) and comes back when the clip ends. The clip
+    /// itself lives in [`GuildState::quote`].
+    Stashed(Box<Stash>),
 }
 
 impl Playback {
-    /// The current track, in any non-idle state.
+    /// The current track, in any non-idle state. A stashed track is still the
+    /// guild's current track (`!queue`, the now-playing card).
     pub(super) fn track(&self) -> Option<&QueuedTrack> {
         match self {
             Self::Idle => None,
             Self::Preparing(preparing) => Some(&preparing.track),
             Self::Playing(active) | Self::Paused(active) => Some(&active.track),
+            Self::Stashed(stash) => Some(&stash.track),
         }
     }
 
     /// The current track if it has actually started (playing or paused), as
     /// opposed to still being prepared. A skip records only a started track
-    /// in the history.
+    /// in the history; a stashed track is not playing (a clip is).
     pub(super) fn started_track(&self) -> Option<&QueuedTrack> {
         match self {
             Self::Playing(active) | Self::Paused(active) => Some(&active.track),
-            Self::Idle | Self::Preparing(_) => None,
+            Self::Idle | Self::Preparing(_) | Self::Stashed(_) => None,
         }
     }
 
-    /// The generation of the in-flight prepare or pump, if any.
+    /// The generation of the in-flight prepare or pump, if any. A stashed
+    /// track has no live decoder (the clip's generation lives on the
+    /// [`QuotePlayback`]).
     pub(super) fn generation(&self) -> Option<u64> {
         match self {
-            Self::Idle => None,
+            Self::Idle | Self::Stashed(_) => None,
             Self::Preparing(preparing) => Some(preparing.generation),
             Self::Playing(active) | Self::Paused(active) => Some(active.generation),
         }
@@ -252,13 +299,14 @@ impl Playback {
     }
 
     /// The state's name, for the playback state-change log (`Idle`,
-    /// `Preparing`, `Playing`, `Paused`).
+    /// `Preparing`, `Playing`, `Paused`, `Stashed`).
     pub(super) fn state_name(&self) -> &'static str {
         match self {
             Self::Idle => "Idle",
             Self::Preparing(_) => "Preparing",
             Self::Playing(_) => "Playing",
             Self::Paused(_) => "Paused",
+            Self::Stashed(_) => "Stashed",
         }
     }
 }
@@ -304,6 +352,10 @@ pub(super) enum PlaybackChange {
     Leave,
     /// An interrupted decode is retried from where it stopped.
     Interrupted,
+    /// `!quote`: a clip started over the (stashed) track.
+    Quote,
+    /// The clip ended and the stashed track was restored.
+    QuoteResume,
 }
 
 impl PlaybackChange {
@@ -327,6 +379,8 @@ impl PlaybackChange {
             Self::PrepareFailed => "prepare_failed",
             Self::Leave => "leave",
             Self::Interrupted => "interrupted",
+            Self::Quote => "quote",
+            Self::QuoteResume => "quote_resume",
         }
     }
 }
@@ -389,6 +443,24 @@ pub(super) enum PumpReport {
     Interrupted(String),
     /// A genuine decode failure (FFmpeg missing, a dead pipe, a non-zero
     /// exit); retrying would repeat it, so the queue advances.
+    Failed(String),
+}
+
+/// How a quote-clip pump task ended, reported back to the guild actor.
+///
+/// Deliberately a separate type from [`PumpReport`]: a clip is not a queued
+/// track, so its end must never advance the queue or record history. The actor
+/// resumes the stashed track (or goes idle) on [`QuoteReport::Finished`].
+pub(super) enum QuoteReport {
+    /// The clip decoded to its end.
+    Finished,
+    /// The LiveKit source rejected a frame; the session is unusable.
+    SourceClosed,
+    /// The decode stopped before the clip ended (a decoder stall or a read
+    /// error).
+    Interrupted(String),
+    /// A genuine decode failure (FFmpeg missing, a dead pipe, a non-zero
+    /// exit); retrying would repeat it.
     Failed(String),
 }
 
@@ -589,6 +661,10 @@ pub(super) struct GuildState {
     /// track (idle, preparing, playing, or paused). The pending queue holds
     /// only the tracks waiting behind it.
     pub(super) playback: Playback,
+    /// The quote clip playing over the (possibly stashed) playback state, if
+    /// any. Aborted whenever the clip is skipped, stopped, replaced, or the
+    /// session ends.
+    pub(super) quote: Option<QuotePlayback>,
     /// The music queue for this guild.
     pub(super) queue: GuildQueue,
     /// The bounded record of tracks that finished playing, for `!prev`.
@@ -606,6 +682,11 @@ pub(super) struct GuildState {
     /// tasks and prepare results carry their generation so stale notifications
     /// are discarded.
     pub(super) track_generation: u64,
+    /// Incremented for every quote clip played; a clip's pump reports under
+    /// its own generation so a report from a clip that was skipped, stopped or
+    /// replaced is discarded. Deliberately separate from `track_generation`:
+    /// a clip is not a track and must not invalidate a track's notification.
+    pub(super) quote_generation: u64,
     /// A `!play` lookup (a track lookup) running off the actor, if any. The
     /// actor stays free to answer commands meanwhile; the resolved tracks come
     /// back as [`GuildCommand::LookupDone`].
@@ -775,22 +856,26 @@ impl GuildState {
     }
 
     /// The playback position of the current track, if it has a live decoder
-    /// (playing or paused); `0` when nothing has been started.
+    /// (playing or paused), or the stashed track's remembered position while a
+    /// quote clip plays; `0` when nothing has been started.
     pub(super) fn live_position_ms(&self) -> u64 {
         match &self.playback {
             Playback::Playing(active) | Playback::Paused(active) => active.control.position_ms(),
+            Playback::Stashed(stash) => stash.offset_ms,
             Playback::Idle | Playback::Preparing(_) => 0,
         }
     }
 
     /// The playback position of the current track, if it has a live decoder
-    /// (playing or paused).
+    /// (playing or paused), or the stashed track's remembered position while a
+    /// quote clip plays.
     #[cfg(test)]
     pub(super) fn position_ms(&self) -> Option<u64> {
         match &self.playback {
             Playback::Playing(active) | Playback::Paused(active) => {
                 Some(active.control.position_ms())
             }
+            Playback::Stashed(stash) => Some(stash.offset_ms),
             Playback::Idle | Playback::Preparing(_) => None,
         }
     }
@@ -870,6 +955,26 @@ impl GuildState {
         self.track_generation
     }
 
+    /// Allocates the next quote clip generation, invalidating any report from
+    /// the previous clip's pump.
+    pub(super) fn next_quote_generation(&mut self) -> u64 {
+        self.quote_generation += 1;
+        self.quote_generation
+    }
+
+    /// Whether `generation` is the playing quote clip's generation (a report
+    /// from a clip that was skipped, stopped or replaced is stale).
+    pub(super) fn is_current_quote(&self, generation: u64) -> bool {
+        self.quote
+            .as_ref()
+            .is_some_and(|quote| quote.generation == generation)
+    }
+
+    /// Whether a quote clip is playing right now.
+    pub(super) fn is_quote_playing(&self) -> bool {
+        self.quote.is_some()
+    }
+
     /// Whether `generation` is the current track generation (a notification
     /// from an older pump or prepare is stale and must not advance the queue).
     pub(super) fn is_current_generation(&self, generation: u64) -> bool {
@@ -927,9 +1032,14 @@ impl GuildState {
     /// notification already queued for delivery is discarded. Returns the
     /// track that was displaced, if any. `reason` names the transition in the
     /// playback state log.
+    ///
+    /// A quote clip playing over the state is aborted too: the clip lives
+    /// beside the playback slot, so clearing playback must not leave it
+    /// publishing.
     pub(super) fn clear_playback(&mut self, reason: PlaybackChange) -> Option<QueuedTrack> {
         let track = self.playback.track().cloned();
         let from = self.playback.state_name();
+        self.abort_quote();
         match std::mem::replace(&mut self.playback, Playback::Idle) {
             Playback::Idle => {}
             Playback::Preparing(preparing) => {
@@ -938,6 +1048,9 @@ impl GuildState {
                 }
             }
             Playback::Playing(active) | Playback::Paused(active) => active.pump.abort(),
+            // A stashed track has no decoder of its own: the clip pump was
+            // aborted above, and dropping the stash drops its media handle.
+            Playback::Stashed(_) => {}
         }
         log_playback_transition(self.guild, track.as_ref(), from, "Idle", reason);
         // The file is no longer the active track: eviction may reclaim it.
@@ -946,16 +1059,32 @@ impl GuildState {
         track
     }
 
+    /// Aborts the running quote clip, if any, and forgets it. The playback
+    /// slot is left alone: the caller decides what happens to the track.
+    pub(super) fn abort_quote(&mut self) {
+        if let Some(quote) = self.quote.take() {
+            quote.pump.abort();
+        }
+    }
+
     /// The media path of the current started track (playing or paused) when
     /// it has a live decoder, for cache pinning/invalidation. `None` while
     /// idle or still preparing, and for a chunked stream (a per-play temp file,
     /// never a cache entry).
+    ///
+    /// A stashed track keeps its `File` (and so its cache pin) while a quote
+    /// clip plays: the resume re-decodes that file, so an eviction in the
+    /// middle of a clip must not delete it.
     pub(super) fn track_media_path(&self) -> Option<std::path::PathBuf> {
         match &self.playback {
             Playback::Playing(active) | Playback::Paused(active) => match &active.media {
                 MediaSource::File(file) => Some(file.path().to_path_buf()),
                 MediaSource::Stream(_) => None,
             },
+            Playback::Stashed(stash) => stash.media.as_ref().and_then(|media| match media {
+                MediaSource::File(file) => Some(file.path().to_path_buf()),
+                MediaSource::Stream(_) => None,
+            }),
             Playback::Idle | Playback::Preparing(_) => None,
         }
     }
@@ -1152,7 +1281,11 @@ impl GuildState {
             Playback::Playing(active) | Playback::Paused(active) => {
                 active.control.set_volume_percent(percent);
             }
-            Playback::Preparing(_) | Playback::Idle => {}
+            Playback::Preparing(_) | Playback::Idle | Playback::Stashed(_) => {}
+        }
+        // A quote clip playing over the state takes the new gain too.
+        if let Some(quote) = &self.quote {
+            quote.control.set_volume_percent(percent);
         }
     }
 
@@ -1266,6 +1399,14 @@ impl GuildState {
             Playback::Paused(active) => (
                 active.track.clone(),
                 Some(active.control.position_ms()),
+                false,
+            ),
+            // While a quote clip plays the card keeps showing the pre-clip view
+            // of the stashed track: the card would otherwise churn twice per
+            // clip (to the clip and back), and the clip is not a queued track.
+            Playback::Stashed(stash) => (
+                stash.track.clone(),
+                stash.was_paused.then_some(stash.offset_ms),
                 false,
             ),
         };
@@ -2655,6 +2796,8 @@ mod tests {
         assert_eq!(state.playback.state_name(), "Playing");
         state.playback = paused(&mut state, "a", 1_000);
         assert_eq!(state.playback.state_name(), "Paused");
+        state.playback = stashed("a", 1_000, false);
+        assert_eq!(state.playback.state_name(), "Stashed");
     }
 
     #[test]
@@ -2679,6 +2822,8 @@ mod tests {
             PlaybackChange::PrepareFailed,
             PlaybackChange::Leave,
             PlaybackChange::Interrupted,
+            PlaybackChange::Quote,
+            PlaybackChange::QuoteResume,
         ] {
             let word = change.as_str();
             assert!(!word.is_empty());
@@ -2951,6 +3096,208 @@ mod tests {
                 .expect_err("the stale prefetch must be cancelled")
                 .is_cancelled()
         );
+    }
+
+    /// A `Playback::Stashed` for `title` at `position_ms` (the media path is a
+    /// placeholder, as in the other playback-state tests: no decoder runs).
+    fn stashed(title: &str, position_ms: u64, was_paused: bool) -> Playback {
+        Playback::Stashed(Box::new(Stash {
+            track: track(title),
+            offset_ms: position_ms,
+            was_paused,
+            media: Some(MediaSource::File(MediaFile::for_test(
+                std::path::PathBuf::from("/nonexistent/stashed.bin"),
+            ))),
+        }))
+    }
+
+    /// A `QuotePlayback` at the state's next generation, so the quote
+    /// bookkeeping can be tested without a live decoder.
+    fn quote(state: &mut GuildState, name: &str) -> QuotePlayback {
+        let generation = state.next_quote_generation();
+        QuotePlayback {
+            generation,
+            name: name.to_string(),
+            pump: pending_abort_handle(),
+            control: PlaybackControl::new(0, state.effective_volume_percent()),
+        }
+    }
+
+    #[test]
+    fn a_stashed_track_is_still_the_current_track_but_not_started() {
+        // The stashed track is what `!queue` and the now-playing card show, but
+        // it is not playing (a clip is): a skip records nothing in the history,
+        // and the state has no live decoder generation.
+        let state = GuildState {
+            playback: stashed("song", 42_000, false),
+            ..GuildState::default()
+        };
+        assert_eq!(
+            state.playback.track().map(|t| t.title.as_str()),
+            Some("song")
+        );
+        assert!(state.playback.started_track().is_none());
+        assert_eq!(state.playback.generation(), None);
+        assert!(!state.playback.is_paused());
+        assert!(!state.playback.is_idle());
+        assert_eq!(state.playback.state_name(), "Stashed");
+        // The position is the remembered offset, not a live decoder's.
+        assert_eq!(state.live_position_ms(), 42_000);
+        assert_eq!(state.position_ms(), Some(42_000));
+    }
+
+    #[test]
+    fn a_stashed_paused_track_keeps_its_paused_view() {
+        // A track the user had paused comes back paused: the pre-clip card
+        // view keeps showing the pause position while the clip plays.
+        let mut state = GuildState {
+            playback: stashed("song", 12_000, true),
+            ..GuildState::default()
+        };
+        let view = state.now_playing_view().expect("a view");
+        assert!(view.paused);
+        assert_eq!(view.paused_position_ms, Some(12_000));
+        assert_eq!(view.track.title, "song");
+        assert!(!view.loading);
+        // A playing stashed track shows the playing view: the card does not
+        // churn when the clip starts.
+        state.playback = stashed("song", 12_000, false);
+        let view = state.now_playing_view().expect("a view");
+        assert!(!view.paused);
+        assert_eq!(view.paused_position_ms, None);
+    }
+
+    #[test]
+    fn a_stashed_track_keeps_its_media_for_a_resume() {
+        // The stashed track's file is what the resume re-decodes: it is
+        // reported as the track's media path, so the cache pin survives the
+        // clip.
+        let mut state = GuildState::default();
+        let path = temp_media_file("stashed.bin");
+        state.playback = Playback::Stashed(Box::new(Stash {
+            track: track("song"),
+            offset_ms: 0,
+            was_paused: false,
+            media: Some(MediaSource::File(MediaFile::for_test(path.clone()))),
+        }));
+        assert_eq!(state.track_media_path(), Some(path.clone()));
+        // A streamed stashed track has no reusable file.
+        state.playback = Playback::Stashed(Box::new(Stash {
+            track: track("stream"),
+            offset_ms: 0,
+            was_paused: false,
+            media: None,
+        }));
+        assert_eq!(state.track_media_path(), None);
+    }
+
+    #[test]
+    fn clearing_playback_aborts_a_playing_quote_clip() {
+        // `!stop`/`!leave`/a room loss clears the playback slot; the clip lives
+        // beside it, so it must be aborted too or it would keep publishing.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        let task = runtime.spawn(std::future::pending::<()>());
+        let mut state = GuildState {
+            playback: stashed("song", 1_000, false),
+            quote: Some(QuotePlayback {
+                generation: 1,
+                name: "pie".to_string(),
+                pump: task.abort_handle(),
+                control: PlaybackControl::new(0, 100),
+            }),
+            ..GuildState::default()
+        };
+        assert!(state.is_quote_playing());
+        let held = state.quote.as_ref().expect("a clip").control.clone();
+        held.set_volume_percent(150);
+        // A volume change reaches the clip's control as well as the track's.
+        state.volume = GuildVolume::clamped(150);
+        state.apply_effective_volume();
+        assert_eq!(
+            state
+                .quote
+                .as_ref()
+                .expect("a clip")
+                .control
+                .volume_percent(),
+            150
+        );
+        // Clearing playback drops the clip and aborts its pump, and the
+        // stashed track is handed back.
+        let displaced = state.clear_playback(PlaybackChange::Stop);
+        assert_eq!(displaced.map(|t| t.title), Some("song".to_string()));
+        assert!(!state.is_quote_playing());
+        assert!(state.quote.is_none());
+        assert!(state.playback.is_idle());
+        runtime.block_on(async {
+            tokio::task::yield_now().await;
+        });
+        assert!(task.is_finished(), "the clip pump must be aborted");
+    }
+
+    #[test]
+    fn a_quote_generation_only_matches_the_running_clip() {
+        // A report from a replaced/skipped clip is stale: the generation check
+        // is what discards it.
+        let mut state = GuildState::default();
+        assert!(!state.is_current_quote(0));
+        let first = quote(&mut state, "one");
+        let generation = first.generation;
+        state.quote = Some(first);
+        assert!(state.is_current_quote(generation));
+        state.abort_quote();
+        assert!(!state.is_current_quote(generation));
+        let second = quote(&mut state, "two");
+        let second_generation = second.generation;
+        assert_ne!(second_generation, generation);
+        state.quote = Some(second);
+        assert!(state.is_current_quote(second_generation));
+        assert!(!state.is_current_quote(generation));
+    }
+
+    #[test]
+    fn a_leave_drops_a_playing_clip_and_its_stash() {
+        // `!leave` ends the session: the clip is aborted and the stashed track
+        // is dropped with the queue (it is not requeued into a session that no
+        // longer exists).
+        let mut state = GuildState::default();
+        state.playback = stashed("song", 5_000, false);
+        state.quote = Some(quote(&mut state, "pie"));
+        let _ = state.clear_for_leave();
+        assert!(!state.is_quote_playing());
+        assert!(state.playback.is_idle());
+        assert!(state.queue.is_empty());
+        assert!(state.current_track().is_none());
+    }
+
+    #[test]
+    fn a_channel_move_requeues_the_stashed_track_and_drops_the_clip() {
+        // A room loss or channel move interrupts the clip: the clip is aborted
+        // and the stashed track goes back to the front of the queue.
+        let mut state = GuildState::default();
+        state.playback = stashed("song", 5_000, false);
+        state.quote = Some(quote(&mut state, "pie"));
+        state.queue.push([track("next")]);
+        assert!(state.suspend_playback(PlaybackChange::Move));
+        assert!(!state.is_quote_playing());
+        assert!(state.playback.is_idle());
+        assert_eq!(pending_titles(&state), ["song", "next"]);
+    }
+
+    #[test]
+    fn every_playback_change_has_a_short_reason_word_including_the_quote_ones() {
+        for change in [PlaybackChange::Quote, PlaybackChange::QuoteResume] {
+            let word = change.as_str();
+            assert!(!word.is_empty());
+            assert!(
+                word.chars().all(|c| c.is_ascii_lowercase() || c == '_'),
+                "{word} is not snake_case"
+            );
+        }
+        assert_eq!(PlaybackChange::Quote.as_str(), "quote");
+        assert_eq!(PlaybackChange::QuoteResume.as_str(), "quote_resume");
     }
 
     #[test]

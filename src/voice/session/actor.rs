@@ -24,12 +24,12 @@ use tracing::{debug, info, warn};
 
 use super::commands::{
     GuildCommand, JoinRequest, LeaveRequest, MusicRequest, PendingPlay, PlayTracksRequest,
-    ReactionOutcome, VolumeRequest,
+    QuoteRequest, ReactionOutcome, VolumeRequest,
 };
 use super::connection::{
     ActiveSession, JoinStart, PendingJoin, connect_room, end_session, send_op4, watch_room,
 };
-use super::pump::{silence_pump, spawn_music_pump, spawn_stream_pump};
+use super::pump::{silence_pump, spawn_clip_pump, spawn_music_pump, spawn_stream_pump};
 use super::queries::{
     FailureDisposition, JOIN_TIMEOUT, NOTE_TIMEOUT, PreparedOutcome, failure_disposition,
     prepare_track, resolve_query,
@@ -41,9 +41,9 @@ use super::reply::{
 use super::state::{
     ActiveTrack, BotVoiceState, GuildState, GuildVolume, Lookup, LookupTracks,
     MAX_CONSECUTIVE_START_FAILURES, NowPlayingShown, Playback, PlaybackChange, Prefetch, Preparing,
-    PumpReport, SourceClosedAction, SourceRecovery, blast_ends, bot_voice_state_action,
-    control_action_for, note_channel_for, same_voice_channel, source_closed_action,
-    unprompted_move_target,
+    PumpReport, QuotePlayback, QuoteReport, SourceClosedAction, SourceRecovery, Stash, blast_ends,
+    bot_voice_state_action, control_action_for, note_channel_for, same_voice_channel,
+    source_closed_action, unprompted_move_target,
 };
 use crate::voice::{
     ffmpeg::{BLAST_VOLUME_PERCENT, PlaybackControl, PlaybackSpec},
@@ -107,6 +107,10 @@ impl GuildActor {
                 }
                 GuildCommand::PlayTracks(req) => {
                     self.handle_play(PendingPlay::Tracks(req)).await;
+                    self.sync_now_playing().await;
+                }
+                GuildCommand::PlayQuote(req) => {
+                    self.handle_play_quote_command(req).await;
                     self.sync_now_playing().await;
                 }
                 GuildCommand::CurrentChannel { reply } => {
@@ -177,6 +181,10 @@ impl GuildActor {
                 }
                 GuildCommand::PumpReport { generation, report } => {
                     self.handle_pump_report(generation, report).await;
+                    self.sync_now_playing().await;
+                }
+                GuildCommand::QuoteReport { generation, report } => {
+                    self.handle_quote_report(generation, report).await;
                     self.sync_now_playing().await;
                 }
                 GuildCommand::Prepared {
@@ -342,12 +350,6 @@ impl GuildActor {
             "No VOICE_SERVER_UPDATE arrived for the pending join; expiring it"
         );
         let channel_id = self.state.pending.as_ref().map(|j| j.channel_id);
-        let prefix = self
-            .state
-            .pending
-            .as_ref()
-            .map(|j| j.prefix.clone())
-            .unwrap_or_default();
         self.state.pending = None;
         let message = match channel_id {
             Some(id) => {
@@ -359,7 +361,8 @@ impl GuildActor {
             let _ = reply.send(message.clone());
         }
         if let Some(play) = self.state.pending_play.take() {
-            play.send_reply(format!("{message} Run `{prefix}play <query>` again."));
+            let retry = play.retry_command();
+            play.send_reply(format!("{message} Run {retry} again."));
         }
         // A `SourceClosed` recovery waiting on this grant has failed: post the
         // note so the user knows playback stopped and how to resume.
@@ -1041,9 +1044,9 @@ impl GuildActor {
                     JoinStart::Pending | JoinStart::Moving => {}
                 }
                 if let Some(previous) = self.state.pending_play.replace(req) {
-                    let previous_prefix = previous.prefix().to_string();
+                    let retry = previous.retry_command();
                     previous.send_reply(format!(
-                        "Superseded by a newer play request; please run `{previous_prefix}play <query>` again in a moment."
+                        "Superseded by a newer play request; please run {retry} again in a moment."
                     ));
                 }
                 // A lookup still in flight is superseded by this newer play
@@ -1080,9 +1083,9 @@ impl GuildActor {
             }
         }
         if let Some(previous) = self.state.pending_play.replace(req) {
-            let previous_prefix = previous.prefix().to_string();
+            let retry = previous.retry_command();
             previous.send_reply(format!(
-                "Superseded by a newer play request; please run `{previous_prefix}play <query>` again in a moment."
+                "Superseded by a newer play request; please run {retry} again in a moment."
             ));
         }
         // A lookup still in flight is superseded by this parked play too.
@@ -1091,11 +1094,158 @@ impl GuildActor {
 
     /// Runs a play request once the guild has a live session: a query spawns
     /// the track lookup task off the actor, a saved playlist's tracks are
-    /// queued as-is.
+    /// queued as-is, and a quote clip starts over the (stashed) track.
     async fn do_pending_play(&mut self, req: PendingPlay) {
         match req {
             PendingPlay::Query(req) => self.do_play(req).await,
             PendingPlay::Tracks(req) => self.do_play_tracks(req).await,
+            PendingPlay::Quote(req) => self.handle_play_quote(req),
+        }
+    }
+
+    /// Handles `GuildCommand::PlayQuote`: the same join/move/supersede plumbing
+    /// `!play` uses (so a not-connected `!quote` joins the caller's voice
+    /// channel first and plays the clip when the grant arrives), then
+    /// [`Self::handle_play_quote`].
+    async fn handle_play_quote_command(&mut self, req: QuoteRequest) {
+        self.handle_play(PendingPlay::Quote(req)).await;
+    }
+
+    /// Plays `req.clip` as a quote clip over whatever is playing: a started
+    /// track is stashed (with its position and its media) and resumed when the
+    /// clip ends, a track still being prepared is requeued at the front, and
+    /// an idle guild just plays the clip.
+    ///
+    /// The clip is not a queued track: it lives in [`GuildState::quote`] and
+    /// reports through [`GuildCommand::QuoteReport`], so its end can never
+    /// advance the queue.
+    fn handle_play_quote(&mut self, req: QuoteRequest) {
+        if !self.state.is_live() {
+            let _ = req
+                .reply
+                .send("Not connected to voice in this server.".to_string());
+            return;
+        }
+        let Some(source) = self.state.session.as_ref().map(|s| s.source.clone()) else {
+            let _ = req
+                .reply
+                .send("Not connected to voice in this server.".to_string());
+            return;
+        };
+
+        // A clip already playing is replaced: abort its pump first so the new
+        // clip is the only publisher, and the stashed track stays stashed.
+        self.state.abort_quote();
+        // The old decoder (or the silence covering a prepare) must stop before
+        // the clip's pump starts: two pumps racing for the source would
+        // interleave frames.
+        if let Some(session) = self.state.session.as_mut() {
+            session.pump.abort();
+            session.source.clear_buffer();
+        }
+
+        // Set aside whatever is playing: a started track is stashed with its
+        // position and its media, a track still being prepared goes back to
+        // the front of the queue (it has no media to resume from), and an idle
+        // guild has nothing to set aside.
+        let (from, stash) = self.stash_playback();
+        if let Some(stash) = stash {
+            self.state.set_playback_from(
+                from,
+                Playback::Stashed(Box::new(stash)),
+                PlaybackChange::Quote,
+            );
+        } else if from != "Stashed" && from != "Idle" {
+            // A prepare was cancelled and requeued: the playback slot is idle
+            // (the clip is not a track). A clip replacing a clip leaves the
+            // state as it was, with no transition to log.
+            self.state
+                .set_playback_from(from, Playback::Idle, PlaybackChange::Quote);
+        }
+
+        let generation = self.state.next_quote_generation();
+        let control = PlaybackControl::new(0, self.state.effective_volume_percent());
+        let pump = spawn_clip_pump(
+            source,
+            self.guild_id,
+            generation,
+            req.name.clone(),
+            req.clip.clone(),
+            PlaybackSpec::default(),
+            Arc::clone(&control),
+            self.tx.clone(),
+        );
+        self.state.quote = Some(QuotePlayback {
+            generation,
+            name: req.name.clone(),
+            pump,
+            control,
+        });
+        info!(
+            guild = %self.guild_id,
+            quote = %req.name,
+            clip = %req.clip.display(),
+            "Playing a quote clip"
+        );
+        let _ = req
+            .reply
+            .send(format!("Playing quote **{}**.", escape_markdown(&req.name)));
+    }
+
+    /// Sets aside the current playback for a quote clip to play over it.
+    /// Returns the outgoing state name (for the transition log) and the stash
+    /// to install, if there is one.
+    ///
+    /// * `Playing`/`Paused`: the track becomes a [`Stash`] carrying its
+    ///   position, paused flag, and its media. Its pump is aborted (the clip
+    ///   takes the source) but the media handle and its cache pin stay alive.
+    /// * `Preparing`: the prepare task is aborted and the track goes back to
+    ///   the front of the queue (it has no media to resume from); nothing is
+    ///   stashed.
+    /// * `Idle`/`Stashed`: nothing to set aside.
+    fn stash_playback(&mut self) -> (&'static str, Option<Stash>) {
+        let from = self.state.playback.state_name();
+        match std::mem::replace(&mut self.state.playback, Playback::Idle) {
+            Playback::Idle => (from, None),
+            Playback::Stashed(stash) => {
+                // A clip replacing a clip: the stashed track stays stashed.
+                self.state.playback = Playback::Stashed(stash);
+                (from, None)
+            }
+            Playback::Preparing(preparing) => {
+                if let Some(abort) = preparing.abort {
+                    abort.abort();
+                }
+                self.state.queue.requeue_front(preparing.track);
+                // The interrupted track is the queue front again: a prefetch
+                // for what used to be next is dropped.
+                self.state.retain_prefetch_for_front();
+                // The prepare's generation is stale now.
+                self.state.next_generation();
+                (from, None)
+            }
+            Playback::Playing(active) => {
+                let offset_ms = active.control.position_ms();
+                let stash = Stash {
+                    track: active.track,
+                    offset_ms,
+                    was_paused: false,
+                    media: Some(active.media),
+                };
+                active.pump.abort();
+                (from, Some(stash))
+            }
+            Playback::Paused(active) => {
+                let offset_ms = active.control.position_ms();
+                let stash = Stash {
+                    track: active.track,
+                    offset_ms,
+                    was_paused: true,
+                    media: Some(active.media),
+                };
+                active.pump.abort();
+                (from, Some(stash))
+            }
         }
     }
 
@@ -1343,6 +1493,12 @@ impl GuildActor {
         // A lookup still in flight has not queued anything yet: cancel it so a
         // slow play request cannot land behind this skip. The skip itself
         // never waits for the lookup.
+        // A quote clip is not a queued track: `!skip` ends the clip and puts
+        // back the track it set aside (if any), rather than advancing the
+        // queue past it.
+        if self.state.is_quote_playing() {
+            return self.skip_quote();
+        }
         let cancelled_lookup = self
             .state
             .cancel_lookup(|_| "The pending play request was cancelled by a skip.".to_string());
@@ -1394,6 +1550,38 @@ impl GuildActor {
         }
     }
 
+    /// Handles `!skip` while a quote clip plays: aborts the clip and restores
+    /// the track it set aside (or goes back to idle silence when nothing was
+    /// stashed). The queue is untouched: the clip was never in it.
+    fn skip_quote(&mut self) -> String {
+        let name = self
+            .state
+            .quote
+            .as_ref()
+            .map(|quote| quote.name.clone())
+            .unwrap_or_default();
+        // Abort the clip's pump before the stash is restored, so two decoders
+        // never publish into the same source.
+        self.state.abort_quote();
+        if let Some(session) = self.state.session.as_mut() {
+            session.source.clear_buffer();
+        }
+        self.resume_stashed();
+        // The stash may have been restored to Playing, Paused or Preparing; a
+        // prepared restore is still a resume (the track will play).
+        match self.state.playback.track() {
+            Some(track) if !matches!(self.state.playback, Playback::Idle) => format!(
+                "Skipped quote **{}**. Resuming **{}**.",
+                escape_markdown(&name),
+                escape_markdown(&track.title)
+            ),
+            _ => format!(
+                "Skipped quote **{}**. The queue is empty.",
+                escape_markdown(&name)
+            ),
+        }
+    }
+
     /// Handles `!stop`: stops playback and clears the queue; the session stays
     /// live (in the voice channel) until `!leave`.
     fn handle_stop(&mut self, prefix: &str) -> String {
@@ -1403,7 +1591,10 @@ impl GuildActor {
         let cancelled_lookup = self
             .state
             .cancel_lookup(|_| "The pending play request was cancelled by a stop.".to_string());
-        if self.state.playback.is_idle() && self.state.queue.is_empty() {
+        if self.state.playback.is_idle()
+            && self.state.queue.is_empty()
+            && !self.state.is_quote_playing()
+        {
             if cancelled_lookup {
                 return format!(
                     "Cancelled the pending play request. Start something with `{prefix}play <query>`."
@@ -1415,7 +1606,12 @@ impl GuildActor {
         }
 
         let mut dropped = self.state.queue.clear();
-        if self.state.clear_playback(PlaybackChange::Stop).is_some() {
+        // A playing quote clip is stopped along with the track it set aside:
+        // `clear_playback` aborts it (it lives beside the playback slot), and a
+        // clip with nothing stashed still counts as the thing that was stopped.
+        let clip_playing = self.state.is_quote_playing();
+        let stopped = self.state.clear_playback(PlaybackChange::Stop);
+        if stopped.is_some() || clip_playing {
             dropped += 1;
         }
         // A user-initiated stop clears the recovery bound along with the queue.
@@ -1465,6 +1661,19 @@ impl GuildActor {
                 format_duration(active.track.duration_ms),
                 format_duration(active.control.position_ms())
             )),
+            // A quote clip playing over the set-aside track: show the track as
+            // it was when the clip took over, and name the clip.
+            Playback::Stashed(stash) => lines.push(format!(
+                "{}: {} (`{}`) at `{}` — a quote clip is playing",
+                if stash.was_paused {
+                    "Paused"
+                } else {
+                    "Now playing"
+                },
+                track_byline(&stash.track.title, &stash.track.author),
+                format_duration(stash.track.duration_ms),
+                format_duration(stash.offset_ms),
+            )),
         }
         for (index, track) in self.state.queue.pending().iter().enumerate() {
             lines.push(format!(
@@ -1477,6 +1686,19 @@ impl GuildActor {
         truncate_queue_lines(&lines)
     }
 
+    /// The one-line refusal a track-control command answers with while a quote
+    /// clip plays: the clip has no pause/skip-back/restart semantics, so
+    /// `!pause`/`!resume`/`!prev`/`!restart` say so instead of acting on the
+    /// stashed track. `!skip` and `!stop` still work (they end the clip).
+    fn quote_guard(&self, prefix: &str, command: &str) -> Option<String> {
+        self.state.is_quote_playing().then(|| {
+            format!(
+                "A quote is playing — `{prefix}{command}` does not apply. \
+                 Use `{prefix}skip` to end it and resume the track, or `{prefix}stop` to stop."
+            )
+        })
+    }
+
     /// Handles `!pause`: flips the pump's pause flag. The decoder and its temp
     /// file stay alive, the pump publishes silence instead of audio, and the
     /// position is frozen where it stopped; resuming continues from the same
@@ -1484,6 +1706,9 @@ impl GuildActor {
     fn handle_pause(&mut self, prefix: &str) -> String {
         if !self.state.is_live() {
             return "Not connected to voice in this server.".to_string();
+        }
+        if let Some(refusal) = self.quote_guard(prefix, "pause") {
+            return refusal;
         }
         let previous = std::mem::replace(&mut self.state.playback, Playback::Idle);
         match previous {
@@ -1496,6 +1721,13 @@ impl GuildActor {
             Playback::Preparing(preparing) => {
                 self.state.playback = Playback::Preparing(preparing);
                 "Nothing is playing yet — the track is still being prepared.".to_string()
+            }
+            Playback::Stashed(stash) => {
+                // Unreachable: a stashed track always has a clip playing, which
+                // `quote_guard` above already refused. Put the state back
+                // rather than dropping the track.
+                self.state.playback = Playback::Stashed(stash);
+                format!("Nothing is playing. Start something with `{prefix}play <query>`.")
             }
             Playback::Idle => {
                 format!("Nothing is playing. Start something with `{prefix}play <query>`.")
@@ -1526,6 +1758,9 @@ impl GuildActor {
         if !self.state.is_live() {
             return "Not connected to voice in this server.".to_string();
         }
+        if let Some(refusal) = self.quote_guard(prefix, "resume") {
+            return refusal;
+        }
         let previous = std::mem::replace(&mut self.state.playback, Playback::Idle);
         match previous {
             Playback::Paused(active) => {
@@ -1551,6 +1786,10 @@ impl GuildActor {
             Playback::Playing(active) => {
                 self.state.playback = Playback::Playing(active);
                 "Playback is not paused.".to_string()
+            }
+            Playback::Stashed(stash) => {
+                self.state.playback = Playback::Stashed(stash);
+                format!("Nothing is paused. Start something with `{prefix}play <query>`.")
             }
             Playback::Idle => {
                 format!("Nothing is paused. Start something with `{prefix}play <query>`.")
@@ -1636,12 +1875,19 @@ impl GuildActor {
         if !self.state.is_live() {
             return "Not connected to voice in this server.".to_string();
         }
+        if let Some(refusal) = self.quote_guard(prefix, "restart") {
+            return refusal;
+        }
         // A user-initiated restart earns a fresh `SourceClosed` recovery bound.
         self.state.reset_source_recovery();
         let from = self.state.playback.state_name();
         let previous = std::mem::replace(&mut self.state.playback, Playback::Idle);
         let was_paused = matches!(previous, Playback::Paused(_));
         match previous {
+            Playback::Stashed(stash) => {
+                self.state.playback = Playback::Stashed(stash);
+                format!("Nothing is playing. Start something with `{prefix}play <query>`.")
+            }
             Playback::Idle => {
                 format!("Nothing is playing. Start something with `{prefix}play <query>`.")
             }
@@ -1734,6 +1980,9 @@ impl GuildActor {
         if !self.state.is_live() {
             return "Not connected to voice in this server.".to_string();
         }
+        if let Some(refusal) = self.quote_guard(prefix, "prev") {
+            return refusal;
+        }
         let Some(previous) = self.state.history.pop() else {
             return format!(
                 "There is no previous track to replay. Tracks are remembered as they finish; \
@@ -1785,8 +2034,15 @@ impl GuildActor {
                     );
                 }
                 // Apply the (non-blast) setting to the live pump, including when
-                // the only change was ending a burst.
+                // the only change was ending a burst. A playing quote clip takes
+                // the new gain too.
                 self.state.apply_effective_volume();
+                if self.state.is_quote_playing() {
+                    return format!(
+                        "Volume set to {}%{clamped_note}. It applies to the quote clip immediately.",
+                        volume.percent()
+                    );
+                }
                 match &self.state.playback {
                     Playback::Playing(_) | Playback::Paused(_) => {
                         if self.state.playback.is_paused() {
@@ -1806,7 +2062,7 @@ impl GuildActor {
                             volume.percent()
                         );
                     }
-                    Playback::Idle => {}
+                    Playback::Idle | Playback::Stashed(_) => {}
                 }
                 format!(
                     "Volume set to {}%{clamped_note}. It applies to the next track.",
@@ -1867,6 +2123,9 @@ impl GuildActor {
             return None;
         }
         let track = self.state.queue.take_next()?;
+        // Starting a queued track ends any quote clip playing over the state:
+        // two decoders publishing into the same source would interleave.
+        self.state.abort_quote();
         // A track resumed after a closed source starts at the position it
         // stopped at, and stays paused if it was paused there; any other
         // start begins at 0:00.
@@ -2354,6 +2613,145 @@ impl GuildActor {
         }
     }
 
+    /// Handles a quote-clip pump report for `generation`. A stale report (the
+    /// clip was skipped, stopped or replaced) is discarded. On a normal end the
+    /// stashed track is restored; a decode failure or interruption does the
+    /// same and notes it.
+    async fn handle_quote_report(&mut self, generation: u64, report: QuoteReport) {
+        if !self.state.is_current_quote(generation) {
+            debug!(
+                guild = %self.guild_id,
+                "Discarding a stale quote clip report (generation {generation})."
+            );
+            return;
+        }
+        let Some(quote) = self.state.quote.take() else {
+            return;
+        };
+        let name = quote.name;
+        match report {
+            QuoteReport::Finished => {
+                debug!(guild = %self.guild_id, quote = %name, "Quote clip finished");
+            }
+            QuoteReport::Interrupted(reason) => {
+                warn!(guild = %self.guild_id, quote = %name, %reason, "Quote clip was interrupted");
+            }
+            QuoteReport::Failed(err) => {
+                warn!(guild = %self.guild_id, quote = %name, %err, "Quote clip playback failed");
+            }
+            QuoteReport::SourceClosed => {
+                // The source is unusable: the session cannot publish another
+                // frame. Restore the stashed track first (so the recovery has
+                // a current track to resume), then run the same bounded
+                // rejoin-and-resume the music path uses.
+                warn!(
+                    guild = %self.guild_id,
+                    quote = %name,
+                    "The audio source closed during a quote clip"
+                );
+                self.resume_stashed();
+                self.handle_source_closed().await;
+                return;
+            }
+        }
+        self.resume_stashed();
+    }
+
+    /// Restores the track a quote clip set aside: re-decodes the kept file from
+    /// the stashed offset (no re-download), or re-prepares the track when there
+    /// is no reusable media (a streamed track, or the file disappeared). With
+    /// nothing stashed the guild goes back to idle silence.
+    fn resume_stashed(&mut self) {
+        let from = self.state.playback.state_name();
+        let Playback::Stashed(stash) = std::mem::replace(&mut self.state.playback, Playback::Idle)
+        else {
+            // Nothing was stashed (the clip played into an idle guild) or the
+            // slot already moved on: continue the queue if anything is waiting
+            // behind (the same resume a track end runs), otherwise go back to
+            // idle silence.
+            if from != "Idle" {
+                self.state
+                    .set_playback_from(from, Playback::Idle, PlaybackChange::QuoteResume);
+            }
+            if self.kick_start().is_none() {
+                self.play_idle_silence();
+            }
+            return;
+        };
+        let Some(session) = self.state.session.as_ref().map(|s| s.source.clone()) else {
+            // The session ended while the clip played: the stashed track has
+            // nowhere to play. Put it back at the front of the queue so a later
+            // join/play picks it up.
+            self.state.queue.requeue_front(stash.track);
+            self.state
+                .set_playback_from(from, Playback::Idle, PlaybackChange::QuoteResume);
+            return;
+        };
+        // A reusable file is re-decoded from the stashed offset: no download,
+        // no re-prepare. Anything else (a streamed track's temp file is only a
+        // prefix, and a swept file is gone) is re-prepared from the offset.
+        let Some(media) = stash.media.filter(|media| match media {
+            MediaSource::File(file) => file.path().exists(),
+            MediaSource::Stream(_) => false,
+        }) else {
+            self.state
+                .set_playback_from(from, Playback::Idle, PlaybackChange::QuoteResume);
+            let spec = self.state.current_spec(stash.offset_ms);
+            self.launch_prepare(stash.track, spec, PlaybackChange::QuoteResume);
+            // A track the user had paused comes back paused.
+            if stash.was_paused {
+                self.state.mark_preparing_paused(true);
+            }
+            return;
+        };
+        let spec = self.state.current_spec(stash.offset_ms);
+        if let Some(session) = self.state.session.as_mut() {
+            // The clip's pump is gone and any silence pump that covered the gap
+            // must stop before the music pump starts, or two publishers race
+            // for the source. Stale PCM from the clip is dropped too.
+            session.pump.abort();
+            session.source.clear_buffer();
+        }
+        let generation = self.state.next_generation();
+        let control = PlaybackControl::new(stash.offset_ms, self.state.effective_volume_percent());
+        if stash.was_paused {
+            control.set_paused(true);
+        }
+        let track = stash.track;
+        let pump = spawn_music_pump(
+            session,
+            self.guild_id,
+            generation,
+            track.clone(),
+            media.path().to_path_buf(),
+            spec,
+            Arc::clone(&control),
+            self.tx.clone(),
+        );
+        let started = if stash.was_paused {
+            Playback::Paused(ActiveTrack {
+                generation,
+                track,
+                media,
+                control,
+                pump,
+                retried: false,
+            })
+        } else {
+            Playback::Playing(ActiveTrack {
+                generation,
+                track,
+                media,
+                control,
+                pump,
+                retried: false,
+            })
+        };
+        self.state
+            .set_playback_from(from, started, PlaybackChange::QuoteResume);
+        self.launch_prefetch();
+    }
+
     /// Handles the LiveKit audio source closing mid-track: the room's media
     /// path is unusable (the source's internal buffer stopped draining), so the
     /// session cannot publish another frame. Attempts a bounded recovery: the
@@ -2493,18 +2891,18 @@ impl GuildActor {
                 active.media.path().to_path_buf(),
                 true,
             ),
-            Playback::Idle | Playback::Preparing(_) => return,
+            Playback::Idle | Playback::Preparing(_) | Playback::Stashed(_) => return,
         };
         let is_stream = match &self.state.playback {
             Playback::Playing(active) | Playback::Paused(active) => active.media.is_stream(),
-            Playback::Idle | Playback::Preparing(_) => return,
+            Playback::Idle | Playback::Preparing(_) | Playback::Stashed(_) => return,
         };
         if self.state.playback.generation() != Some(generation) {
             return;
         }
         let retried = match &self.state.playback {
             Playback::Playing(active) | Playback::Paused(active) => active.retried,
-            Playback::Idle | Playback::Preparing(_) => return,
+            Playback::Idle | Playback::Preparing(_) | Playback::Stashed(_) => return,
         };
         if retried {
             warn!(
@@ -2557,7 +2955,7 @@ impl GuildActor {
         let spec = self.state.current_spec(offset_ms);
         let active = match &mut self.state.playback {
             Playback::Playing(active) | Playback::Paused(active) => active,
-            Playback::Idle | Playback::Preparing(_) => return,
+            Playback::Idle | Playback::Preparing(_) | Playback::Stashed(_) => return,
         };
         active.pump.abort();
         active.retried = true;

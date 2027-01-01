@@ -1,4 +1,5 @@
-//! The `!join`, `!leave`, `!play`, `!skip`, `!stop`, and `!queue` commands.
+//! The `!join`, `!leave`, `!play`, `!quote`, `!skip`, `!stop`, and `!queue`
+//! commands.
 //!
 //! `!join <#123>` / `!join 123` / `!join Music` resolves the target (a
 //! channel mention, ID, or voice-channel name via [`resolve_channel_name`]),
@@ -18,16 +19,23 @@
 //! lists it. `!leave` asks the supervisor to disconnect from the guild's voice
 //! channel.
 //!
-//! **Voice-presence rule.** `!play` requires the caller to be in *a* voice
-//! channel (the bot joins or moves to them). Every other voice command
-//! (`!skip`, `!stop`, `!leave`, `!pause`, `!resume`, `!restart`, `!prev`,
-//! `!volume`, `!queue`) requires the caller to be in the **same** voice channel
-//! as the bot's live session ([`crate::voice::same_voice_channel`], via
-//! [`control_gate`]); when the bot is not connected the session's "Not
-//! connected to voice in this server." answer is kept. `!join <target>`
-//! requires the caller to be in that target channel ([`join_target_gate`]);
-//! no-argument `!join` already resolves to the caller's own channel. There is
-//! no admin or permission bypass: the rule is purely voice-channel presence.
+//! `!quote [name]` plays a quote clip (a random one with no argument) over
+//! whatever is playing, pausing it and resuming it afterwards; it requires the
+//! caller to be in a voice channel and auto-joins the same way `!play` does.
+//! `!quote get <name>` is a plain text reply with a link to the clip and is not
+//! gated.
+//!
+//! **Voice-presence rule.** `!play` and `!quote` require the caller to be in
+//! *a* voice channel (the bot joins or moves to them). Every other voice
+//! command (`!skip`, `!stop`, `!leave`, `!pause`, `!resume`, `!restart`,
+//! `!prev`, `!volume`, `!queue`) requires the caller to be in the **same**
+//! voice channel as the bot's live session
+//! ([`crate::voice::same_voice_channel`], via [`control_gate`]); when the bot is
+//! not connected the session's "Not connected to voice in this server." answer
+//! is kept. `!join <target>` requires the caller to be in that target channel
+//! ([`join_target_gate`]); no-argument `!join` already resolves to the caller's
+//! own channel. There is no admin or permission bypass: the rule is purely
+//! voice-channel presence.
 //!
 //! [`handle_reaction_add`] is the reaction-side handler for the now-playing
 //! controls: it forwards a tap to the guild actor (which owns the voice state)
@@ -391,6 +399,166 @@ pub async fn handle_play(
         }
     }
     Ok(())
+}
+
+/// Handles `!quote [name]`: plays a quote clip over whatever is playing, from
+/// the caller's voice channel (auto-joining it if the bot is not connected,
+/// exactly like `!play`).
+///
+/// The clip is resolved here, before the actor is entered: the actor has no
+/// database handle, and a URL-sourced quote is fetched off the actor too. A
+/// quote with no playable clip answers with a plain one-line reason instead.
+///
+/// `name` is `None` for a random pick (`!quote`). The random pick reuses the
+/// guild quote-name listing and a process-entropy roll rather than a new
+/// database query, and falls back to the named path once the name is chosen.
+pub async fn handle_quote(
+    ctx: &BotContext,
+    fluxer: &Context,
+    message: &CachedMessage,
+    guild_id: Id<GuildMarker>,
+    name: Option<String>,
+) -> Result<()> {
+    let prefix = &ctx.config.prefix;
+    let author = message.author.load();
+    let user_id = author.id;
+    let guild_i64 = crate::ids::DbId::new(guild_id).as_i64();
+
+    // The presence gate (playback branch only): the caller must be in a voice
+    // channel in this guild. The bot joins that channel, moves to it when
+    // connected elsewhere, or stays put and plays when already there.
+    let location = ctx.services.voice_states.channel_of(user_id);
+    let channel_id = match play_channel_for(location, guild_id, prefix) {
+        Ok(channel_id) => channel_id,
+        Err(msg) => {
+            crate::error::fluxer(message.reply(fluxer, msg).await)?;
+            return Ok(());
+        }
+    };
+
+    // Pick the quote: the named one, or a random name from the guild listing.
+    let name = match name {
+        Some(name) if !name.trim().is_empty() => name.trim().to_string(),
+        Some(_) => {
+            // `!quote` with only whitespace behaves as `!quote`.
+            return quote_random(ctx, fluxer, message, guild_id, guild_i64, channel_id).await;
+        }
+        None => {
+            return quote_random(ctx, fluxer, message, guild_id, guild_i64, channel_id).await;
+        }
+    };
+    quote_play(ctx, fluxer, message, guild_id, guild_i64, channel_id, &name).await
+}
+
+/// Resolves a random quote name from the guild's listing and plays it.
+async fn quote_random(
+    ctx: &BotContext,
+    fluxer: &Context,
+    message: &CachedMessage,
+    guild_id: Id<GuildMarker>,
+    guild_i64: i64,
+    channel_id: Id<ChannelMarker>,
+) -> Result<()> {
+    let prefix = &ctx.config.prefix;
+    let names = crate::commands::browse::list_guild_quotes(&ctx.services.db, guild_i64).await?;
+    let Some(name) = pick_random(&names) else {
+        let msg = format!(
+            "No quotes are saved in this server yet. Add one: `{prefix}add quote <name> <url>`."
+        );
+        crate::error::fluxer(message.reply(fluxer, msg).await)?;
+        return Ok(());
+    };
+    let name = name.clone();
+    quote_play(ctx, fluxer, message, guild_id, guild_i64, channel_id, &name).await
+}
+
+/// Looks `name` up, resolves (and, for a URL quote, fetches) its clip, and asks
+/// the supervisor to play it.
+async fn quote_play(
+    ctx: &BotContext,
+    fluxer: &Context,
+    message: &CachedMessage,
+    guild_id: Id<GuildMarker>,
+    guild_i64: i64,
+    channel_id: Id<ChannelMarker>,
+    name: &str,
+) -> Result<()> {
+    let row = crate::commands::browse::find_quote(&ctx.services.db, guild_i64, name).await?;
+    let Some(row) = row else {
+        crate::error::fluxer(message.reply(fluxer, "Quote not found.").await)?;
+        return Ok(());
+    };
+
+    let quotes = crate::voice::quote::QuotesDir::from_env();
+    let clip = match crate::voice::quote::resolve(&quotes, &row.name, &row.url) {
+        Ok(crate::voice::quote::ResolvedClip::Path(path)) => path,
+        Ok(crate::voice::quote::ResolvedClip::Url(url)) => {
+            match quotes.fetch(&row.name, &url).await {
+                Ok(path) => path,
+                Err(err) => {
+                    crate::error::fluxer(message.reply(fluxer, err.message()).await)?;
+                    return Ok(());
+                }
+            }
+        }
+        Err(err) => {
+            crate::error::fluxer(message.reply(fluxer, err.message()).await)?;
+            return Ok(());
+        }
+    };
+
+    let reply = ctx
+        .services
+        .voice
+        .play_quote(
+            guild_id,
+            row.name.clone(),
+            clip,
+            Some(channel_id),
+            &ctx.config.prefix,
+        )
+        .await;
+    send_playback_reply(ctx, fluxer, message, guild_id, reply).await
+}
+
+/// Picks one entry at random from `choices` with a process-entropy roll, or
+/// `None` when the list is empty.
+///
+/// `rand` is not a dependency of this crate and one pick per `!quote` needs
+/// neither cryptographic quality nor a new dependency: [`RandomState`] is
+/// seeded from OS entropy (plus a per-instance counter) and the clock is mixed
+/// in, so repeated picks in one process do not repeat a sequence. The same
+/// generator the queue shuffle uses.
+///
+/// [`RandomState`]: std::collections::hash_map::RandomState
+fn pick_random<T>(choices: &[T]) -> Option<&T> {
+    use std::hash::{BuildHasher, Hasher};
+
+    if choices.is_empty() {
+        return None;
+    }
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos() as u64);
+    hasher.write_u64(nanos);
+    let seed = hasher.finish();
+    // Rejection sampling so a small bound is not biased by the machine word's
+    // width (the same rule as the queue shuffle's generator).
+    let bound = choices.len() as u64;
+    let limit = u64::MAX - (u64::MAX % bound);
+    let mut state = seed;
+    loop {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        let value = z ^ (z >> 31);
+        if value < limit {
+            let index = usize::try_from(value % bound).unwrap_or(0);
+            return choices.get(index);
+        }
+    }
 }
 
 /// Sends a playback command's reply, replying **to the now-playing (player)
@@ -764,7 +932,7 @@ fn blast_reactions(
 #[cfg(test)]
 mod tests {
     use super::{
-        control_gate, format_channel_names, join_target_gate, play_channel_for,
+        control_gate, format_channel_names, join_target_gate, pick_random, play_channel_for,
         player_reply_to_post,
     };
     use crate::voice::same_voice_channel;
@@ -905,6 +1073,27 @@ mod tests {
             channel_id: Id::<ChannelMarker>::new(9),
         };
         assert!(play_channel_for(Some(other), guild, "!").is_err());
+    }
+
+    #[test]
+    fn pick_random_returns_a_member_and_none_for_an_empty_list() {
+        // An empty guild listing has nothing to pick: the caller answers with
+        // the "no quotes saved yet" note.
+        let empty: Vec<String> = Vec::new();
+        assert_eq!(pick_random(&empty), None);
+        // One entry is always the pick.
+        let single = vec!["only".to_string()];
+        assert_eq!(pick_random(&single).map(String::as_str), Some("only"));
+        // Every pick is a member of the list, and repeated picks vary (a
+        // fixed task-visible sequence would mean the seed never moved).
+        let names: Vec<String> = (0..64).map(|i| format!("quote {i}")).collect();
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..64 {
+            let picked = pick_random(&names).expect("a pick");
+            assert!(names.contains(picked), "picked a non-member: {picked}");
+            seen.insert(picked.clone());
+        }
+        assert!(seen.len() > 1, "the roll never varied: {seen:?}");
     }
 
     #[test]

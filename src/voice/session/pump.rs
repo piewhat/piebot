@@ -16,7 +16,7 @@ use tokio::task::AbortHandle;
 use tracing::warn;
 
 use super::commands::GuildCommand;
-use super::state::PumpReport;
+use super::state::{PumpReport, QuoteReport};
 use crate::voice::{
     ffmpeg::{
         self, NUM_CHANNELS, PlaybackControl, PlaybackSpec, PumpOutcome, SAMPLE_RATE, StallEvent,
@@ -50,8 +50,17 @@ impl Drop for StallWatchdog {
 }
 
 impl StallWatchdog {
-    /// Starts watching `control` for the track `track` in `guild_id`.
-    fn spawn(guild_id: Id<GuildMarker>, track: QueuedTrack, control: Arc<PlaybackControl>) -> Self {
+    /// Starts watching `control` for the track identified by `identity` and
+    /// titled `title` in `guild_id`. Both are log labels only: a quote clip
+    /// passes its own name, so the watchdog does not need a [`QueuedTrack`].
+    fn spawn(
+        guild_id: Id<GuildMarker>,
+        identity: &str,
+        title: &str,
+        control: Arc<PlaybackControl>,
+    ) -> Self {
+        let identity = identity.to_string();
+        let title = title.to_string();
         let handle = tokio::spawn(async move {
             let mut watch = StallWatch::default();
             let mut interval = tokio::time::interval(STALL_WATCHDOG_TICK);
@@ -67,8 +76,8 @@ impl StallWatchdog {
                 ) {
                     warn!(
                         guild = %guild_id,
-                        track = %track.title,
-                        track_id = %track.identity(),
+                        track = %title,
+                        track_id = %identity,
                         seconds = silent_for.as_secs_f32(),
                         "A playing track published no audio frames"
                     );
@@ -168,7 +177,12 @@ pub(super) async fn music_stream_pump(
         control,
         tx,
     } = args;
-    let _watchdog = StallWatchdog::spawn(guild_id, track.clone(), Arc::clone(&control));
+    let _watchdog = StallWatchdog::spawn(
+        guild_id,
+        &track.identity(),
+        &track.title,
+        Arc::clone(&control),
+    );
     let report = match ffmpeg::pump_stream(stream, source, spec, control).await {
         Ok(PumpOutcome::TrackFinished) => PumpReport::Finished,
         Ok(PumpOutcome::SourceClosed) => PumpReport::SourceClosed,
@@ -273,7 +287,12 @@ pub(super) async fn music_pump(source: NativeAudioSource, args: MusicPump) {
         control,
         tx,
     } = args;
-    let _watchdog = StallWatchdog::spawn(guild_id, track.clone(), Arc::clone(&control));
+    let _watchdog = StallWatchdog::spawn(
+        guild_id,
+        &track.identity(),
+        &track.title,
+        Arc::clone(&control),
+    );
     let report = match ffmpeg::pump_response(&media_path, source, spec, control).await {
         Ok(PumpOutcome::TrackFinished) => PumpReport::Finished,
         Ok(PumpOutcome::SourceClosed) => PumpReport::SourceClosed,
@@ -301,6 +320,101 @@ pub(super) async fn music_pump(source: NativeAudioSource, args: MusicPump) {
         .is_err()
     {
         warn!("Voice supervisor is gone; dropping a pump report.");
+    }
+}
+
+/// Spawns the decode task for one quote clip: FFmpeg reads `media_path`,
+/// publishes through `source`, and reports its outcome to the guild actor as
+/// [`GuildCommand::QuoteReport`].
+///
+/// Mirrors [`spawn_music_pump`] except that the report is a [`QuoteReport`]: a
+/// clip is not a queued track, so its end must never advance the queue. The
+/// clip file is owned by the actor's quote playback state, not by this task, so
+/// a skip or stop drops it.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the clip pump's inputs are all distinct"
+)]
+pub(super) fn spawn_clip_pump(
+    source: NativeAudioSource,
+    guild_id: Id<GuildMarker>,
+    generation: u64,
+    name: String,
+    media_path: std::path::PathBuf,
+    spec: PlaybackSpec,
+    control: Arc<PlaybackControl>,
+    tx: mpsc::UnboundedSender<GuildCommand>,
+) -> AbortHandle {
+    let handle = tokio::spawn(clip_pump(
+        source,
+        ClipPump {
+            guild_id,
+            generation,
+            name,
+            media_path,
+            spec,
+            control,
+            tx,
+        },
+    ));
+    handle.abort_handle()
+}
+
+/// Everything the clip pump needs to decode one quote clip, bundled so the
+/// spawn site stays readable.
+pub(super) struct ClipPump {
+    /// The guild this pump reports to (for log context).
+    guild_id: Id<GuildMarker>,
+    /// The generation this pump belongs to; reported with the outcome.
+    generation: u64,
+    /// The quote's name (for logs).
+    name: String,
+    /// The clip file to decode.
+    media_path: std::path::PathBuf,
+    /// Where the decode starts.
+    spec: PlaybackSpec,
+    /// Pause flag, volume, and position shared with the actor.
+    control: Arc<PlaybackControl>,
+    /// Where the pump reports its outcome.
+    tx: mpsc::UnboundedSender<GuildCommand>,
+}
+
+/// Decodes one quote clip through FFmpeg and reports the outcome to the guild
+/// actor as [`GuildCommand::QuoteReport`]. Mirrors [`music_pump`]; the actor
+/// decides what the report means (resume the stashed track, or go idle).
+pub(super) async fn clip_pump(source: NativeAudioSource, args: ClipPump) {
+    let ClipPump {
+        guild_id,
+        generation,
+        name,
+        media_path,
+        spec,
+        control,
+        tx,
+    } = args;
+    let _watchdog = StallWatchdog::spawn(
+        guild_id,
+        &format!("quote:{name}"),
+        &name,
+        Arc::clone(&control),
+    );
+    let report = match ffmpeg::pump_response(&media_path, source, spec, control).await {
+        Ok(PumpOutcome::TrackFinished) => QuoteReport::Finished,
+        Ok(PumpOutcome::SourceClosed) => QuoteReport::SourceClosed,
+        Ok(PumpOutcome::Interrupted(reason)) => {
+            warn!(%reason, guild = %guild_id, quote = %name, "Quote clip playback was interrupted");
+            QuoteReport::Interrupted(reason)
+        }
+        Err(err) => {
+            warn!(%err, guild = %guild_id, quote = %name, "FFmpeg quote clip playback failed");
+            QuoteReport::Failed(err)
+        }
+    };
+    if tx
+        .send(GuildCommand::QuoteReport { generation, report })
+        .is_err()
+    {
+        warn!("Voice supervisor is gone; dropping a quote clip report.");
     }
 }
 

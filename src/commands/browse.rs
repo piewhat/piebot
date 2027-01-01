@@ -1,5 +1,5 @@
-//! Read-only browse commands: `!wisdoms [page]`, `!quotes [page]` and
-//! `!quote <name>`.
+//! Read-only browse commands: `!wisdoms [page]`, `!quotes [page]` and the
+//! `!quote get <name>` link reply.
 //!
 //! These fill the read-only gap in the saved-content commands: quotes were
 //! write-only and a wisdom could only be listed (numbered, for the caller's own
@@ -7,6 +7,9 @@
 //! are guild-wide and paginated, in the same deterministic order as the
 //! `!remove` listings: oldest first (`created_at ASC`, ties broken on
 //! phrase/name), so a page stays stable as new entries are appended.
+//!
+//! `!quote <name>` plays the quote's clip (see [`crate::commands::voice`]);
+//! only `!quote get <name>` replies with a link, which is what lives here.
 //!
 //! SQL note: the three read-only queries live in this module rather than in
 //! `src/db/*` to keep the browse feature self-contained. They follow the same
@@ -24,9 +27,9 @@ use sqlx::PgPool;
 use crate::{
     commands::{
         listing::{MESSAGE_CHAR_LIMIT, truncate_chars},
-        parse::{PageArgs, QuoteArgs},
+        parse::PageArgs,
     },
-    context::{BotContext, resolve_user_name},
+    context::BotContext,
     db::database_error,
     error::Result,
     ids::DbId,
@@ -96,20 +99,22 @@ async fn reply_page(
     Ok(())
 }
 
-/// Handles the `!quote <name>` command: shows the link saved under `name`.
-pub async fn handle_quote(
+/// Handles `!quote get <name>`: replies with a markdown hyperlink to the
+/// quote's clip, and nothing else. No playback and no voice-presence gate: it
+/// is a plain text reply, so it works from anywhere.
+pub async fn handle_quote_get(
     ctx: &BotContext,
     fluxer: &Context,
     message: &CachedMessage,
     guild_id: Id<GuildMarker>,
-    args: QuoteArgs,
+    name: &str,
 ) -> Result<()> {
-    let name = args.name.trim();
+    let prefix = &ctx.config.prefix;
+    let name = name.trim();
     if name.is_empty() {
         let msg = format!(
-            "Usage: `{prefix}quote <name>` — e.g. `{prefix}quote pie`. \
-             Use `{prefix}quotes` to list this server's quotes.",
-            prefix = ctx.config.prefix,
+            "Usage: `{prefix}quote get <name>` — e.g. `{prefix}quote get pie`. \
+             Use `{prefix}quotes` to list this server's quotes."
         );
         crate::error::fluxer(message.reply(fluxer, msg).await)?;
         return Ok(());
@@ -121,28 +126,66 @@ pub async fn handle_quote(
         return Ok(());
     };
 
-    let user_id = DbId::user(row.user_id).inner();
-    let username = resolve_user_name(fluxer, user_id).await;
-    let ts = row.created_at.unix_timestamp();
-    let content = format!(
-        "**{}** — {}\nAdded by {username} <t:{ts}:D>",
-        row.name, row.url
-    );
+    let content = quote_link(&row.name, &row.url);
     crate::error::fluxer(message.reply(fluxer, content).await)?;
     Ok(())
 }
 
-/// A quote row as read for `!quote <name>`.
+/// The `!quote get` reply for a quote row: a markdown hyperlink `[name](url)`
+/// when the row carries an `http(s)` URL, otherwise a plain note saying the
+/// quote has no link. The name is escaped so markdown in a stored name cannot
+/// break the link.
+///
+/// Pure so the two shapes are unit-testable without a database.
+#[must_use]
+pub fn quote_link(name: &str, url: &str) -> String {
+    match reqwest::Url::parse(url) {
+        Ok(parsed) if matches!(parsed.scheme(), "http" | "https") => {
+            format!("[{}]({url})", escape_link_text(name))
+        }
+        _ => format!(
+            "**{}** has no link — its clip is stored as `{}`.",
+            escape_link_text(name),
+            escape_link_text(url)
+        ),
+    }
+}
+
+/// Escapes the characters that would break out of a markdown link's text:
+/// brackets (which close the label) and backslashes. Deliberately narrower
+/// than the voice module's markdown escaper: no other character is special
+/// inside `[...]`.
+fn escape_link_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if matches!(ch, '[' | ']' | '\\') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// A quote row as read for `!quote get <name>` and `!quote <name>`.
 #[derive(Debug, Clone)]
-struct QuoteRow {
-    /// The user who added the quote.
-    user_id: i64,
+pub struct QuoteRow {
+    /// The user who added the quote. Kept in the row mapping (and shown by the
+    /// listing paths); `!quote` itself only needs the name and the url.
+    #[expect(
+        dead_code,
+        reason = "selected by the quote query; the clip reply does not show it"
+    )]
+    pub user_id: i64,
     /// The quote's name.
-    name: String,
-    /// The link the quote points at.
-    url: String,
+    pub name: String,
+    /// The link the quote points at (or a bare clip filename).
+    pub url: String,
     /// When the quote was added.
-    created_at: sqlx::types::time::OffsetDateTime,
+    #[expect(
+        dead_code,
+        reason = "selected by the quote query; the clip reply does not show it"
+    )]
+    pub created_at: sqlx::types::time::OffsetDateTime,
 }
 
 /// Lists every wisdom phrase in `guild_id`, oldest first.
@@ -159,7 +202,7 @@ async fn list_guild_wisdom(db: &PgPool, guild_id: i64) -> Result<Vec<String>> {
 }
 
 /// Lists every quote name in `guild_id`, oldest first.
-async fn list_guild_quotes(db: &PgPool, guild_id: i64) -> Result<Vec<String>> {
+pub async fn list_guild_quotes(db: &PgPool, guild_id: i64) -> Result<Vec<String>> {
     let rows = sqlx::query_scalar!(
         r#"SELECT name FROM quote WHERE guild_id = $1 ORDER BY created_at ASC, name ASC"#,
         guild_id
@@ -172,7 +215,7 @@ async fn list_guild_quotes(db: &PgPool, guild_id: i64) -> Result<Vec<String>> {
 }
 
 /// Looks up the quote named `name` (case-sensitively) in `guild_id`.
-async fn find_quote(db: &PgPool, guild_id: i64, name: &str) -> Result<Option<QuoteRow>> {
+pub async fn find_quote(db: &PgPool, guild_id: i64, name: &str) -> Result<Option<QuoteRow>> {
     sqlx::query_as!(
         QuoteRow,
         r#"SELECT user_id, name, url, created_at FROM quote WHERE guild_id = $1 AND name = $2"#,
@@ -483,5 +526,42 @@ mod tests {
         // A budget too small even for the prefixes still yields one line each.
         let lines = fit_entries(&entries, 0, 5);
         assert_eq!(lines.len(), 10);
+    }
+
+    #[test]
+    fn a_quote_link_is_a_markdown_hyperlink() {
+        assert_eq!(
+            quote_link("pie", "https://cdn.example/pie.mp3"),
+            "[pie](https://cdn.example/pie.mp3)"
+        );
+        // An `http` link is a link too.
+        assert_eq!(
+            quote_link("pie", "http://cdn.example/pie.mp3"),
+            "[pie](http://cdn.example/pie.mp3)"
+        );
+    }
+
+    #[test]
+    fn a_quote_without_an_http_url_says_so_plainly() {
+        // A legacy bare filename has no link: the reply says so instead of
+        // emitting a broken `[name](PEARINQUOTES.mp3)`.
+        let text = quote_link("pear", "PEARINQUOTES.mp3");
+        assert!(text.contains("no link"), "{text}");
+        assert!(text.contains("PEARINQUOTES.mp3"), "{text}");
+        assert!(!text.contains("]("), "{text}");
+    }
+
+    #[test]
+    fn a_quote_name_cannot_break_out_of_the_link_label() {
+        // Brackets and backslashes in a stored name are escaped so the label
+        // stays a label.
+        assert_eq!(
+            quote_link("a]b[c", "https://cdn.example/x.mp3"),
+            "[a\\]b\\[c](https://cdn.example/x.mp3)"
+        );
+        assert_eq!(
+            quote_link("back\\slash", "https://cdn.example/x.mp3"),
+            "[back\\\\slash](https://cdn.example/x.mp3)"
+        );
     }
 }

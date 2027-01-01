@@ -9,6 +9,7 @@ pub mod ffmpeg;
 pub mod livekit_connect;
 pub mod now_playing;
 pub mod queue;
+pub mod quote;
 pub mod resolve;
 mod session;
 pub mod spotify;

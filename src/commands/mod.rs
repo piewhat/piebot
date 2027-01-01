@@ -260,9 +260,19 @@ impl Handler {
             parse::Command::Quotes(args) => {
                 browse::handle_quotes(self.ctx.as_ref(), fluxer, message, guild_id, args).await
             }
-            parse::Command::Quote(args) => {
-                browse::handle_quote(self.ctx.as_ref(), fluxer, message, guild_id, args).await
-            }
+            parse::Command::Quote(args) => match args {
+                parse::QuoteArgs::Random => {
+                    voice::handle_quote(self.ctx.as_ref(), fluxer, message, guild_id, None).await
+                }
+                parse::QuoteArgs::Play { name } => {
+                    voice::handle_quote(self.ctx.as_ref(), fluxer, message, guild_id, Some(name))
+                        .await
+                }
+                parse::QuoteArgs::Get { name } => {
+                    browse::handle_quote_get(self.ctx.as_ref(), fluxer, message, guild_id, &name)
+                        .await
+                }
+            },
             parse::Command::Clear(args) => {
                 clear::handle(self.ctx.as_ref(), fluxer, message, guild_id, args).await
             }

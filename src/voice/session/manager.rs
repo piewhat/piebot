@@ -27,8 +27,8 @@ use tracing::{debug, warn};
 
 use super::actor::GuildActor;
 use super::commands::{
-    GuildCommand, JoinRequest, LeaveRequest, MusicRequest, PlayTracksRequest, ReactionOutcome,
-    TrackPlayback, VolumeRequest,
+    GuildCommand, JoinRequest, LeaveRequest, MusicRequest, PlayTracksRequest, QuoteRequest,
+    ReactionOutcome, TrackPlayback, VolumeRequest,
 };
 use super::queries::{PLAY_REPLY_TIMEOUT, REPLY_TIMEOUT};
 use super::state::GuildState;
@@ -348,6 +348,40 @@ impl VoiceSessionManager {
                 author_channel: request.author_channel,
                 requester: request.requester,
                 notify_channel: request.notify_channel,
+                prefix: prefix.to_string(),
+                reply: reply_tx,
+            }))
+            .is_err()
+        {
+            return "The voice supervisor is not running.".to_string();
+        }
+        await_reply(reply_rx).await
+    }
+
+    /// Asks the supervisor to play `clip` as the quote `name` in `guild_id`,
+    /// and waits for the reply.
+    ///
+    /// `clip` is the already-resolved clip file (the command handler resolved
+    /// it from the row's `url` and fetched it when the quote is a URL).
+    /// `author_channel` is the caller's voice channel: the supervisor
+    /// auto-joins it when the bot is not connected and moves there when
+    /// connected elsewhere, sharing `!play`'s join/move plumbing. A caller not
+    /// in voice is refused by the command handler before reaching here.
+    pub async fn play_quote(
+        &self,
+        guild_id: Id<GuildMarker>,
+        name: String,
+        clip: std::path::PathBuf,
+        author_channel: Option<Id<ChannelMarker>>,
+        prefix: &str,
+    ) -> String {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let tx = self.sender_for(guild_id);
+        if tx
+            .send(GuildCommand::PlayQuote(QuoteRequest {
+                name,
+                clip,
+                author_channel,
                 prefix: prefix.to_string(),
                 reply: reply_tx,
             }))
