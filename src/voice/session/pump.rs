@@ -14,8 +14,8 @@ use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
 use tracing::warn;
 
-use super::PumpReport;
 use super::commands::GuildCommand;
+use super::state::PumpReport;
 use crate::voice::{
     ffmpeg::{self, NUM_CHANNELS, PlaybackControl, PlaybackSpec, PumpOutcome, SAMPLE_RATE},
     queue::QueuedTrack,

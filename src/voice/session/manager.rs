@@ -25,7 +25,7 @@ use fluxer_neptunium::{
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, warn};
 
-use super::GuildActor;
+use super::actor::GuildActor;
 use super::commands::{
     GuildCommand, JoinRequest, LeaveRequest, MusicRequest, PlayTracksRequest, ReactionOutcome,
     TrackPlayback, VolumeRequest,
