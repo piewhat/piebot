@@ -504,13 +504,13 @@ async fn quote_play(
             match quotes.fetch(&row.name, &url).await {
                 Ok(path) => path,
                 Err(err) => {
-                    crate::error::fluxer(message.reply(fluxer, err.message()).await)?;
+                    crate::error::fluxer(message.reply(fluxer, err.to_string()).await)?;
                     return Ok(());
                 }
             }
         }
         Err(err) => {
-            crate::error::fluxer(message.reply(fluxer, err.message()).await)?;
+            crate::error::fluxer(message.reply(fluxer, err.to_string()).await)?;
             return Ok(());
         }
     };

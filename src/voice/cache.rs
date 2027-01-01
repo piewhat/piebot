@@ -637,12 +637,7 @@ fn hash_file(path: &Path) -> std::io::Result<String> {
         hasher.update(&buffer[..read]);
     }
     let digest = hasher.finalize();
-    let mut hex = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        use std::fmt::Write as _;
-        let _ = write!(hex, "{byte:02x}");
-    }
-    Ok(hex)
+    Ok(crate::voice::hex(&digest))
 }
 
 /// Moves (or copies) `temp` to the object path `object` inside `objects/`, so

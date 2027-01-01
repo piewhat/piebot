@@ -1123,12 +1123,6 @@ impl GuildActor {
     /// reports through [`GuildCommand::QuoteReport`], so its end can never
     /// advance the queue.
     fn handle_play_quote(&mut self, req: QuoteRequest) {
-        if !self.state.is_live() {
-            let _ = req
-                .reply
-                .send("Not connected to voice in this server.".to_string());
-            return;
-        }
         let Some(source) = self.state.session.as_ref().map(|s| s.source.clone()) else {
             let _ = req
                 .reply
@@ -1151,19 +1145,24 @@ impl GuildActor {
         // position and its media, a track still being prepared goes back to
         // the front of the queue (it has no media to resume from), and an idle
         // guild has nothing to set aside.
+        // Captured before the stash: only a cancelled prepare leaves the slot
+        // idle (a clip is not a track), and idle/stashed log no transition.
+        let was_preparing = matches!(&self.state.playback, Playback::Preparing(_));
         let (from, stash) = self.stash_playback();
-        if let Some(stash) = stash {
-            self.state.set_playback_from(
+        match stash {
+            Some(stash) => self.state.set_playback_from(
                 from,
                 Playback::Stashed(Box::new(stash)),
                 PlaybackChange::Quote,
-            );
-        } else if from != "Stashed" && from != "Idle" {
+            ),
             // A prepare was cancelled and requeued: the playback slot is idle
             // (the clip is not a track). A clip replacing a clip leaves the
             // state as it was, with no transition to log.
-            self.state
-                .set_playback_from(from, Playback::Idle, PlaybackChange::Quote);
+            None if was_preparing => {
+                self.state
+                    .set_playback_from(from, Playback::Idle, PlaybackChange::Quote);
+            }
+            None => {}
         }
 
         let generation = self.state.next_quote_generation();
@@ -1233,7 +1232,7 @@ impl GuildActor {
                     track: active.track,
                     offset_ms,
                     was_paused: false,
-                    media: Some(active.media),
+                    media: active.media,
                 };
                 active.pump.abort();
                 // The aborted pump's report must not look current: bumping the
@@ -1249,7 +1248,7 @@ impl GuildActor {
                     track: active.track,
                     offset_ms,
                     was_paused: true,
-                    media: Some(active.media),
+                    media: active.media,
                 };
                 active.pump.abort();
                 // Same reason as `Playing`: the aborted pump's report is stale.
@@ -2677,7 +2676,7 @@ impl GuildActor {
 
     /// Handles the LiveKit audio source closing while a quote clip plays: the
     /// session cannot publish another frame, so the stashed track is put back
-    /// at the front of the queue at its stashed offset and the same bounded
+    /// at the front of the queue at its stashed offset and the shared bounded
     /// rejoin-and-resume `SourceClosed` recovery runs. With nothing stashed
     /// (the clip played into an idle guild) there is nothing to resume: the
     /// guild goes quiet and the next command starts a fresh session.
@@ -2693,42 +2692,18 @@ impl GuildActor {
         let was_paused = stash.was_paused;
         let track = stash.track;
         let identifier = track.identity();
-        let channel_id = self.recovery_channel();
-        let action =
-            source_closed_action(self.state.source_recovery.as_ref(), &identifier, channel_id);
         // The track goes back to the front of the queue (its temp file is
         // dropped with the stash): the new session's start re-prepares it.
         self.state.queue.requeue_front(track);
         self.state
             .set_playback_from("Stashed", Playback::Idle, PlaybackChange::SourceClosed);
-        match action {
-            SourceClosedAction::Recover(channel_id) => {
-                warn!(
-                    guild = %self.guild_id,
-                    track = %identifier,
-                    offset_ms,
-                    was_paused,
-                    channel_id = ?channel_id,
-                    "The LiveKit audio source closed during a quote clip; rejoining to resume the track"
-                );
-                self.state.source_recovery = Some(SourceRecovery {
-                    identifier,
-                    offset_ms,
-                    was_paused,
-                    pending: true,
-                });
-                self.start_source_recovery(channel_id).await;
-            }
-            SourceClosedAction::GiveUp => {
-                warn!(
-                    guild = %self.guild_id,
-                    track = %identifier,
-                    offset_ms,
-                    "The LiveKit audio source closed again; stopping playback"
-                );
-                self.fail_source_recovery();
-            }
-        }
+        self.recover_after_source_closed(
+            identifier,
+            offset_ms,
+            was_paused,
+            "The LiveKit audio source closed during a quote clip; rejoining to resume the track",
+        )
+        .await;
     }
 
     /// Restores the track a quote clip set aside: re-decodes the kept file from
@@ -2764,19 +2739,19 @@ impl GuildActor {
         // A reusable file is re-decoded from the stashed offset: no download,
         // no re-prepare. Anything else (a streamed track's temp file is only a
         // prefix, and a swept file is gone) is re-prepared from the offset.
-        let Some(media) = stash.media.filter(|media| match media {
-            MediaSource::File(file) => file.path().exists(),
-            MediaSource::Stream(_) => false,
-        }) else {
-            self.state
-                .set_playback_from(from, Playback::Idle, PlaybackChange::QuoteResume);
-            let spec = self.state.current_spec(stash.offset_ms);
-            self.launch_prepare(stash.track, spec, PlaybackChange::QuoteResume);
-            // A track the user had paused comes back paused.
-            if stash.was_paused {
-                self.state.mark_preparing_paused(true);
+        let media = match stash.media {
+            MediaSource::File(file) if file.path().exists() => MediaSource::File(file),
+            _ => {
+                self.state
+                    .set_playback_from(from, Playback::Idle, PlaybackChange::QuoteResume);
+                let spec = self.state.current_spec(stash.offset_ms);
+                self.launch_prepare(stash.track, spec, PlaybackChange::QuoteResume);
+                // A track the user had paused comes back paused.
+                if stash.was_paused {
+                    self.state.mark_preparing_paused(true);
+                }
+                return;
             }
-            return;
         };
         let spec = self.state.current_spec(stash.offset_ms);
         if let Some(session) = self.state.session.as_mut() {
@@ -2858,13 +2833,33 @@ impl GuildActor {
         };
         let offset_ms = self.state.live_position_ms();
         let was_paused = self.state.playback.is_paused();
-        let channel_id = self.recovery_channel();
-        let action =
-            source_closed_action(self.state.source_recovery.as_ref(), &identifier, channel_id);
         // Put the interrupted track back at the front of the queue (once),
         // dropping its temp file: the new session's start re-prepares it. The
         // position was captured above, before the control is dropped.
         self.state.suspend_playback(PlaybackChange::SourceClosed);
+        self.recover_after_source_closed(
+            identifier,
+            offset_ms,
+            was_paused,
+            "The LiveKit audio source closed; rejoining to resume the track",
+        )
+        .await;
+    }
+
+    /// The rejoin-and-resume tail shared by every `SourceClosed`: the caller
+    /// has already put `identifier` back at the front of the queue, and this
+    /// decides (via [`source_closed_action`]) whether a bounded recovery may
+    /// still try. `rejoin_note` is the warning for the attempt.
+    async fn recover_after_source_closed(
+        &mut self,
+        identifier: String,
+        offset_ms: u64,
+        was_paused: bool,
+        rejoin_note: &'static str,
+    ) {
+        let channel_id = self.recovery_channel();
+        let action =
+            source_closed_action(self.state.source_recovery.as_ref(), &identifier, channel_id);
         match action {
             SourceClosedAction::Recover(channel_id) => {
                 warn!(
@@ -2873,7 +2868,7 @@ impl GuildActor {
                     offset_ms,
                     was_paused,
                     channel_id = ?channel_id,
-                    "The LiveKit audio source closed; rejoining to resume the track"
+                    "{rejoin_note}"
                 );
                 self.state.source_recovery = Some(SourceRecovery {
                     identifier,

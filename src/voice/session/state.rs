@@ -199,11 +199,10 @@ pub(super) struct ActiveTrack {
 /// paused, and the media that was being decoded so resuming does not re-fetch
 /// it.
 ///
-/// `media` is `None` when nothing reusable was kept: either the track was a
-/// chunked stream (its temp file is only a prefix of the body, so resuming
-/// re-prepares it) or the file was gone. A `File` keeps its handle (and the
-/// cache pin stays in place) so the resume re-decodes the same file from the
-/// stored offset.
+/// `media` is the source that was being decoded. A `File` keeps its handle (and
+/// the cache pin stays in place) so the resume re-decodes the same file from
+/// the stored offset; a chunked stream's temp file is only a prefix of the
+/// body, so the resume re-prepares the track instead.
 pub(super) struct Stash {
     /// The track that was set aside.
     pub(super) track: QueuedTrack,
@@ -212,8 +211,8 @@ pub(super) struct Stash {
     /// Whether the track was paused when the clip started: the restore puts it
     /// back paused instead of resuming a track the user had paused.
     pub(super) was_paused: bool,
-    /// The decoded media to re-use, when it is reusable (a complete file).
-    pub(super) media: Option<MediaSource>,
+    /// The media that was being decoded, kept for the resume.
+    pub(super) media: MediaSource,
 }
 
 /// A quote clip playing over the (possibly stashed) playback state.
@@ -1090,10 +1089,10 @@ impl GuildState {
                 MediaSource::File(file) => Some(file.path().to_path_buf()),
                 MediaSource::Stream(_) => None,
             },
-            Playback::Stashed(stash) => stash.media.as_ref().and_then(|media| match media {
+            Playback::Stashed(stash) => match &stash.media {
                 MediaSource::File(file) => Some(file.path().to_path_buf()),
                 MediaSource::Stream(_) => None,
-            }),
+            },
             Playback::Idle | Playback::Preparing(_) => None,
         }
     }
@@ -3114,8 +3113,8 @@ mod tests {
             track: track(title),
             offset_ms: position_ms,
             was_paused,
-            media: Some(MediaSource::File(MediaFile::for_test(
-                std::path::PathBuf::from("/nonexistent/stashed.bin"),
+            media: MediaSource::File(MediaFile::for_test(std::path::PathBuf::from(
+                "/nonexistent/stashed.bin",
             ))),
         }))
     }
@@ -3187,17 +3186,9 @@ mod tests {
             track: track("song"),
             offset_ms: 0,
             was_paused: false,
-            media: Some(MediaSource::File(MediaFile::for_test(path.clone()))),
+            media: MediaSource::File(MediaFile::for_test(path.clone())),
         }));
         assert_eq!(state.track_media_path(), Some(path.clone()));
-        // A streamed stashed track has no reusable file.
-        state.playback = Playback::Stashed(Box::new(Stash {
-            track: track("stream"),
-            offset_ms: 0,
-            was_paused: false,
-            media: None,
-        }));
-        assert_eq!(state.track_media_path(), None);
     }
 
     #[test]

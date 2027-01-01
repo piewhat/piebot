@@ -17,7 +17,6 @@
 //! empty `QUOTES_DIR` falls back to the default.
 
 use std::{
-    fmt::Write as _,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -79,22 +78,23 @@ impl QuotesDir {
     /// an isolated directory).
     #[must_use]
     #[cfg(test)]
-    pub fn new(dir: impl Into<PathBuf>) -> Self {
+    fn new(dir: impl Into<PathBuf>) -> Self {
         Self { dir: dir.into() }
     }
 
     /// The quotes directory itself.
     #[must_use]
-    pub fn path(&self) -> &Path {
+    fn path(&self) -> &Path {
         &self.dir
     }
 
     /// Where a fetched (URL-sourced) clip is cached, named by the digest of its
     /// URL: two quotes pointing at the same URL share one file.
     fn fetched_path(&self, url: &str) -> PathBuf {
-        self.dir
-            .join(QUOTES_FETCH_DIR_NAME)
-            .join(format!("{}.mp3", sha256_hex(url.as_bytes())))
+        self.dir.join(QUOTES_FETCH_DIR_NAME).join(format!(
+            "{}.mp3",
+            crate::voice::hex(&Sha256::digest(url.as_bytes()))
+        ))
     }
 }
 
@@ -103,7 +103,7 @@ impl QuotesDir {
 /// Pure: the decision is unit-testable without touching the filesystem or the
 /// network.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ClipRef {
+enum ClipRef {
     /// A bare filename inside the quotes directory (`PEARINQUOTES.mp3`).
     File(String),
     /// An `http(s)` URL to fetch and decode.
@@ -111,6 +111,9 @@ pub enum ClipRef {
 }
 
 /// Why a quote cannot be played.
+///
+/// The [`Display`](std::fmt::Display) text is the user-facing one-line reason,
+/// safe to post in a guild channel: it carries no filesystem path and no URL.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ClipError {
     /// The stored `quote.url` is neither a valid bare filename nor an `http(s)`
@@ -132,15 +135,6 @@ pub enum ClipError {
     TooLarge { name: String },
 }
 
-impl ClipError {
-    /// The user-facing one-line reason, safe to post in a guild channel: it
-    /// carries no filesystem path and no URL.
-    #[must_use]
-    pub fn message(&self) -> String {
-        self.to_string()
-    }
-}
-
 /// Classifies a quote row's `url` column: a validated bare filename, an
 /// `http(s)` URL, or `None` (nothing playable).
 ///
@@ -149,7 +143,7 @@ impl ClipError {
 /// path's own file name must be the name itself. Credentialed URLs are
 /// rejected, matching the stored-quote URL policy in [`crate::args`].
 #[must_use]
-pub fn classify(url: &str) -> Option<ClipRef> {
+fn classify(url: &str) -> Option<ClipRef> {
     if let Ok(parsed) = reqwest::Url::parse(url)
         && matches!(parsed.scheme(), "http" | "https")
     {
@@ -163,7 +157,7 @@ pub fn classify(url: &str) -> Option<ClipRef> {
 
 /// Whether `name` is a bare filename that stays inside the quotes directory.
 #[must_use]
-pub fn is_safe_file_name(name: &str) -> bool {
+fn is_safe_file_name(name: &str) -> bool {
     if name.is_empty() || name.starts_with('.') {
         return false;
     }
@@ -360,16 +354,6 @@ async fn read_bounded(mut response: reqwest::Response, name: &str) -> Result<Vec
     }
 }
 
-/// The lowercase hex SHA-256 digest of `bytes`, used to name a fetched clip.
-fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut hex = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        let _ = write!(hex, "{byte:02x}");
-    }
-    hex
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -530,12 +514,12 @@ mod tests {
         let missing = ClipError::Missing {
             name: "pie".to_string(),
         };
-        let message = missing.message();
+        let message = missing.to_string();
         assert!(message.contains("pie"), "{message}");
         assert!(!message.contains('/'), "{message}");
         let unusable = ClipError::Unusable {
             name: "pie".to_string(),
         };
-        assert!(unusable.message().contains("pie"));
+        assert!(unusable.to_string().contains("pie"));
     }
 }
